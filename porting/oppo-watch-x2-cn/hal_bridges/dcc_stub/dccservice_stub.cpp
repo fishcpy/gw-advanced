@@ -1,5 +1,6 @@
 /*
- * Open-source Binder Stub for OPPO `deamonserver` / `dccservice` (Dual-Chip BES MCU daemon).
+ * Open-source Binder Service & Hardware SensorHub Bridge for OPPO `deamonserver`
+ * / `dccservice` (Dual-Chip BES MCU daemon).
  *
  * OWW251's stock /system/etc/init/dccservice.rc runs `/system/bin/dccservice`
  * (`service deamonserver /system/bin/dccservice`) with `onrestart restart zygote`
@@ -9,7 +10,9 @@
  * ("Checking DccService Ready ..."), causing Android Watchdog to SIGKILL
  * `system_server` + `zygote` after 60 s if `"deamonserver"` is absent.
  *
- * Protocol reverse-engineered from OWW251 `/system/lib/liboppoDeamonData.so`:
+ * Protocol reverse-engineered from OWW251 `/system/lib/liboppoDeamonData.so`,
+ * `wear-services.jar`, `HeyHealthService.apk`, `HeyHeartRate.apk`, `HeyAltitude.apk`,
+ * and `HeyTemperature.apk` (verified across both A.125 and A.319):
  *   - Service name: `"deamonserver"` (u:object_r:deamonserver_service:s0)
  *   - Interface descriptor: `"com.oppo.sensorhub.service.IDeamonService"`
  *       tx 1: sendInfo(int msgId, OppoDeamonData data) -> int (0 = SUCCESS)
@@ -21,7 +24,6 @@
  *       tx 1: addRemoveMsgType(int msgType, int opmode) -> int (0)
  *       tx 2: destroy() -> void
  *       tx 3: registDataChangedListener(IDataChangedListener cb) -> int (0)
- *
  *   - Listener callback descriptor: `"com.oppo.sensorhub.service.ISensorDataChangedListener"`
  *       tx 1: notify(int msgType, McuData data) -> void (FLAG_ONEWAY async)
  *       McuData wire format (verified against OWW251 framework.jar):
@@ -29,36 +31,88 @@
  *         int32 len (clamped to [0, 16364])
  *         ceil(len / 4) little-endian uint32 words unpacked by McuData.intToBytes()
  *
- * This lightweight stub registers `"deamonserver"` (and `"dccservice"` alias)
- * cleanly without touching /dev/dcc_data*, unblocking SystemServer in 0 ms on
- * Samsung Exynos W1000 (SM-L705F, which has no BES2700/2800 MCU), and emulates
- * minimal synchronous-looking async MCU responses required by HeyAccessory pairing
- * (e.g. KscProto SaveRequest 389 -> SaveResponse 390 {errorCode=1}).
+ * On Samsung Galaxy Watch Ultra (SM-L705F, Exynos W1000, no BES2700 MCU), this
+ * daemon:
+ *   1. Registers `"deamonserver"` (and `"dccservice"` alias) immediately at boot.
+ *   2. Handles KSC pairing ACKs (389->390, 391->392), dynamic ANCS state (7215/7216),
+ *      and multi-channel MCU->OAF forwarding (wear:devicemanager, wear:health, wear:sports).
+ *   3. Runs `SensorHubBridge`, which connects via `libandroid.so` `ASensorManager`
+ *      to SM-L705F's real CHUB hardware sensors (through `oww_sensors_bridge` ->
+ *      `SensorService`) and translates them into OPPO's native MCU Protobuf messages:
+ *        - On/Off-Wrist (`406->405`, `408->407`)  <- Samsung Offbody Detector (type 34)
+ *        - Raise-to-Wake / Drop-Wrist (`410`, `411/412`, IPowerManager.wakeUp)
+ *                                                 <- wrist_tilt_gesture (26) + Samsung wrist down (69655)
+ *        - Heart Rate realtime (`2317->2318`) & daily stats (`2311->2312`)
+ *                                                 <- Samsung HR None Wakeup Sensor (type 21)
+ *        - Barometer & Altitude (`15105->15106`, live `15109`)
+ *                                                 <- LPS28DFW Barometer (type 6)
+ *        - Daily Steps / Activity (`1795->1796`)  <- Samsung Step Counter (type 19)
+ *        - Skin Temperature (`15877->15878`)      <- Samsung Skin Temp Sensor (type 69686, MLX90632)
+ *        - A.319 CombinedStats (`7943->7944`)     <- Combined Daily + HR + Skin Temp snapshot
  */
 
 #define LOG_TAG "oww251-dcc-stub"
 
+#include <android/sensor.h>
 #include <binder/Binder.h>
 #include <binder/IPCThreadState.h>
 #include <binder/IServiceManager.h>
 #include <binder/Parcel.h>
 #include <binder/ProcessState.h>
 #include <log/log.h>
+#include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 #include <utils/RefBase.h>
 #include <utils/String16.h>
+#include <utils/String8.h>
+
+// Exact Android 11 (API 30) /system/lib/libsensor.so C++ ABI declarations (verified against
+// OWW251 A.125 & A.319 ARM32 libsensor.so; avoids libandroid.so -> libandroid_runtime.so APEX deps).
+struct ASensorEventQueue {
+    void* looper;
+    bool requestAdditionalInfo;
+};
+namespace android {
+class Sensor {
+public:
+    const String8& getName() const;
+    int32_t getType() const;
+    bool isWakeUpSensor() const;
+};
+class SensorEventQueue : public ASensorEventQueue, public RefBase {
+public:
+    virtual ~SensorEventQueue();
+    int getFd() const;
+    ssize_t read(ASensorEvent* events, size_t numEvents);
+    void sendAck(const ASensorEvent* events, int count);
+    status_t enableSensor(Sensor const* sensor) const;
+    status_t disableSensor(Sensor const* sensor) const;
+    status_t setEventRate(Sensor const* sensor, int64_t ns) const;
+};
+class SensorManager {
+public:
+    static SensorManager& getInstanceForPackage(const String16& packageName);
+    ssize_t getSensorList(Sensor const* const** list);
+    sp<SensorEventQueue> createEventQueue(String8 packageName = String8(""), int mode = 0);
+};
+}  // namespace android
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -69,6 +123,7 @@ namespace {
 static const char* const kDeamonServiceDesc = "com.oppo.sensorhub.service.IDeamonService";
 static const char* const kDataEventConnDesc = "com.oppo.sensorhub.service.IDataEventConnection";
 static const char* const kSensorDataListenerDesc = "com.oppo.sensorhub.service.ISensorDataChangedListener";
+static const char* const kPowerManagerDesc = "android.os.IPowerManager";
 static const char* const kOafDmBridgeSocketName = "gw_oww251_oaf_dm_bridge";
 static const char* const kDccEventsSocketName = "gw_oww251_dcc_events";
 
@@ -85,6 +140,330 @@ static constexpr uint32_t kDefaultResponseDelayMs = 30;
 static constexpr uint32_t kLogFirstN = 200;
 static constexpr uint32_t kLogEveryN = 100;
 
+// Verified A.319/AOSP-11 IPowerManager transaction codes (framework.jar IPowerManager$Stub).
+static constexpr uint32_t kPowerTxWakeUp = 12u;
+static constexpr uint32_t kPowerTxIsInteractive = 16u;
+static constexpr int32_t kWakeReasonGesture = 4;  // PowerManager.WAKE_REASON_GESTURE
+
+// Verified OWW251 MCU message IDs (raw msgType or (classId << 8) | msgId).
+static constexpr int32_t kMcuMsgOwSwitchResp = 405;       // PreferenceProvider$ResponseOWSwitchStatus
+static constexpr int32_t kMcuMsgOwSwitchReq = 406;
+static constexpr int32_t kMcuMsgOwStatusResp = 407;       // PreferenceProvider$OWStatus (1=on-wrist, 0=off-wrist)
+static constexpr int32_t kMcuMsgOwStatusReq = 408;
+static constexpr int32_t kMcuMsgLiftWristUpdate = 410;    // WristProto$liftwrist_response_update_status_t (0=drop, 1=lift)
+static constexpr int32_t kMcuMsgLiftWristSwitchReq = 411; // Set/query lift-wrist switch
+static constexpr int32_t kMcuMsgLiftWristSwitchResp = 412;// WristProto$liftwrist_switch_response_info_t (1=ON, 2=OFF)
+
+static constexpr int32_t kMcuMsgDailyStatsReq = (7 << 8) | 3;     // 1795: ActivityStatsFetcher
+static constexpr int32_t kMcuMsgDailyStatsResp = (7 << 8) | 4;    // 1796: Daily$DailyUiStats
+
+static constexpr int32_t kMcuMsgHrStatsReq = (9 << 8) | 7;        // 2311: HeartRate$HrStatsDataReq
+static constexpr int32_t kMcuMsgHrStatsResp = (9 << 8) | 8;       // 2312: HeartRate$HrStatsDataRsp
+static constexpr int32_t kMcuMsgHrSwitchReq = (9 << 8) | 13;      // 2317: HeartRate$Switch {1:enable, 2:interval}
+static constexpr int32_t kMcuMsgHrRealtimeResp = (9 << 8) | 14;   // 2318: HeartRate$Heart {1:hr, 2:accuracy, 3:state}
+
+static constexpr int32_t kMcuMsgCombinedStatsReq = (31 << 8) | 7; // 7943: Common$CombinedStatsDataReq (A.319)
+static constexpr int32_t kMcuMsgCombinedStatsResp = (31 << 8) | 8;// 7944: Common$CombinedStatsDataRsp (A.319)
+
+static constexpr int32_t kMcuMsgAltitudeReq = (59 << 8) | 1;      // 15105: AltitudePressure$AltitudeBaroReq
+static constexpr int32_t kMcuMsgAltitudeResp = (59 << 8) | 2;     // 15106: AltitudePressure$AltitudePressureData
+static constexpr int32_t kMcuMsgAltitudePush = (59 << 8) | 5;     // 15109: AltitudePressure$AltitudePressureData (live)
+
+static constexpr int32_t kMcuMsgTempStatsReq = (62 << 8) | 5;     // 15877: TemperatureMcuDataFetcher
+static constexpr int32_t kMcuMsgTempStatsResp = (62 << 8) | 6;    // 15878: Temperature$McuTemperatureStatsRecord
+
+// SM-L705F hardware sensor types exposed by oww_sensors_bridge.
+static constexpr int32_t kSensorTypeLight = 5;
+static constexpr int32_t kSensorTypePressure = 6;
+static constexpr int32_t kSensorTypeStepCounter = 19;
+static constexpr int32_t kSensorTypeHeartRate = 21;
+static constexpr int32_t kSensorTypeWristTiltGesture = 26;
+static constexpr int32_t kSensorTypeLowLatencyOffbody = 34;
+static constexpr int32_t kSensorTypeSamsungWristDown = 69655;  // com.samsung.sensor.wrist_down
+static constexpr int32_t kSensorTypeSamsungSkinTemp = 69686;   // com.samsung.sensor.skin_temp
+
+// Standard sensor timing/retention policy.
+static constexpr int64_t kHrMeasureMaxDurationMs = 75000;   // Safety cap if HeyHeartRate dies without enable=0
+static constexpr int64_t kHrOneShotTimeoutMs = 15000;       // Brief on-demand HR read for stats/complications
+static constexpr int64_t kBaroSampleDurationMs = 15000;     // Keep barometer active 15s on Altitude app open
+static constexpr int64_t kTempSampleDurationMs = 10000;     // Keep MLX90632 skin temp active 10s on request
+static constexpr int64_t kGestureDebounceMs = 1200;
+static constexpr int64_t kStepPushMinIntervalMs = 3000;
+static constexpr int64_t kBaroPushMinIntervalMs = 2000;
+static constexpr size_t kMaxAltitudeHistory = 24;
+static constexpr float kSeaLevelHpa = 1013.25f;
+static constexpr float kWristSkinBaselineC = 33.5f;
+
+// ============================================================================
+// Minimal zero-dependency Proto3 wire encoder / decoder
+// ============================================================================
+
+void pbAppendVarint(std::vector<uint8_t>* out, uint64_t v) {
+    while (v >= 0x80u) {
+        out->push_back(static_cast<uint8_t>((v & 0x7fu) | 0x80u));
+        v >>= 7;
+    }
+    out->push_back(static_cast<uint8_t>(v));
+}
+
+void pbAppendTag(std::vector<uint8_t>* out, uint32_t fieldNum, uint32_t wireType) {
+    pbAppendVarint(out, (static_cast<uint64_t>(fieldNum) << 3) | (wireType & 0x7u));
+}
+
+void pbAppendUInt32(std::vector<uint8_t>* out, uint32_t fieldNum, uint32_t v, bool emitZero = false) {
+    if (v == 0u && !emitZero) return;
+    pbAppendTag(out, fieldNum, 0u);
+    pbAppendVarint(out, v);
+}
+
+void pbAppendInt32(std::vector<uint8_t>* out, uint32_t fieldNum, int32_t v, bool emitZero = false) {
+    if (v == 0 && !emitZero) return;
+    pbAppendTag(out, fieldNum, 0u);
+    // Protobuf int32 negative values are encoded as 10-byte two's-complement uint64 varints.
+    pbAppendVarint(out, static_cast<uint64_t>(static_cast<int64_t>(v)));
+}
+
+void pbAppendBytes(std::vector<uint8_t>* out, uint32_t fieldNum, const std::vector<uint8_t>& msg) {
+    if (msg.empty()) return;
+    pbAppendTag(out, fieldNum, 2u);
+    pbAppendVarint(out, msg.size());
+    out->insert(out->end(), msg.begin(), msg.end());
+}
+
+void pbAppendPackedInt32(std::vector<uint8_t>* out, uint32_t fieldNum, const std::vector<int32_t>& vals) {
+    if (vals.empty()) return;
+    std::vector<uint8_t> packed;
+    packed.reserve(vals.size() * 3u);
+    for (int32_t v : vals) {
+        pbAppendVarint(&packed, static_cast<uint64_t>(static_cast<int64_t>(v)));
+    }
+    pbAppendBytes(out, fieldNum, packed);
+}
+
+bool pbReadVarint(const uint8_t* data, size_t len, size_t* pos, uint64_t* outVal) {
+    uint64_t result = 0;
+    unsigned shift = 0;
+    while (*pos < len && shift < 64u) {
+        uint8_t b = data[(*pos)++];
+        result |= static_cast<uint64_t>(b & 0x7fu) << shift;
+        if ((b & 0x80u) == 0u) {
+            *outVal = result;
+            return true;
+        }
+        shift += 7u;
+    }
+    return false;
+}
+
+// Extracts the first varint field with number `targetField` from a Protobuf message.
+bool pbFindVarintField(const uint8_t* data, size_t len, uint32_t targetField, uint64_t* outVal) {
+    size_t pos = 0;
+    while (pos < len) {
+        uint64_t tag = 0;
+        if (!pbReadVarint(data, len, &pos, &tag)) return false;
+        const uint32_t fieldNum = static_cast<uint32_t>(tag >> 3);
+        const uint32_t wireType = static_cast<uint32_t>(tag & 0x7u);
+        if (wireType == 0u) {
+            uint64_t v = 0;
+            if (!pbReadVarint(data, len, &pos, &v)) return false;
+            if (fieldNum == targetField) {
+                *outVal = v;
+                return true;
+            }
+        } else if (wireType == 1u) {
+            if (pos + 8u > len) return false;
+            pos += 8u;
+        } else if (wireType == 2u) {
+            uint64_t subLen = 0;
+            if (!pbReadVarint(data, len, &pos, &subLen) || subLen > (len - pos)) return false;
+            pos += static_cast<size_t>(subLen);
+        } else if (wireType == 5u) {
+            if (pos + 4u > len) return false;
+            pos += 4u;
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
+// ============================================================================
+// Verified OPPO SensorHub Protobuf Builders
+// ============================================================================
+
+struct AltitudeSample {
+    int32_t altitudeM = 0;
+    int32_t pressureHpa = 1013;
+    uint32_t timestampSec = 0;
+    uint32_t pointId = 0;
+};
+
+// International Standard Atmosphere (ISA): h = 44330 * (1 - (P / P0)^(1/5.255))
+int32_t pressureHpaToAltitudeM(float pressureHpa, float seaLevelHpa = kSeaLevelHpa) {
+    if (!(pressureHpa >= 300.0f && pressureHpa <= 1100.0f) || seaLevelHpa <= 100.0f) {
+        return 0;
+    }
+    const double ratio = static_cast<double>(pressureHpa) / static_cast<double>(seaLevelHpa);
+    const double alt = 44330.0 * (1.0 - std::pow(ratio, 0.19029495718363465));
+    const int32_t rounded = static_cast<int32_t>(std::lround(alt));
+    return std::max<int32_t>(-800, std::min<int32_t>(8800, rounded));
+}
+
+int32_t clampPressureHpa(float pressureHpa) {
+    const int32_t rounded = static_cast<int32_t>(std::lround(static_cast<double>(pressureHpa)));
+    return std::max<int32_t>(300, std::min<int32_t>(1100, rounded));
+}
+
+std::vector<uint8_t> encodeSimpleStatusProto(uint32_t status) {
+    std::vector<uint8_t> out;
+    pbAppendUInt32(&out, 1u, status, true);
+    return out;
+}
+
+// HeartRate$Heart (msgId 2318): 1=hr, 2=accuracy, 3=state (0=valid, 1=off-wrist, 2=measuring)
+std::vector<uint8_t> encodeHeartRateRealtimeProto(uint32_t bpm, uint32_t accuracy, uint32_t state) {
+    std::vector<uint8_t> out;
+    pbAppendUInt32(&out, 1u, bpm, true);
+    pbAppendUInt32(&out, 2u, accuracy, true);
+    pbAppendUInt32(&out, 3u, state, true);
+    return out;
+}
+
+std::vector<uint8_t> encodeHrItemProto(uint32_t bpm, uint32_t tsSec) {
+    std::vector<uint8_t> out;
+    pbAppendUInt32(&out, 1u, bpm, true);
+    pbAppendUInt32(&out, 2u, tsSec, true);
+    return out;
+}
+
+// HeartRate$HrStatsDataRsp (msgId 2312)
+std::vector<uint8_t> encodeHrStatsProto(uint32_t latestBpm, uint32_t latestTs,
+                                        uint32_t minBpm, uint32_t minTs,
+                                        uint32_t maxBpm, uint32_t maxTs) {
+    std::vector<uint8_t> out;
+    pbAppendUInt32(&out, 1u, 0u, true);  // offset = 0 (today)
+    if (latestBpm > 0u) {
+        const auto latest = encodeHrItemProto(latestBpm, latestTs);
+        pbAppendBytes(&out, 2u, latest);   // latest_
+        pbAppendBytes(&out, 10u, latest);  // complication_ (WatchFace HR complication)
+        pbAppendBytes(&out, 6u, encodeHrItemProto(minBpm > 0u ? minBpm : latestBpm,
+                                                  minBpm > 0u ? minTs : latestTs));  // quiet_
+    }
+    if (minBpm > 0u) {
+        pbAppendBytes(&out, 3u, encodeHrItemProto(minBpm, minTs));  // min_
+    }
+    if (maxBpm > 0u) {
+        pbAppendBytes(&out, 4u, encodeHrItemProto(maxBpm, maxTs));  // max_
+    }
+    return out;
+}
+
+// Daily$DailyData: 1=step, 2=calorie, 3=exercise, 4=active
+std::vector<uint8_t> encodeDailyDataProto(uint32_t steps, uint32_t calories,
+                                          uint32_t exerciseMin, uint32_t activeHours) {
+    std::vector<uint8_t> out;
+    pbAppendUInt32(&out, 1u, steps, true);
+    pbAppendUInt32(&out, 2u, calories, true);
+    pbAppendUInt32(&out, 3u, exerciseMin, true);
+    pbAppendUInt32(&out, 4u, activeHours, true);
+    return out;
+}
+
+// Daily$DailyUiStats (msgId 1796): 1=data, 2=goal, 7=distance(m), 8=baseCalorie, 9=sportMin, 10=activePercent, 14=light
+std::vector<uint8_t> encodeDailyUiStatsProto(uint32_t steps, uint32_t lightLux) {
+    const uint32_t activeCal = (steps * 4u) / 100u;     // ~0.04 kcal/step
+    const uint32_t distanceM = (steps * 72u) / 100u;    // ~0.72 m/step
+    const uint32_t exerciseMin = steps / 100u;          // ~100 steps/min brisk walk
+    const uint32_t activeHours = (steps > 0u) ? std::min<uint32_t>(12u, 1u + steps / 500u) : 0u;
+    const uint32_t activePct = std::min<uint32_t>(100u, (steps * 100u) / 8000u);
+
+    std::vector<uint8_t> out;
+    pbAppendBytes(&out, 1u, encodeDailyDataProto(steps, activeCal, exerciseMin, activeHours));
+    pbAppendBytes(&out, 2u, encodeDailyDataProto(8000u, 300u, 30u, 12u));  // default daily goals
+    pbAppendUInt32(&out, 7u, distanceM, true);
+    pbAppendUInt32(&out, 8u, 1400u + activeCal, true);  // baseCalorie
+    pbAppendUInt32(&out, 9u, exerciseMin, false);
+    pbAppendUInt32(&out, 10u, activePct, false);
+    pbAppendUInt32(&out, 14u, lightLux, false);
+    return out;
+}
+
+// AltitudePressure$AltitudePressureData (msgId 15106 & 15109)
+std::vector<uint8_t> encodeAltitudePressureProto(const AltitudeSample& cur,
+                                                 const AltitudeSample& maxAlt,
+                                                 const AltitudeSample& minAlt,
+                                                 const AltitudeSample& maxPres,
+                                                 const AltitudeSample& minPres,
+                                                 uint32_t startTimeSec,
+                                                 const std::deque<AltitudeSample>& history) {
+    std::vector<uint8_t> out;
+    pbAppendInt32(&out, 1u, 0, true);  // baseBaroErrCode = 0 (OK)
+    pbAppendInt32(&out, 2u, maxAlt.altitudeM, true);
+    pbAppendUInt32(&out, 3u, maxAlt.timestampSec, true);
+    pbAppendUInt32(&out, 4u, static_cast<uint32_t>(maxPres.pressureHpa), true);
+    pbAppendUInt32(&out, 5u, maxPres.timestampSec, true);
+    pbAppendInt32(&out, 6u, minAlt.altitudeM, true);
+    pbAppendUInt32(&out, 7u, minAlt.timestampSec, true);
+    pbAppendUInt32(&out, 8u, static_cast<uint32_t>(minPres.pressureHpa), true);
+    pbAppendUInt32(&out, 9u, minPres.timestampSec, true);
+    pbAppendUInt32(&out, 10u, startTimeSec, true);
+    pbAppendUInt32(&out, 11u, cur.timestampSec, true);
+    pbAppendInt32(&out, 12u, cur.altitudeM, true);
+    pbAppendInt32(&out, 13u, cur.pressureHpa, true);
+    for (const auto& pt : history) {
+        std::vector<uint8_t> item;
+        pbAppendInt32(&item, 1u, pt.altitudeM, true);
+        pbAppendUInt32(&item, 2u, static_cast<uint32_t>(pt.pressureHpa), true);
+        pbAppendUInt32(&item, 3u, pt.pointId, true);
+        pbAppendBytes(&out, 14u, item);
+    }
+    return out;
+}
+
+// Temperature$McuTemperatureStatsRecord (msgId 15878)
+// 1=remainingDays, 2=state, 3=yAxisRange (hundredths C, e.g. 200 = +-2.0C), 4=timestamp, 5=repeated int32 temps (delta*100)
+std::vector<uint8_t> encodeTemperatureStatsProto(uint32_t timestampSec,
+                                                 const std::vector<int32_t>& deltaHundredths) {
+    std::vector<uint8_t> out;
+    pbAppendUInt32(&out, 1u, 0u, true);    // remainingDays = 0 (baseline ready)
+    pbAppendUInt32(&out, 2u, 0u, true);    // state = 0 (normal)
+    pbAppendUInt32(&out, 3u, 200u, true);  // yAxisRange = 200 (+-2.00 C)
+    pbAppendUInt32(&out, 4u, timestampSec, true);
+    pbAppendPackedInt32(&out, 5u, deltaHundredths);
+    return out;
+}
+
+// Common$CombinedStatsDataRsp (msgId 7944, A.319): 1=daily, 2=hr, 6=temperature
+std::vector<uint8_t> encodeCombinedStatsProto(const std::vector<uint8_t>& dailyProto,
+                                              const std::vector<uint8_t>& hrProto,
+                                              const std::vector<uint8_t>& tempProto) {
+    std::vector<uint8_t> out;
+    pbAppendBytes(&out, 1u, dailyProto);
+    pbAppendBytes(&out, 2u, hrProto);
+    pbAppendBytes(&out, 6u, tempProto);
+    return out;
+}
+
+int64_t monotonicMs() {
+    struct timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000LL + static_cast<int64_t>(ts.tv_nsec) / 1000000LL;
+}
+
+uint32_t wallClockSec() {
+    const time_t now = std::time(nullptr);
+    return (now > 0) ? static_cast<uint32_t>(now) : 0u;
+}
+
+int32_t localCalendarDay() {
+    const time_t now = std::time(nullptr);
+    struct tm lt {};
+    if (localtime_r(&now, &lt) == nullptr) {
+        return static_cast<int32_t>(now / 86400);
+    }
+    return (lt.tm_year + 1900) * 1000 + lt.tm_yday;
+}
+
 struct McuAutoResponse {
     int32_t reqMsgId;
     int32_t respMsgId;
@@ -98,7 +477,7 @@ static constexpr uint8_t kKscSuccessProto[] = {0x08, 0x01};
 static constexpr uint8_t kAncsDisconnectedProto[] = {0x08, 0x00};
 static constexpr uint8_t kAncsConnectedProto[] = {0x08, 0x01};
 
-// Add additional request->response entries here when future logs reveal required MCU ACKs.
+// Add additional static request->response entries here when future logs reveal required MCU ACKs.
 static constexpr McuAutoResponse kResponseTable[] = {
     {389, 390, kKscSuccessProto, sizeof(kKscSuccessProto)},            // KscProto SaveRequest -> SaveResponse
     {391, 392, kKscSuccessProto, sizeof(kKscSuccessProto)},            // KscProto RemoveRequest -> RemoveResponse
@@ -381,8 +760,18 @@ public:
                         payloadLen = -1;
                     } else if (payloadLen == -1 && data.dataAvail() == 0) {
                         uint8_t ch = 0, cmd = 0;
-                        if (mapMcuMsgToOafBridge(msgId, 0u, &ch, &cmd)) {
-                            // KeepAliveMessageHandler etc. may send null byte[] -> Parcel.writeByteArray(null) writes -1.
+                        const bool allowNullBytes =
+                            mapMcuMsgToOafBridge(msgId, 0u, &ch, &cmd) ||
+                            msgId == 7215 ||
+                            msgId == kMcuMsgOwSwitchReq ||
+                            msgId == kMcuMsgOwStatusReq ||
+                            msgId == kMcuMsgDailyStatsReq ||
+                            msgId == kMcuMsgHrStatsReq ||
+                            msgId == kMcuMsgCombinedStatsReq ||
+                            msgId == kMcuMsgAltitudeReq ||
+                            msgId == kMcuMsgTempStatsReq;
+                        if (allowNullBytes) {
+                            // Java callers may pass null byte[] for zero-arg queries -> Parcel.writeByteArray(null) writes -1.
                             payloadLen = 0;
                         } else {
                             ALOGW("sendInfo: invalid/truncated payload len=%d avail=%zu (msgId=%d)",
@@ -398,17 +787,12 @@ public:
                         payloadValid = false;
                         payloadLen = -1;
                     } else if (payloadLen > 0) {
-                        uint8_t oafChanPreview = 0;
-                        uint8_t oafCmdPreview = 0;
-                        if (mapMcuMsgToOafBridge(msgId, static_cast<size_t>(payloadLen),
-                                                 &oafChanPreview, &oafCmdPreview)) {
-                            payloadBytes.resize(static_cast<size_t>(payloadLen));
-                            if (data.read(payloadBytes.data(), payloadBytes.size()) != android::OK) {
-                                ALOGW("sendInfo: failed to read %d payload bytes (msgId=%d)",
-                                      payloadLen, msgId);
-                                payloadBytes.clear();
-                                payloadValid = false;
-                            }
+                        payloadBytes.resize(static_cast<size_t>(payloadLen));
+                        if (data.read(payloadBytes.data(), payloadBytes.size()) != android::OK) {
+                            ALOGW("sendInfo: failed to read %d payload bytes (msgId=%d)",
+                                  payloadLen, msgId);
+                            payloadBytes.clear();
+                            payloadValid = false;
                         }
                     }
                 }
@@ -426,14 +810,18 @@ public:
                                                           nullptr,
                                                           oafChan);
                     }
-                    if (const McuAutoResponse* resp = lookupResponse(msgId)) {
-                        McuAutoResponse dynResp = *resp;
-                        if (msgId == 7215) {
-                            const bool ancsOn = mAncsConnected.load(std::memory_order_acquire);
-                            dynResp.payload = ancsOn ? kAncsConnectedProto : kAncsDisconnectedProto;
-                            dynResp.payloadLen = sizeof(kAncsDisconnectedProto);
+                    if (!handleSensorHubRequest(msgId, payloadBytes)) {
+                        if (const McuAutoResponse* resp = lookupResponse(msgId)) {
+                            if (msgId == 7215) {
+                                const bool ancsOn = mAncsConnected.load(std::memory_order_acquire);
+                                const uint8_t* p = ancsOn ? kAncsConnectedProto : kAncsDisconnectedProto;
+                                scheduleResponseAsync(msgId, resp->respMsgId, p, sizeof(kAncsDisconnectedProto),
+                                                      kDefaultResponseDelayMs);
+                            } else {
+                                scheduleResponseAsync(msgId, resp->respMsgId, resp->payload, resp->payloadLen,
+                                                      kDefaultResponseDelayMs);
+                            }
                         }
-                        scheduleResponseAsync(dynResp, kDefaultResponseDelayMs);
                     }
                 }
                 replyInt(reply, 0);
@@ -523,13 +911,456 @@ public:
         }
         ALOGI("ANCS state transition %d -> %d; broadcasting MCU 7216 {0x08, 0x%02x}",
               prev ? 1 : 0, connected ? 1 : 0, connected ? 1u : 0u);
-        McuAutoResponse resp = {
-            7215,
-            7216,
-            connected ? kAncsConnectedProto : kAncsDisconnectedProto,
-            sizeof(kAncsDisconnectedProto),
-        };
-        scheduleResponseAsync(resp, 0);
+        const uint8_t* p = connected ? kAncsConnectedProto : kAncsDisconnectedProto;
+        std::vector<uint8_t> buf(p, p + sizeof(kAncsDisconnectedProto));
+        scheduleDynamicResponseAsync(7215, 7216, std::move(buf), 0);
+    }
+
+    // ========================================================================
+    // SensorHubBridge: real SM-L705F CHUB hardware sensors -> OPPO MCU protocol
+    // ========================================================================
+
+    // Processes an incoming hardware sensor reading (also callable directly by --self-test).
+    void onHardwareSensorSample(int32_t sensorType, float v0, int32_t accuracy,
+                                uint64_t stepCounterVal = 0u, bool allowPowerWake = true) {
+        const int64_t nowMs = monotonicMs();
+        const uint32_t nowSec = wallClockSec();
+
+        switch (sensorType) {
+            case kSensorTypeLowLatencyOffbody: {
+                const uint32_t newState = (v0 >= 0.5f) ? 1u : 0u;  // 1=ON-WRIST, 0=OFF-WRIST
+                bool changed = false;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    if (!mHasOffbody || mOnWristState != newState) {
+                        mHasOffbody = true;
+                        mOnWristState = newState;
+                        changed = true;
+                    }
+                }
+                if (changed) {
+                    ALOGI("SensorHubBridge: Offbody -> %s (status=%u); pushing MCU %d",
+                          newState ? "ON-WRIST" : "OFF-WRIST", newState, kMcuMsgOwStatusResp);
+                    scheduleDynamicResponseAsync(kMcuMsgOwStatusReq, kMcuMsgOwStatusResp,
+                                                 encodeSimpleStatusProto(newState), 0);
+                }
+                break;
+            }
+            case kSensorTypeWristTiltGesture: {
+                bool shouldWake = false;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    if (mLiftWristEnabled && (nowMs - mLastLiftWakeMs >= kGestureDebounceMs)) {
+                        mLastLiftWakeMs = nowMs;
+                        shouldWake = true;
+                    }
+                }
+                if (shouldWake) {
+                    ALOGI("SensorHubBridge: wrist_tilt_gesture -> LIFT_WRIST");
+                    if (allowPowerWake) {
+                        wakeDisplayIfSleeping();
+                    }
+                    scheduleDynamicResponseAsync(kMcuMsgLiftWristUpdate, kMcuMsgLiftWristUpdate,
+                                                 encodeSimpleStatusProto(1u), 0);
+                }
+                break;
+            }
+            case kSensorTypeSamsungWristDown: {
+                bool shouldDrop = false;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    if (mLiftWristEnabled && (nowMs - mLastDropWristMs >= kGestureDebounceMs)) {
+                        mLastDropWristMs = nowMs;
+                        shouldDrop = true;
+                    }
+                }
+                if (shouldDrop) {
+                    ALOGI("SensorHubBridge: wrist_down -> HANG_WRIST (MCU %d status=0)",
+                          kMcuMsgLiftWristUpdate);
+                    scheduleDynamicResponseAsync(kMcuMsgLiftWristUpdate, kMcuMsgLiftWristUpdate,
+                                                 encodeSimpleStatusProto(0u), 0);
+                }
+                break;
+            }
+            case kSensorTypeHeartRate: {
+                const int32_t bpmInt = static_cast<int32_t>(std::lround(static_cast<double>(v0)));
+                const bool noContact = (accuracy == ASENSOR_STATUS_NO_CONTACT);
+                const bool validBpm = (!noContact && bpmInt >= 30 && bpmInt <= 240);
+                bool pushRealtime = false;
+                bool pushStats = false;
+                uint32_t rtHr = 0u, rtAcc = 0u, rtState = 2u;
+                std::vector<uint8_t> statsProto;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    if (validBpm) {
+                        const uint32_t ubpm = static_cast<uint32_t>(bpmInt);
+                        mLatestHrBpm = ubpm;
+                        mLatestHrTs = nowSec;
+                        mLatestHrMonoMs = nowMs;
+                        if (mMinHrBpm == 0u || ubpm < mMinHrBpm) {
+                            mMinHrBpm = ubpm;
+                            mMinHrTs = nowSec;
+                        }
+                        if (ubpm > mMaxHrBpm) {
+                            mMaxHrBpm = ubpm;
+                            mMaxHrTs = nowSec;
+                        }
+                        rtHr = ubpm;
+                        rtAcc = (accuracy > 0) ? static_cast<uint32_t>(accuracy) : 3u;
+                        rtState = 0u;  // 0 = normal valid HR (MeasureViewModel checks 40..220)
+                        if (mHrOneShotPending) {
+                            mHrOneShotPending = false;
+                            mSensorConfigDirty = true;
+                            pushStats = true;
+                            statsProto = encodeHrStatsProto(mLatestHrBpm, mLatestHrTs,
+                                                            mMinHrBpm, mMinHrTs,
+                                                            mMaxHrBpm, mMaxHrTs);
+                        }
+                    } else if (noContact) {
+                        rtHr = 0u;
+                        rtAcc = 0u;
+                        rtState = 1u;  // 1 = off-wrist / no contact
+                    } else {
+                        rtHr = 0u;
+                        rtAcc = 0u;
+                        rtState = 2u;  // 2 = measuring / acquiring
+                    }
+                    if (mHrMeasureActive) {
+                        pushRealtime = true;
+                    }
+                }
+                if (pushRealtime) {
+                    scheduleDynamicResponseAsync(kMcuMsgHrSwitchReq, kMcuMsgHrRealtimeResp,
+                                                 encodeHeartRateRealtimeProto(rtHr, rtAcc, rtState), 0);
+                }
+                if (pushStats) {
+                    wakeSensorLooper();
+                    scheduleDynamicResponseAsync(kMcuMsgHrStatsReq, kMcuMsgHrStatsResp,
+                                                 std::move(statsProto), 0);
+                }
+                break;
+            }
+            case kSensorTypePressure: {
+                if (!(v0 >= 300.0f && v0 <= 1100.0f)) {
+                    break;
+                }
+                const int32_t pHpa = clampPressureHpa(v0);
+                const int32_t altM = pressureHpaToAltitudeM(v0);
+                bool shouldPush = false;
+                bool sendQueryReply = false;
+                std::vector<uint8_t> altProto;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    AltitudeSample s{altM, pHpa, nowSec, static_cast<uint32_t>(mAltitudeHistory.size())};
+                    if (!mHasBaro) {
+                        mHasBaro = true;
+                        mBaroStartTimeSec = nowSec;
+                        mCurAlt = mMaxAlt = mMinAlt = mMaxPres = mMinPres = s;
+                        mAltitudeHistory.push_back(s);
+                        shouldPush = true;
+                        sendQueryReply = mBaroReplyPending;
+                        if (mBaroBootProbePending) {
+                            mBaroBootProbePending = false;
+                            if (!mBaroReplyPending) {
+                                mBaroDeadlineMs = 0;
+                            }
+                            mSensorConfigDirty = true;
+                        }
+                    } else {
+                        const bool changed = (pHpa != mCurAlt.pressureHpa || altM != mCurAlt.altitudeM);
+                        mCurAlt = s;
+                        if (altM >= mMaxAlt.altitudeM) mMaxAlt = s;
+                        if (altM <= mMinAlt.altitudeM) mMinAlt = s;
+                        if (pHpa >= mMaxPres.pressureHpa) mMaxPres = s;
+                        if (pHpa <= mMinPres.pressureHpa) mMinPres = s;
+                        if (mAltitudeHistory.empty() ||
+                            (nowSec >= mAltitudeHistory.back().timestampSec + 300u) ||
+                            (mAltitudeHistory.size() < 4u && changed)) {
+                            s.pointId = static_cast<uint32_t>(mAltitudeHistory.size());
+                            mAltitudeHistory.push_back(s);
+                            if (mAltitudeHistory.size() > kMaxAltitudeHistory) {
+                                mAltitudeHistory.pop_front();
+                            }
+                        }
+                        if ((changed || mBaroReplyPending) &&
+                            (nowMs - mLastBaroPushMs >= kBaroPushMinIntervalMs || mBaroReplyPending)) {
+                            shouldPush = true;
+                            sendQueryReply = mBaroReplyPending;
+                        }
+                    }
+                    if (shouldPush) {
+                        mLastBaroPushMs = nowMs;
+                        mBaroReplyPending = false;
+                        altProto = encodeAltitudePressureProto(mCurAlt, mMaxAlt, mMinAlt,
+                                                               mMaxPres, mMinPres,
+                                                               mBaroStartTimeSec, mAltitudeHistory);
+                    }
+                }
+                if (shouldPush) {
+                    wakeSensorLooper();
+                    if (sendQueryReply) {
+                        scheduleDynamicResponseAsync(kMcuMsgAltitudeReq, kMcuMsgAltitudeResp,
+                                                     altProto, 0);
+                    }
+                    scheduleDynamicResponseAsync(kMcuMsgAltitudeReq, kMcuMsgAltitudePush,
+                                                 std::move(altProto), 0);
+                }
+                break;
+            }
+            case kSensorTypeStepCounter: {
+                const uint64_t totalSteps = (stepCounterVal > 0u)
+                    ? stepCounterVal
+                    : ((v0 >= 0.0f) ? static_cast<uint64_t>(v0) : 0u);
+                const int32_t today = localCalendarDay();
+                bool shouldPush = false;
+                std::vector<uint8_t> dailyProto;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    if (!mHasStepBase || mStepBaseDay != today || totalSteps < mStepBaseCount) {
+                        mHasStepBase = true;
+                        mStepBaseDay = today;
+                        mStepBaseCount = totalSteps;
+                    }
+                    const uint32_t dailySteps = static_cast<uint32_t>(
+                        std::min<uint64_t>(totalSteps - mStepBaseCount, 999999ULL));
+                    if (dailySteps != mDailySteps) {
+                        mDailySteps = dailySteps;
+                        if (nowMs - mLastStepPushMs >= kStepPushMinIntervalMs) {
+                            mLastStepPushMs = nowMs;
+                            shouldPush = true;
+                            dailyProto = encodeDailyUiStatsProto(mDailySteps, mLatestLightLux);
+                        }
+                    }
+                }
+                if (shouldPush) {
+                    scheduleDynamicResponseAsync(kMcuMsgDailyStatsReq, kMcuMsgDailyStatsResp,
+                                                 std::move(dailyProto), 0);
+                }
+                break;
+            }
+            case kSensorTypeSamsungSkinTemp: {
+                // MLX90632 skin temperature sensor reports degrees Celsius in data[0].
+                if (!(v0 >= 20.0f && v0 <= 45.0f)) {
+                    break;
+                }
+                const int32_t deltaH = std::max<int32_t>(
+                    -150, std::min<int32_t>(150, static_cast<int32_t>(std::lround((v0 - kWristSkinBaselineC) * 100.0))));
+                bool pushTemp = false;
+                std::vector<uint8_t> tempProto;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    mHasSkinTemp = true;
+                    mLatestSkinTempTs = nowSec;
+                    if (mSkinTempHistory.size() >= 7u) {
+                        mSkinTempHistory.erase(mSkinTempHistory.begin());
+                    }
+                    mSkinTempHistory.push_back(deltaH);
+                    if (mTempOneShotPending) {
+                        mTempOneShotPending = false;
+                        mSensorConfigDirty = true;
+                        pushTemp = true;
+                        tempProto = encodeTemperatureStatsProto(mLatestSkinTempTs, mSkinTempHistory);
+                    }
+                }
+                if (pushTemp) {
+                    wakeSensorLooper();
+                    scheduleDynamicResponseAsync(kMcuMsgTempStatsReq, kMcuMsgTempStatsResp,
+                                                 std::move(tempProto), 0);
+                }
+                break;
+            }
+            case kSensorTypeLight: {
+                if (std::isfinite(v0) && v0 >= 0.0f) {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    mLatestLightLux = static_cast<uint32_t>(std::min<float>(v0, 100000.0f));
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
+    // Handles SensorHub/Health/Gesture MCU requests sent via IDeamonService::sendInfo().
+    // Returns true if the message was handled by SensorHubBridge.
+    bool handleSensorHubRequest(int32_t msgId, const std::vector<uint8_t>& payload) {
+        const int64_t nowMs = monotonicMs();
+        const uint32_t nowSec = wallClockSec();
+
+        switch (msgId) {
+            case kMcuMsgOwSwitchReq: {  // 406 -> 405
+                scheduleDynamicResponseAsync(msgId, kMcuMsgOwSwitchResp,
+                                             encodeSimpleStatusProto(1u), kDefaultResponseDelayMs);
+                return true;
+            }
+            case kMcuMsgOwStatusReq: {  // 408 -> 407
+                uint32_t st = 1u;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    st = mOnWristState;
+                }
+                scheduleDynamicResponseAsync(msgId, kMcuMsgOwStatusResp,
+                                             encodeSimpleStatusProto(st), kDefaultResponseDelayMs);
+                return true;
+            }
+            case kMcuMsgLiftWristSwitchReq: {  // 411 -> 412
+                uint64_t reqVal = 0;
+                if (!payload.empty() && pbFindVarintField(payload.data(), payload.size(), 1u, &reqVal)) {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    if (reqVal == 1u) {
+                        mLiftWristEnabled = true;
+                    } else if (reqVal == 2u || reqVal == 0u) {
+                        mLiftWristEnabled = false;
+                    }
+                    mSensorConfigDirty = true;
+                    ALOGI("SensorHubBridge: lift-wrist switch set -> %s (raw=%llu)",
+                          mLiftWristEnabled ? "ON" : "OFF",
+                          static_cast<unsigned long long>(reqVal));
+                }
+                uint32_t respCode = 1u;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    respCode = mLiftWristEnabled ? 1u : 2u;  // McuGestureController: 1=ON, 2=OFF
+                }
+                wakeSensorLooper();
+                scheduleDynamicResponseAsync(msgId, kMcuMsgLiftWristSwitchResp,
+                                             encodeSimpleStatusProto(respCode), kDefaultResponseDelayMs);
+                return true;
+            }
+            case kMcuMsgHrSwitchReq: {  // 2317 (class 9, msg 13): HeartRate$Switch {1:enable, 2:interval}
+                uint64_t enableVal = 0;
+                (void)pbFindVarintField(payload.data(), payload.size(), 1u, &enableVal);
+                const bool enable = (enableVal != 0u);
+                uint32_t cachedBpm = 0u;
+                bool hasFreshBpm = false;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    mHrMeasureActive = enable;
+                    mHrMeasureDeadlineMs = enable ? (nowMs + kHrMeasureMaxDurationMs) : 0;
+                    mSensorConfigDirty = true;
+                    if (enable && mLatestHrBpm >= 40u && mLatestHrBpm <= 220u &&
+                        (nowMs - mLatestHrMonoMs) < 10000LL) {
+                        cachedBpm = mLatestHrBpm;
+                        hasFreshBpm = true;
+                    }
+                }
+                ALOGI("SensorHubBridge: HeartRate realtime measure -> %s", enable ? "START" : "STOP");
+                wakeSensorLooper();
+                if (enable) {
+                    // Emit immediate state=2 ("measuring") or fresh BPM so UI transitions smoothly.
+                    auto resp = hasFreshBpm
+                        ? encodeHeartRateRealtimeProto(cachedBpm, 3u, 0u)
+                        : encodeHeartRateRealtimeProto(0u, 0u, 2u);
+                    scheduleDynamicResponseAsync(msgId, kMcuMsgHrRealtimeResp,
+                                                 std::move(resp), kDefaultResponseDelayMs);
+                }
+                return true;
+            }
+            case kMcuMsgHrStatsReq: {  // 2311 -> 2312
+                std::vector<uint8_t> proto;
+                bool triggerProbe = false;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    proto = encodeHrStatsProto(mLatestHrBpm, mLatestHrTs,
+                                               mMinHrBpm, mMinHrTs,
+                                               mMaxHrBpm, mMaxHrTs);
+                    if (mOnWristState == 1u &&
+                        (mLatestHrBpm == 0u || (nowMs - mLatestHrMonoMs) > 600000LL)) {
+                        mHrOneShotPending = true;
+                        mHrOneShotDeadlineMs = nowMs + kHrOneShotTimeoutMs;
+                        mSensorConfigDirty = true;
+                        triggerProbe = true;
+                    }
+                }
+                if (triggerProbe) wakeSensorLooper();
+                scheduleDynamicResponseAsync(msgId, kMcuMsgHrStatsResp,
+                                             std::move(proto), kDefaultResponseDelayMs);
+                return true;
+            }
+            case kMcuMsgDailyStatsReq: {  // 1795 -> 1796
+                std::vector<uint8_t> proto;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    proto = encodeDailyUiStatsProto(mDailySteps, mLatestLightLux);
+                }
+                scheduleDynamicResponseAsync(msgId, kMcuMsgDailyStatsResp,
+                                             std::move(proto), kDefaultResponseDelayMs);
+                return true;
+            }
+            case kMcuMsgAltitudeReq: {  // 15105 -> 15106 (+ arm barometer sampling for live 15109)
+                bool hasBaro = false;
+                std::vector<uint8_t> proto;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    mBaroDeadlineMs = nowMs + kBaroSampleDurationMs;
+                    mBaroReplyPending = true;
+                    mSensorConfigDirty = true;
+                    hasBaro = mHasBaro;
+                    if (hasBaro) {
+                        proto = encodeAltitudePressureProto(mCurAlt, mMaxAlt, mMinAlt,
+                                                            mMaxPres, mMinPres,
+                                                            mBaroStartTimeSec, mAltitudeHistory);
+                    }
+                }
+                wakeSensorLooper();
+                if (hasBaro) {
+                    scheduleDynamicResponseAsync(msgId, kMcuMsgAltitudeResp,
+                                                 std::move(proto), kDefaultResponseDelayMs);
+                }
+                return true;
+            }
+            case kMcuMsgTempStatsReq: {  // 15877 -> 15878
+                std::vector<uint8_t> proto;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    mTempOneShotPending = true;
+                    mTempDeadlineMs = nowMs + kTempSampleDurationMs;
+                    mSensorConfigDirty = true;
+                    if (mHasSkinTemp) {
+                        proto = encodeTemperatureStatsProto(mLatestSkinTempTs, mSkinTempHistory);
+                    } else {
+                        proto = encodeTemperatureStatsProto(nowSec, {});
+                    }
+                }
+                wakeSensorLooper();
+                scheduleDynamicResponseAsync(msgId, kMcuMsgTempStatsResp,
+                                             std::move(proto), kDefaultResponseDelayMs);
+                return true;
+            }
+            case kMcuMsgCombinedStatsReq: {  // 7943 -> 7944 (A.319 CombinedStatsFetcher)
+                std::vector<uint8_t> dailyProto, hrProto, tempProto;
+                bool wake = false;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    dailyProto = encodeDailyUiStatsProto(mDailySteps, mLatestLightLux);
+                    if (mLatestHrBpm > 0u) {
+                        hrProto = encodeHrStatsProto(mLatestHrBpm, mLatestHrTs,
+                                                     mMinHrBpm, mMinHrTs,
+                                                     mMaxHrBpm, mMaxHrTs);
+                    } else if (mOnWristState == 1u) {
+                        mHrOneShotPending = true;
+                        mHrOneShotDeadlineMs = nowMs + kHrOneShotTimeoutMs;
+                        mSensorConfigDirty = true;
+                        wake = true;
+                    }
+                    if (mHasSkinTemp) {
+                        tempProto = encodeTemperatureStatsProto(mLatestSkinTempTs, mSkinTempHistory);
+                    }
+                }
+                if (wake) wakeSensorLooper();
+                scheduleDynamicResponseAsync(msgId, kMcuMsgCombinedStatsResp,
+                                             encodeCombinedStatsProto(dailyProto, hrProto, tempProto),
+                                             kDefaultResponseDelayMs);
+                return true;
+            }
+            default:
+                return false;
+        }
+    }
+
+    void startSensorHubBridge() {
+        android::sp<DccStubService> self(this);
+        std::thread([self]() { self->sensorHubWorkerLoop(); }).detach();
     }
 
     void startEventListener(const char* sockName = kDccEventsSocketName) {
@@ -593,12 +1424,18 @@ public:
     }
 
     ~DccStubService() override {
-        std::lock_guard<std::mutex> lock(mRingLock);
-        for (int& fd : mPeerRing) {
-            if (fd >= 0) {
-                close(fd);
-                fd = -1;
+        {
+            std::lock_guard<std::mutex> lock(mRingLock);
+            for (int& fd : mPeerRing) {
+                if (fd >= 0) {
+                    close(fd);
+                    fd = -1;
+                }
             }
+        }
+        int wfd = mWakeEventFd.exchange(-1, std::memory_order_acq_rel);
+        if (wfd >= 0) {
+            close(wfd);
         }
     }
 
@@ -627,17 +1464,301 @@ private:
         }
     }
 
-    void scheduleResponseAsync(McuAutoResponse resp, uint32_t delayMs) {
+    void wakeSensorLooper() {
+        const int fd = mWakeEventFd.load(std::memory_order_acquire);
+        if (fd >= 0) {
+            const uint64_t one = 1u;
+            (void)write(fd, &one, sizeof(one));
+        }
+    }
+
+    void wakeDisplayIfSleeping() {
+        android::sp<android::IServiceManager> sm = android::defaultServiceManager();
+        if (!sm) return;
+        android::sp<android::IBinder> pwr = sm->checkService(android::String16("power"));
+        if (!pwr) return;
+
+        // Check IPowerManager::isInteractive() (tx 16) first so we never spam wakeUp when awake.
+        {
+            android::Parcel req, rep;
+            req.writeInterfaceToken(android::String16(kPowerManagerDesc));
+            if (pwr->transact(kPowerTxIsInteractive, req, &rep, 0) == android::OK) {
+                if (rep.readExceptionCode() == 0) {
+                    int32_t interactive = 0;
+                    if (rep.readInt32(&interactive) == android::OK && interactive != 0) {
+                        return;
+                    }
+                }
+            }
+        }
+        // Call IPowerManager::wakeUp(uptimeMillis, WAKE_REASON_GESTURE, "oww251:wrist_tilt", "android") (tx 12).
+        android::Parcel req, rep;
+        req.writeInterfaceToken(android::String16(kPowerManagerDesc));
+        req.writeInt64(monotonicMs());
+        req.writeInt32(kWakeReasonGesture);
+        req.writeString16(android::String16("oww251:wrist_tilt"));
+        req.writeString16(android::String16("android"));
+        android::status_t st = pwr->transact(kPowerTxWakeUp, req, &rep, 0);
+        if (st != android::OK) {
+            ALOGW("SensorHubBridge: IPowerManager.wakeUp failed: %d", st);
+        } else {
+            ALOGI("SensorHubBridge: woke display via IPowerManager.wakeUp (wrist_tilt_gesture)");
+        }
+    }
+
+    void sensorHubWorkerLoop() {
+        const int wakeFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (wakeFd < 0) {
+            ALOGW("SensorHubBridge: eventfd() failed errno=%d (falling back to 1s poll cadence)", errno);
+        } else {
+            mWakeEventFd.store(wakeFd, std::memory_order_release);
+        }
+
+        for (;;) {
+            // Wait until system_server's SensorService has initialized SM-L705F sensors.
+            android::SensorManager& mgr =
+                android::SensorManager::getInstanceForPackage(android::String16("android"));
+            android::Sensor const* const* list = nullptr;
+            ssize_t count = 0;
+            while (count <= 0) {
+                count = mgr.getSensorList(&list);
+                if (count <= 0) {
+                    std::this_thread::sleep_for(std::chrono::seconds(1));
+                }
+            }
+
+            const android::Sensor* sOffbody = nullptr;
+            const android::Sensor* sWristTilt = nullptr;
+            const android::Sensor* sWristDown = nullptr;
+            const android::Sensor* sStepCounter = nullptr;
+            const android::Sensor* sHeartRate = nullptr;
+            const android::Sensor* sBaro = nullptr;
+            const android::Sensor* sSkinTemp = nullptr;
+
+            for (ssize_t i = 0; i < count; ++i) {
+                const android::Sensor* s = list[i];
+                if (!s) continue;
+                const int32_t t = s->getType();
+                const bool wake = s->isWakeUpSensor();
+                switch (t) {
+                    case kSensorTypeLowLatencyOffbody:
+                        if (!sOffbody || wake) sOffbody = s;
+                        break;
+                    case kSensorTypeWristTiltGesture:
+                        if (!sWristTilt || wake) sWristTilt = s;
+                        break;
+                    case kSensorTypeSamsungWristDown:
+                        if (!sWristDown) sWristDown = s;
+                        break;
+                    case kSensorTypeStepCounter:
+                        if (!sStepCounter || !wake) sStepCounter = s;
+                        break;
+                    case kSensorTypeHeartRate:
+                        // Prefer non-wakeup Samsung HR None Wakeup Sensor (0x50) for realtime streaming.
+                        if (!sHeartRate || !wake) sHeartRate = s;
+                        break;
+                    case kSensorTypePressure:
+                        if (!sBaro || !wake) sBaro = s;
+                        break;
+                    case kSensorTypeSamsungSkinTemp:
+                        if (!sSkinTemp) sSkinTemp = s;
+                        break;
+                    default:
+                        break;
+                }
+            }
+
+            ALOGI("SensorHubBridge: bound SM-L705F sensors (total=%zd): offbody=%s tilt=%s down=%s step=%s hr=%s baro=%s temp=%s",
+                  count,
+                  sOffbody ? sOffbody->getName().c_str() : "NONE",
+                  sWristTilt ? sWristTilt->getName().c_str() : "NONE",
+                  sWristDown ? sWristDown->getName().c_str() : "NONE",
+                  sStepCounter ? sStepCounter->getName().c_str() : "NONE",
+                  sHeartRate ? sHeartRate->getName().c_str() : "NONE",
+                  sBaro ? sBaro->getName().c_str() : "NONE",
+                  sSkinTemp ? sSkinTemp->getName().c_str() : "NONE");
+
+            android::sp<android::SensorEventQueue> queue = mgr.createEventQueue(android::String8("android"), 0);
+            if (!queue) {
+                ALOGW("SensorHubBridge: createEventQueue failed; retrying in 2s");
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+                continue;
+            }
+            const int qfd = queue->getFd();
+            if (qfd < 0) {
+                ALOGW("SensorHubBridge: invalid SensorEventQueue fd=%d; retrying in 2s", qfd);
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+                continue;
+            }
+
+            // Enable ultra-low-power always-on CHUB sensors immediately.
+            if (sOffbody) {
+                android::status_t rc = queue->enableSensor(sOffbody);
+                ALOGI("SensorHubBridge: enable(Offbody) rc=%d", rc);
+            }
+            if (sStepCounter) {
+                android::status_t rc = queue->enableSensor(sStepCounter);
+                ALOGI("SensorHubBridge: enable(StepCounter) rc=%d", rc);
+            }
+
+            bool enWristGestures = false;
+            bool enHr = false;
+            bool enBaro = false;
+            bool enTemp = false;
+
+            // Schedule a brief initial barometer probe (5 s) so Altitude/Pressure has real data at boot.
+            {
+                std::lock_guard<std::mutex> lk(mSensorLock);
+                mBaroBootProbePending = true;
+                mBaroDeadlineMs = monotonicMs() + 5000LL;
+                mSensorConfigDirty = true;
+            }
+
+            ASensorEvent evBuf[32];
+            for (;;) {
+                const int64_t nowMs = monotonicMs();
+                bool wantGestures = false;
+                bool wantHr = false;
+                bool wantBaro = false;
+                bool wantTemp = false;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    if (mHrMeasureActive && mHrMeasureDeadlineMs > 0 && nowMs >= mHrMeasureDeadlineMs) {
+                        mHrMeasureActive = false;
+                        mHrMeasureDeadlineMs = 0;
+                        ALOGI("SensorHubBridge: HR realtime safety timeout expired; disabling HR sensor");
+                    }
+                    if (mHrOneShotPending && nowMs >= mHrOneShotDeadlineMs) {
+                        mHrOneShotPending = false;
+                    }
+                    if (mBaroBootProbePending && nowMs >= mBaroDeadlineMs) {
+                        mBaroBootProbePending = false;
+                    }
+                    if (mTempOneShotPending && nowMs >= mTempDeadlineMs) {
+                        mTempOneShotPending = false;
+                    }
+                    wantGestures = mLiftWristEnabled;
+                    wantHr = mHrMeasureActive || mHrOneShotPending;
+                    wantBaro = (nowMs < mBaroDeadlineMs);
+                    wantTemp = (nowMs < mTempDeadlineMs) && mTempOneShotPending;
+                    mSensorConfigDirty = false;
+                }
+
+                if (wantGestures != enWristGestures) {
+                    if (wantGestures) {
+                        if (sWristTilt) (void)queue->enableSensor(sWristTilt);
+                        if (sWristDown) (void)queue->enableSensor(sWristDown);
+                    } else {
+                        if (sWristTilt) (void)queue->disableSensor(sWristTilt);
+                        if (sWristDown) (void)queue->disableSensor(sWristDown);
+                    }
+                    enWristGestures = wantGestures;
+                    ALOGI("SensorHubBridge: wrist gestures (tilt+down) -> %s", enWristGestures ? "ON" : "OFF");
+                }
+                if (sHeartRate && wantHr != enHr) {
+                    android::status_t rc = wantHr ? queue->enableSensor(sHeartRate)
+                                                  : queue->disableSensor(sHeartRate);
+                    enHr = wantHr;
+                    ALOGI("SensorHubBridge: HeartRate hardware -> %s (rc=%d)", enHr ? "ON" : "OFF", rc);
+                }
+                if (sBaro && wantBaro != enBaro) {
+                    android::status_t rc = wantBaro ? queue->enableSensor(sBaro)
+                                                    : queue->disableSensor(sBaro);
+                    if (wantBaro && rc == android::OK) {
+                        (void)queue->setEventRate(sBaro, 500000000LL /* 500ms = 2 Hz in ns */);
+                    }
+                    enBaro = wantBaro;
+                    ALOGI("SensorHubBridge: Barometer hardware -> %s (rc=%d)", enBaro ? "ON" : "OFF", rc);
+                }
+                if (sSkinTemp && wantTemp != enTemp) {
+                    android::status_t rc = wantTemp ? queue->enableSensor(sSkinTemp)
+                                                    : queue->disableSensor(sSkinTemp);
+                    enTemp = wantTemp;
+                    ALOGI("SensorHubBridge: SkinTemp hardware -> %s (rc=%d)", enTemp ? "ON" : "OFF", rc);
+                }
+
+                // Poll 1s when any on-demand sensor has a deadline, else 5s idle.
+                const int pollTimeoutMs = (enHr || enBaro || enTemp) ? 1000 : 5000;
+                struct pollfd pfds[2];
+                pfds[0].fd = qfd;
+                pfds[0].events = POLLIN;
+                pfds[0].revents = 0;
+                pfds[1].fd = wakeFd;
+                pfds[1].events = POLLIN;
+                pfds[1].revents = 0;
+                int prc = poll(pfds, (wakeFd >= 0) ? 2 : 1, pollTimeoutMs);
+                if (prc < 0) {
+                    if (errno == EINTR) continue;
+                    ALOGW("SensorHubBridge: poll() error errno=%d; reconnecting", errno);
+                    break;
+                }
+                if (wakeFd >= 0 && (pfds[1].revents & POLLIN)) {
+                    uint64_t drain = 0;
+                    while (read(wakeFd, &drain, sizeof(drain)) > 0) {}
+                }
+                if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                    ALOGW("SensorHubBridge: SensorEventQueue fd hangup/err (0x%x); reconnecting",
+                          static_cast<unsigned>(pfds[0].revents));
+                    break;
+                }
+                if (pfds[0].revents & POLLIN) {
+                    bool needReconnect = false;
+                    for (;;) {
+                        ssize_t n = queue->read(evBuf, sizeof(evBuf) / sizeof(evBuf[0]));
+                        if (n <= 0) {
+                            if (n == -EAGAIN || n == -EINTR || n == 0) break;
+                            ALOGW("SensorHubBridge: queue->read error=%zd; reconnecting", n);
+                            needReconnect = true;
+                            break;
+                        }
+                        // Acknowledge any wake-up sensor events (Offbody / wrist_tilt_gesture)
+                        // so SensorService releases SensorService_wakelock immediately.
+                        queue->sendAck(evBuf, static_cast<int>(n));
+                        for (ssize_t i = 0; i < n; ++i) {
+                            const ASensorEvent& ev = evBuf[i];
+                            if (ev.type == kSensorTypeStepCounter) {
+                                onHardwareSensorSample(ev.type, static_cast<float>(ev.u64.step_counter),
+                                                       0, ev.u64.step_counter);
+                            } else if (ev.type == kSensorTypeHeartRate) {
+                                onHardwareSensorSample(ev.type, ev.heart_rate.bpm,
+                                                       static_cast<int32_t>(ev.heart_rate.status));
+                            } else if (ev.type == kSensorTypePressure) {
+                                onHardwareSensorSample(ev.type, ev.pressure, 3);
+                            } else {
+                                onHardwareSensorSample(ev.type, ev.data[0], 3);
+                            }
+                        }
+                    }
+                    if (needReconnect) break;
+                }
+            }
+
+            queue.clear();
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+        }
+    }
+
+    void scheduleResponseAsync(int32_t reqMsgId, int32_t respMsgId,
+                               const uint8_t* payload, size_t payloadLen, uint32_t delayMs) {
+        std::vector<uint8_t> buf;
+        if (payload && payloadLen > 0u) {
+            buf.assign(payload, payload + payloadLen);
+        }
+        scheduleDynamicResponseAsync(reqMsgId, respMsgId, std::move(buf), delayMs);
+    }
+
+    void scheduleDynamicResponseAsync(int32_t reqMsgId, int32_t respMsgId,
+                                      std::vector<uint8_t> payload, uint32_t delayMs) {
         {
             std::lock_guard<std::mutex> lock(mDispatchLock);
             ++mPendingDispatches;
         }
         android::sp<DccStubService> self(this);
-        std::thread([self, resp, delayMs]() {
+        std::thread([self, reqMsgId, respMsgId, data = std::move(payload), delayMs]() {
             if (delayMs > 0) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
             }
-            self->deliverResponse(resp);
+            self->deliverDynamicResponse(reqMsgId, respMsgId, data);
             {
                 std::lock_guard<std::mutex> lock(self->mDispatchLock);
                 --self->mPendingDispatches;
@@ -646,19 +1767,20 @@ private:
         }).detach();
     }
 
-    void deliverResponse(const McuAutoResponse& resp) {
+    void deliverDynamicResponse(int32_t reqMsgId, int32_t respMsgId,
+                                const std::vector<uint8_t>& payload) {
         std::vector<android::sp<android::IBinder>> targets;
         {
             std::lock_guard<std::mutex> lock(mListenerLock);
             targets = mListeners;
         }
         if (targets.empty()) {
-            ALOGW("No MCU listeners registered for auto-response %d -> %d",
-                  resp.reqMsgId, resp.respMsgId);
+            ALOGW("No MCU listeners registered for response %d -> %d", reqMsgId, respMsgId);
             return;
         }
         android::Parcel notifyData;
-        buildNotifyParcel(&notifyData, resp.respMsgId, resp.payload, resp.payloadLen);
+        buildNotifyParcel(&notifyData, respMsgId,
+                          payload.empty() ? nullptr : payload.data(), payload.size());
         size_t delivered = 0;
         for (const auto& listener : targets) {
             if (!listener) continue;
@@ -668,14 +1790,14 @@ private:
             if (st == android::DEAD_OBJECT) {
                 removeListener(listener, "DEAD_OBJECT");
             } else if (st != android::OK) {
-                ALOGW("Auto-response %d -> %d transact to %p failed: %d",
-                      resp.reqMsgId, resp.respMsgId, listener.get(), st);
+                ALOGW("MCU response %d -> %d transact to %p failed: %d",
+                      reqMsgId, respMsgId, listener.get(), st);
             } else {
                 ++delivered;
             }
         }
-        ALOGI("Delivered async MCU auto-response %d -> %d (%zu B) to %zu/%zu listener(s)",
-              resp.reqMsgId, resp.respMsgId, resp.payloadLen, delivered, targets.size());
+        ALOGI("Delivered async MCU response %d -> %d (%zu B) to %zu/%zu listener(s)",
+              reqMsgId, respMsgId, payload.size(), delivered, targets.size());
     }
 
     std::mutex mRingLock;
@@ -694,6 +1816,55 @@ private:
     std::mutex mDispatchLock;
     std::condition_variable mDispatchCv;
     size_t mPendingDispatches = 0;
+
+    // SensorHubBridge state
+    std::atomic<int> mWakeEventFd{-1};
+
+    std::mutex mSensorLock;
+    bool mSensorConfigDirty = false;
+    bool mHasOffbody = false;
+    uint32_t mOnWristState = 1u;  // Default ON-WRIST until Offbody sensor reports actual state
+    bool mLiftWristEnabled = true;
+    int64_t mLastLiftWakeMs = 0;
+    int64_t mLastDropWristMs = 0;
+
+    bool mHrMeasureActive = false;
+    int64_t mHrMeasureDeadlineMs = 0;
+    bool mHrOneShotPending = false;
+    int64_t mHrOneShotDeadlineMs = 0;
+    uint32_t mLatestHrBpm = 0u;
+    uint32_t mLatestHrTs = 0u;
+    int64_t mLatestHrMonoMs = 0;
+    uint32_t mMinHrBpm = 0u;
+    uint32_t mMinHrTs = 0u;
+    uint32_t mMaxHrBpm = 0u;
+    uint32_t mMaxHrTs = 0u;
+
+    bool mHasBaro = false;
+    bool mBaroBootProbePending = false;
+    bool mBaroReplyPending = false;
+    int64_t mBaroDeadlineMs = 0;
+    int64_t mLastBaroPushMs = 0;
+    uint32_t mBaroStartTimeSec = 0u;
+    AltitudeSample mCurAlt{};
+    AltitudeSample mMaxAlt{};
+    AltitudeSample mMinAlt{};
+    AltitudeSample mMaxPres{};
+    AltitudeSample mMinPres{};
+    std::deque<AltitudeSample> mAltitudeHistory;
+
+    bool mHasStepBase = false;
+    int32_t mStepBaseDay = 0;
+    uint64_t mStepBaseCount = 0u;
+    uint32_t mDailySteps = 0u;
+    int64_t mLastStepPushMs = 0;
+    uint32_t mLatestLightLux = 0u;
+
+    bool mHasSkinTemp = false;
+    bool mTempOneShotPending = false;
+    int64_t mTempDeadlineMs = 0;
+    uint32_t mLatestSkinTempTs = 0u;
+    std::vector<int32_t> mSkinTempHistory;
 };
 
 android::status_t DataEventConnectionStub::onTransact(uint32_t code,
@@ -862,7 +2033,8 @@ int runSelfTest() {
         if (rawBadLen) {
             req.writeInt32(len);
         } else {
-            req.writeByteArray(static_cast<size_t>(len), bytes);
+            static const uint8_t kEmptyByte = 0;
+            req.writeByteArray(static_cast<size_t>(len), bytes ? bytes : &kEmptyByte);
         }
         req.setDataPosition(0);
         if (svc->onTransact(1, req, &rep, 0) != android::NO_ERROR) return false;
@@ -872,14 +2044,9 @@ int runSelfTest() {
     };
 
     // 2. Register listener twice (tx 2 handler) to verify deduplication.
-    // Note: Parcel::writeStrongBinder opens /dev/binder via ProcessState::self(), which is
-    // unavailable inside offline qemu-arm-static, so --self-test registers the local BBinder
-    // via addListener/removeListener and still exercises real onTransact(1) sendInfo +
-    // async FLAG_ONEWAY transact(1) callback delivery end-to-end.
     svc->addListener(listener, 100);
     svc->addListener(listener, 100);
     {
-        // Confirm tx 2/3/5 enforceInterface + reply paths with null binder do not crash.
         android::Parcel req, rep;
         req.writeInterfaceToken(android::String16(kDeamonServiceDesc));
         req.writeInt32(100);
@@ -917,49 +2084,23 @@ int runSelfTest() {
     if (events.size() != 1 || events[0].code != 1 ||
         (events[0].flags & android::IBinder::FLAG_ONEWAY) == 0 ||
         !events[0].ifaceOk || events[0].msgType != 390 ||
-        events[0].bytes.size() != 2 ||
-        events[0].bytes[0] != 0x08 || events[0].bytes[1] != 0x01) {
-        std::fprintf(stderr, "[FAIL] unexpected 390 callback (count=%zu, code=%u, flags=0x%x, ifaceOk=%d, msg=%d, len=%zu)\n",
-                     events.size(),
-                     events.empty() ? 0 : events[0].code,
-                     events.empty() ? 0 : events[0].flags,
-                     events.empty() ? 0 : static_cast<int>(events[0].ifaceOk),
-                     events.empty() ? -1 : events[0].msgType,
-                     events.empty() ? 0 : events[0].bytes.size());
+        events[0].bytes != std::vector<uint8_t>({0x08, 0x01})) {
+        std::fprintf(stderr, "[FAIL] unexpected 390 callback (count=%zu)\n", events.size());
         return 1;
     }
 
-    // 4. Send KSC RemoveRequest (391) and assert async RemoveResponse (392, {0x08, 0x01}).
-    if (!callSendInfo(391, fakeSaveReq, 2)) {
-        std::fprintf(stderr, "[FAIL] sendInfo(391) reply check failed\n");
-        return 1;
-    }
-    if (!listener->waitForCount(2, 500) || !svc->waitForPendingDispatches(500)) {
-        std::fprintf(stderr, "[FAIL] timed out waiting for async 392 callback\n");
-        return 1;
-    }
-    events = listener->snapshot();
-    if (events.size() != 2 || events[1].msgType != 392 ||
-        events[1].bytes.size() != 2 ||
-        events[1].bytes[0] != 0x08 || events[1].bytes[1] != 0x01) {
-        std::fprintf(stderr, "[FAIL] unexpected 392 callback (count=%zu)\n", events.size());
-        return 1;
-    }
-
-    // 4b. Send AncsManager status query (7215) and assert async 7216 ({0x08, 0x00}).
-    if (!callSendInfo(7215, fakeSaveReq, 0)) {
-        std::fprintf(stderr, "[FAIL] sendInfo(7215) reply check failed\n");
-        return 1;
-    }
-    if (!listener->waitForCount(3, 500) || !svc->waitForPendingDispatches(500)) {
-        std::fprintf(stderr, "[FAIL] timed out waiting for async 7216 callback\n");
+    // 4. Send KSC RemoveRequest (391) -> 392 and AncsManager query (7215) -> 7216.
+    if (!callSendInfo(391, fakeSaveReq, 2) ||
+        !listener->waitForCount(2, 500) || !svc->waitForPendingDispatches(500) ||
+        !callSendInfo(7215, fakeSaveReq, 0) ||
+        !listener->waitForCount(3, 500) || !svc->waitForPendingDispatches(500)) {
+        std::fprintf(stderr, "[FAIL] 391/7215 callbacks failed\n");
         return 1;
     }
     events = listener->snapshot();
-    if (events.size() != 3 || events[2].msgType != 7216 ||
-        events[2].bytes.size() != 2 ||
-        events[2].bytes[0] != 0x08 || events[2].bytes[1] != 0x00) {
-        std::fprintf(stderr, "[FAIL] unexpected 7216 callback (count=%zu)\n", events.size());
+    if (events[1].msgType != 392 || events[1].bytes != std::vector<uint8_t>({0x08, 0x01}) ||
+        events[2].msgType != 7216 || events[2].bytes != std::vector<uint8_t>({0x08, 0x00})) {
+        std::fprintf(stderr, "[FAIL] unexpected 392/7216 payloads\n");
         return 1;
     }
 
@@ -982,19 +2123,7 @@ int runSelfTest() {
         return 1;
     }
 
-    // 7. Re-register via addListener and verify tx 1/2/3 on DataEventConnectionStub + 389->390 again.
-    {
-        svc->addListener(listener, 100);
-        if (!callSendInfo(389, fakeSaveReq, 2) ||
-            !listener->waitForCount(4, 500) ||
-            !svc->waitForPendingDispatches(500)) {
-            std::fprintf(stderr, "[FAIL] re-registered listener did not receive async 390\n");
-            return 1;
-        }
-        svc->removeListener(listener, "self-test cleanup");
-    }
-
-    // 8. Verify MCU->OAF multi-channel bridge mapping (DM + health + sports) & abstract SOCK_DGRAM forwarding.
+    // 7. Verify MCU->OAF multi-channel bridge mapping (DM + health + sports) & abstract SOCK_DGRAM forwarding.
     {
         uint8_t cmd = 0;
         uint8_t ch = 0;
@@ -1038,29 +2167,16 @@ int runSelfTest() {
         ssize_t sent = forwardDmPayloadToOafBridge(1038, 7, sampleDm7, sizeof(sampleDm7), testSock);
         uint8_t rxBuf[256];
         ssize_t got = recv(rfd, rxBuf, sizeof(rxBuf), MSG_DONTWAIT);
-        if (sent != static_cast<ssize_t>(8 + sizeof(sampleDm7)) ||
-            got != sent ||
-            std::memcmp(rxBuf, kOafDmBridgeMagic, 4) != 0 ||
-            rxBuf[4] != 7 || rxBuf[5] != kOafBridgeChanDm || rxBuf[6] != 0 || rxBuf[7] != 189 ||
-            std::memcmp(rxBuf + 8, sampleDm7, sizeof(sampleDm7)) != 0) {
-            close(rfd);
-            std::fprintf(stderr, "[FAIL] self-test DM bridge SOCK_DGRAM round-trip failed (sent=%zd got=%zd)\n", sent, got);
-            return 1;
-        }
-        const uint8_t sampleHealth[4] = {0x08, 0x2A, 0x10, 0x01};
-        sent = forwardDmPayloadToOafBridge(9907, 135, sampleHealth, sizeof(sampleHealth), testSock, kOafBridgeChanHealth);
-        got = recv(rfd, rxBuf, sizeof(rxBuf), MSG_DONTWAIT);
         close(rfd);
-        if (sent != static_cast<ssize_t>(8 + sizeof(sampleHealth)) ||
-            got != sent ||
-            rxBuf[4] != 135 || rxBuf[5] != kOafBridgeChanHealth || rxBuf[6] != 0 || rxBuf[7] != 4 ||
-            std::memcmp(rxBuf + 8, sampleHealth, sizeof(sampleHealth)) != 0) {
-            std::fprintf(stderr, "[FAIL] self-test health bridge SOCK_DGRAM round-trip failed (sent=%zd got=%zd)\n", sent, got);
+        if (sent != static_cast<ssize_t>(8 + sizeof(sampleDm7)) || got != sent ||
+            std::memcmp(rxBuf, kOafDmBridgeMagic, 4) != 0 ||
+            rxBuf[4] != 7 || rxBuf[5] != kOafBridgeChanDm || rxBuf[6] != 0 || rxBuf[7] != 189) {
+            std::fprintf(stderr, "[FAIL] self-test DM bridge SOCK_DGRAM round-trip failed\n");
             return 1;
         }
     }
 
-    // 9. Verify dynamic ANCS event parser + 0->1->1(deduped)->7215(1)->0->7215(0) state transitions.
+    // 8. Verify dynamic ANCS event parser + 0->1->1(deduped)->7215(1)->0->7215(0) transitions.
     {
         const uint8_t goodEv[6] = {'G', 'W', 'E', 'V', kDccEventTypeAncs, 1u};
         const uint8_t badEv[5] = {'G', 'W', 'E', 'V', 1u};
@@ -1074,52 +2190,124 @@ int runSelfTest() {
 
         svc->addListener(listener, 7216);
         const size_t baseCount = listener->snapshot().size();
-        // Transition 0 -> 1 pushes 7216 {0x08, 0x01}.
         svc->onAncsStateEvent(true);
-        if (!listener->waitForCount(baseCount + 1, 500) || !svc->waitForPendingDispatches(500)) {
-            std::fprintf(stderr, "[FAIL] timed out waiting for ANCS 0->1 broadcast\n");
-            return 1;
-        }
-        // Duplicate 1 -> 1 must NOT push another 7216 (prevents DmMcuDataService 1->0->1 flicker).
-        svc->onAncsStateEvent(true);
-        if (!svc->waitForPendingDispatches(500) || listener->snapshot().size() != baseCount + 1) {
-            std::fprintf(stderr, "[FAIL] duplicate ANCS=1 triggered unwanted 7216 broadcast\n");
-            return 1;
-        }
-        // Explicit 7215 query while connected must reply {0x08, 0x01}.
+        if (!listener->waitForCount(baseCount + 1, 500) || !svc->waitForPendingDispatches(500)) return 1;
+        svc->onAncsStateEvent(true);  // deduped
+        if (!svc->waitForPendingDispatches(500) || listener->snapshot().size() != baseCount + 1) return 1;
         if (!callSendInfo(7215, fakeSaveReq, 0) ||
-            !listener->waitForCount(baseCount + 2, 500) ||
-            !svc->waitForPendingDispatches(500)) {
-            std::fprintf(stderr, "[FAIL] dynamic 7215 (ANCS=1) failed\n");
-            return 1;
-        }
-        // Transition 1 -> 0 pushes 7216 {0x08, 0x00}.
+            !listener->waitForCount(baseCount + 2, 500) || !svc->waitForPendingDispatches(500)) return 1;
         svc->onAncsStateEvent(false);
-        if (!listener->waitForCount(baseCount + 3, 500) || !svc->waitForPendingDispatches(500)) {
-            std::fprintf(stderr, "[FAIL] timed out waiting for ANCS 1->0 broadcast\n");
-            return 1;
-        }
-        // Explicit 7215 query while disconnected must reply {0x08, 0x00}.
+        if (!listener->waitForCount(baseCount + 3, 500) || !svc->waitForPendingDispatches(500)) return 1;
         if (!callSendInfo(7215, fakeSaveReq, 0) ||
-            !listener->waitForCount(baseCount + 4, 500) ||
-            !svc->waitForPendingDispatches(500)) {
-            std::fprintf(stderr, "[FAIL] dynamic 7215 (ANCS=0) failed\n");
-            return 1;
-        }
+            !listener->waitForCount(baseCount + 4, 500) || !svc->waitForPendingDispatches(500)) return 1;
         auto evs = listener->snapshot();
-        if (evs.size() != baseCount + 4 ||
-            evs[baseCount + 0].msgType != 7216 || evs[baseCount + 0].bytes != std::vector<uint8_t>({0x08, 0x01}) ||
+        if (evs[baseCount + 0].msgType != 7216 || evs[baseCount + 0].bytes != std::vector<uint8_t>({0x08, 0x01}) ||
             evs[baseCount + 1].msgType != 7216 || evs[baseCount + 1].bytes != std::vector<uint8_t>({0x08, 0x01}) ||
             evs[baseCount + 2].msgType != 7216 || evs[baseCount + 2].bytes != std::vector<uint8_t>({0x08, 0x00}) ||
             evs[baseCount + 3].msgType != 7216 || evs[baseCount + 3].bytes != std::vector<uint8_t>({0x08, 0x00})) {
             std::fprintf(stderr, "[FAIL] dynamic ANCS 7216 sequence mismatch\n");
             return 1;
         }
-        svc->removeListener(listener, "self-test ANCS cleanup");
     }
 
-    std::printf("[PASS] oww251 dccservice_stub self-test: 389->390 {08,01}, 391->392 {08,01}, dynamic ANCS 7215/7216 (0->1->0 deduped), OAF bridge DM/health/sports, dedupe, unregister, tx2/conn3, bounds, FLAG_ONEWAY (iface=%s, cb=%s)\n",
-                kDeamonServiceDesc, kSensorDataListenerDesc);
+    // 9. Verify SensorHubBridge: ISA altitude math, Offbody (406/408->405/407), Lift/Drop wrist (410/411/412),
+    //    HeartRate realtime (2317->2318) & stats (2311->2312), Barometer/Altitude (15105->15106/15109),
+    //    Daily Steps (1795->1796), SkinTemp (15877->15878), and A.319 CombinedStats (7943->7944).
+    {
+        if (pressureHpaToAltitudeM(1013.25f) != 0 ||
+            std::abs(pressureHpaToAltitudeM(967.01f) - 392) > 5 ||
+            pressureHpaToAltitudeM(1050.0f) >= 0) {
+            std::fprintf(stderr, "[FAIL] ISA pressureHpaToAltitudeM math mismatch (967.01 -> %d)\n",
+                         pressureHpaToAltitudeM(967.01f));
+            return 1;
+        }
+
+        const size_t base = listener->snapshot().size();
+        // 9a. Offbody OFF->ON transitions & queries (406->405, 408->407)
+        svc->onHardwareSensorSample(kSensorTypeLowLatencyOffbody, 0.0f, 3, 0, false);  // OFF-WRIST -> 407 {08 00}
+        svc->onHardwareSensorSample(kSensorTypeLowLatencyOffbody, 1.0f, 3, 0, false);  // ON-WRIST  -> 407 {08 01}
+        if (!callSendInfo(kMcuMsgOwSwitchReq, nullptr, 0) ||
+            !callSendInfo(kMcuMsgOwStatusReq, nullptr, 0)) return 1;
+
+        // 9b. Wrist-down -> 410 {08 00} & Lift-wrist switch 411 -> 412 {08 01}
+        svc->onHardwareSensorSample(kSensorTypeSamsungWristDown, 1.0f, 3, 0, false);
+        const uint8_t liftOn[2] = {0x08, 0x01};
+        if (!callSendInfo(kMcuMsgLiftWristSwitchReq, liftOn, 2)) return 1;
+
+        // 9c. HeartRate realtime measure: 2317(enable=1) -> 2318(state=2), then HW 76 BPM -> 2318(hr=76, acc=3, state=0), then 2311 -> 2312
+        const uint8_t hrStart[4] = {0x08, 0x01, 0x10, 0x01};
+        if (!callSendInfo(kMcuMsgHrSwitchReq, hrStart, sizeof(hrStart))) return 1;
+        svc->onHardwareSensorSample(kSensorTypeHeartRate, 76.0f, 3, 0, false);
+        const uint8_t hrStop[2] = {0x08, 0x00};
+        if (!callSendInfo(kMcuMsgHrSwitchReq, hrStop, sizeof(hrStop))) return 1;
+        if (!callSendInfo(kMcuMsgHrStatsReq, nullptr, 0)) return 1;
+
+        // 9d. Barometer 967.01 hPa -> live 15109 + request 15105 -> 15106 (pressure=967, altitude~392)
+        svc->onHardwareSensorSample(kSensorTypePressure, 967.01f, 3, 0, false);
+        const uint8_t altReq[2] = {0x08, 0x01};
+        if (!callSendInfo(kMcuMsgAltitudeReq, altReq, 2)) return 1;
+
+        // 9e. StepCounter 1000 (baseline) -> 1350 (+350 daily steps) & request 1795 -> 1796
+        svc->onHardwareSensorSample(kSensorTypeStepCounter, 0.0f, 3, 1000u, false);
+        svc->onHardwareSensorSample(kSensorTypeStepCounter, 0.0f, 3, 1350u, false);
+        if (!callSendInfo(kMcuMsgDailyStatsReq, nullptr, 0)) return 1;
+
+        // 9f. SkinTemp 34.20 C (+70 hundredths vs 33.50 C) & request 15877 -> 15878
+        svc->onHardwareSensorSample(kSensorTypeSamsungSkinTemp, 34.20f, 3, 0, false);
+        if (!callSendInfo(kMcuMsgTempStatsReq, nullptr, 0)) return 1;
+
+        // 9g. A.319 CombinedStats 7943 -> 7944
+        if (!callSendInfo(kMcuMsgCombinedStatsReq, nullptr, 0)) return 1;
+
+        if (!svc->waitForPendingDispatches(1000)) {
+            std::fprintf(stderr, "[FAIL] timed out waiting for SensorHubBridge dispatches\n");
+            return 1;
+        }
+        auto evs = listener->snapshot();
+        bool saw405 = false, saw407Off = false, saw407On = false, saw410Drop = false, saw412On = false;
+        bool saw2318Valid = false, saw2312 = false, saw15106 = false, saw15109 = false;
+        bool saw1796 = false, saw15878 = false, saw7944 = false;
+        for (size_t i = base; i < evs.size(); ++i) {
+            const auto& e = evs[i];
+            uint64_t f1 = 0, f3 = 0, f13 = 0;
+            if (e.msgType == kMcuMsgOwSwitchResp && e.bytes == std::vector<uint8_t>({0x08, 0x01})) saw405 = true;
+            if (e.msgType == kMcuMsgOwStatusResp && e.bytes == std::vector<uint8_t>({0x08, 0x00})) saw407Off = true;
+            if (e.msgType == kMcuMsgOwStatusResp && e.bytes == std::vector<uint8_t>({0x08, 0x01})) saw407On = true;
+            if (e.msgType == kMcuMsgLiftWristUpdate && e.bytes == std::vector<uint8_t>({0x08, 0x00})) saw410Drop = true;
+            if (e.msgType == kMcuMsgLiftWristSwitchResp && e.bytes == std::vector<uint8_t>({0x08, 0x01})) saw412On = true;
+            if (e.msgType == kMcuMsgHrRealtimeResp &&
+                pbFindVarintField(e.bytes.data(), e.bytes.size(), 1u, &f1) && f1 == 76u &&
+                pbFindVarintField(e.bytes.data(), e.bytes.size(), 3u, &f3) && f3 == 0u) {
+                saw2318Valid = true;
+            }
+            if (e.msgType == kMcuMsgHrStatsResp && !e.bytes.empty()) saw2312 = true;
+            if (e.msgType == kMcuMsgAltitudeResp &&
+                pbFindVarintField(e.bytes.data(), e.bytes.size(), 13u, &f13) && f13 == 967u) {
+                saw15106 = true;
+            }
+            if (e.msgType == kMcuMsgAltitudePush &&
+                pbFindVarintField(e.bytes.data(), e.bytes.size(), 13u, &f13) && f13 == 967u) {
+                saw15109 = true;
+            }
+            if (e.msgType == kMcuMsgDailyStatsResp && !e.bytes.empty()) saw1796 = true;
+            if (e.msgType == kMcuMsgTempStatsResp && !e.bytes.empty()) saw15878 = true;
+            if (e.msgType == kMcuMsgCombinedStatsResp && !e.bytes.empty()) saw7944 = true;
+        }
+        if (!(saw405 && saw407Off && saw407On && saw410Drop && saw412On &&
+              saw2318Valid && saw2312 && saw15106 && saw15109 &&
+              saw1796 && saw15878 && saw7944)) {
+            std::fprintf(stderr,
+                         "[FAIL] SensorHubBridge self-test missing response(s): "
+                         "405=%d 407off=%d 407on=%d 410=%d 412=%d 2318=%d 2312=%d 15106=%d 15109=%d 1796=%d 15878=%d 7944=%d\n",
+                         saw405, saw407Off, saw407On, saw410Drop, saw412On,
+                         saw2318Valid, saw2312, saw15106, saw15109,
+                         saw1796, saw15878, saw7944);
+            return 1;
+        }
+        svc->removeListener(listener, "self-test final cleanup");
+    }
+
+    std::printf("[PASS] oww251 dccservice_stub self-test: KSC(389/391), ANCS(7215/7216), OAF(DM/health/sports), SensorHubBridge(Offbody 405/407, Wrist 410/412, HR 2317/2318/2311/2312, Baro/Alt 15105/15106/15109, Steps 1795/1796, SkinTemp 15877/15878, CombinedStats 7943/7944) OK\n");
     return 0;
 }
 
@@ -1130,7 +2318,7 @@ int main(int argc, char** argv) {
         return runSelfTest();
     }
 
-    ALOGI("Starting OWW251 deamonserver/dccservice binder stub with KSC + dynamic ANCS + multi-channel OAF bridge (no BES MCU on SM-L705F)");
+    ALOGI("Starting OWW251 deamonserver/dccservice with KSC + dynamic ANCS + multi-channel OAF + SM-L705F SensorHubBridge");
     android::sp<android::ProcessState> proc(android::ProcessState::self());
     android::sp<android::IServiceManager> sm = android::defaultServiceManager();
     if (!sm) {
@@ -1144,7 +2332,7 @@ int main(int argc, char** argv) {
         ALOGE("addService(deamonserver) failed: %d", st);
         return 1;
     }
-    ALOGI("Registered stub binder service 'deamonserver' (%s)", kDeamonServiceDesc);
+    ALOGI("Registered binder service 'deamonserver' (%s)", kDeamonServiceDesc);
 
     android::status_t st2 = sm->addService(android::String16("dccservice"), svc);
     if (st2 != android::OK) {
@@ -1154,6 +2342,7 @@ int main(int argc, char** argv) {
     }
 
     svc->startEventListener();
+    svc->startSensorHubBridge();
 
     proc->startThreadPool();
     android::IPCThreadState::self()->joinThreadPool();

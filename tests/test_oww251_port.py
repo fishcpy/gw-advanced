@@ -1452,8 +1452,8 @@ def test_v0226_bezel_ota_mtmanager_autodiag():
     )
 
 
-def test_a319_v030_config_and_bundle():
-    """A.319 (ColorOS 17.0.0 Watch 8.0) v0.3.0 must use real A.319 build_24908.prop identity/OTA props, keep all v0.2.25/v0.2.26 fixes, and leave A.125 untouched."""
+def test_a319_v031_config_and_bundle():
+    """A.319 (ColorOS 17.0.0 Watch 8.0) v0.3.1 must use real A.319 build_24908.prop identity/OTA props, keep all v0.2.25/v0.2.26 + v0.3.1 sensor fixes, and leave A.125 untouched."""
     cfg_path = PORT_DIR / "preadapt_config_a319.json"
     cfg_txt = cfg_path.read_text(encoding="utf-8")
     assert "A.125" not in cfg_txt and "a.125" not in cfg_txt
@@ -1484,14 +1484,14 @@ def test_a319_v030_config_and_bundle():
         assert sk["persist.debug.wfd.enable"] == "0"
         assert sk["persist.sys.oaf.support"] == "true"
         assert sk["ro.gw_port.donor"] == "oppo-watch-x2-cn-oww251-11-a.319"
-        assert sk["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.0"
-        assert sk["ro.gw_port.patch"] == "v0.3.0"
+        assert sk["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
+        assert sk["ro.gw_port.patch"] == "v0.3.1"
 
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
-    assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.0"
-    assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.0"
+    assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
+    assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
 
-    # Retain all v0.2.25 + v0.2.26 files/dirs
+    # Retain all v0.2.25 + v0.2.26 + v0.3.1 files/dirs
     added_dirs = {d["path"] for d in sys_part["add_dirs"]}
     for req_dir in ("second_stage_resources", "system/etc/bakasu", "system/etc/tools"):
         assert req_dir in added_dirs
@@ -1507,6 +1507,7 @@ def test_a319_v030_config_and_bundle():
         "system/etc/tools/MTManager.apk",
         "system/bin/grab_hw_touch_logs.sh",
         "system/lib/libstagefright.so",
+        "system/lib/libsensorservice.so",
         "system/lib/libion.so",
         "system/lib/libbluetooth.so",
         "system/lib/libbluetoot0.so",
@@ -1526,9 +1527,117 @@ def test_a319_v030_config_and_bundle():
     assert "preadapt_config_a319.json" in bundle_a319
     assert "gw_oww251_port_a319.rc" in bundle_a319
     assert "DONOR=oppo-watch-x2-cn-oww251-11-a.319" in bundle_a319
-    assert "VERSION=oww251-a319-stage2-v0.3.0" in bundle_a319
+    assert "VERSION=oww251-a319-stage2-v0.3.1" in bundle_a319
+    assert "SENSORHUB_FUSIONLIGHT" in bundle_a319
     assert "898cb340d3ed54637f7c49a79bca2e1d902a46229fd4cc6e2b874576674c6ff7" in bundle_a319
     assert "0e1916d83d6aca3f464888ac035e765fdbe3d07eb26469d6b1b96f5fcba98a77" in bundle_a319
     assert "44eb58584727b27161c502b9ced19166121877225ef3e8718904271ffa271058" in bundle_a319
     assert (PORT_DIR / "install.sh").is_file()
-    assert "/sdcard/oww251_a319_stage2_v0.3.0" in (PORT_DIR / "install.sh").read_text(encoding="utf-8")
+    install_txt = (PORT_DIR / "install.sh").read_text(encoding="utf-8")
+    assert "/sdcard/oww251_a319_stage2_v0.3.1" in install_txt
+    assert install_txt.index("oww251_a319_stage2_v0.3.1") < install_txt.index("oww251_a319_stage2_v0.3.0")
+
+
+def test_v031_sensorhub_bridge_and_fusionlight_patch(tmp_path):
+    """v0.3.1 must patch libsensorservice.so FusionLight div-by-zero safely, bridge CHUB hardware sensors into dccservice_stub MCU Protobufs, and allow SELinux sensorservice/power access."""
+    # 1. Both A.319 and A.125 configs stage patched system/lib/libsensorservice.so
+    for cfg_name in ("preadapt_config_a319.json", "preadapt_config.json"):
+        cfg = json.loads((PORT_DIR / cfg_name).read_text(encoding="utf-8"))
+        add_files = {f["path"]: f for f in cfg["partitions"]["system"]["add_files"]}
+        assert add_files["system/lib/libsensorservice.so"]["source"] == "@BUILD_BRIDGES_DIR@/lib/libsensorservice.so"
+        assert add_files["system/lib/libsensorservice.so"]["selinux"] == "u:object_r:system_lib_file:s0"
+
+    # 2. build_bridges.sh includes frameworks/native/include, links libsensor.so, and invokes patch_sensorservice_fusionlight.py
+    bridges_sh = (PORT_DIR / "build_bridges.sh").read_text(encoding="utf-8")
+    assert '-I"$AOSP_SRC/frameworks/native/include"' in bridges_sh
+    assert "libsensor.so" in bridges_sh
+    assert "-lsensor" in bridges_sh
+    assert "patch_sensorservice_fusionlight.py" in bridges_sh
+
+    # 3. Exercise patch_sensorservice_fusionlight.py (patch, idempotent re-run, missing/duplicate error)
+    import subprocess
+    import sys
+
+    sys.path.insert(0, str(PORT_DIR / "shims"))
+    try:
+        import patch_sensorservice_fusionlight as psf
+
+        buf = bytearray(b"\x7fELF" + b"\x00" * 64 + psf.ORIG_SEQ + b"\x00" * 64)
+        expected_off = 68 + psf.BRANCH_OFFSET_IN_SEQ
+        patched, off, already = psf.patch_bytes(bytes(buf))
+        assert off == expected_off
+        assert already is False
+        assert patched[68 : 68 + len(psf.REPL_SEQ)] == psf.REPL_SEQ
+        assert psf.ORIG_SEQ not in patched
+
+        # Idempotent re-run on already-patched buffer
+        patched2, off2, already2 = psf.patch_bytes(patched)
+        assert off2 == expected_off
+        assert already2 is True
+        assert patched2 == patched
+
+        # Error on missing pattern
+        try:
+            psf.patch_bytes(b"\x7fELF" + b"\x00" * 128)
+            raise AssertionError("Expected RuntimeError when FusionLight pattern is missing")
+        except RuntimeError:
+            pass
+
+        # Error on duplicate pattern
+        try:
+            psf.patch_bytes(b"\x7fELF" + psf.ORIG_SEQ + b"\x00" * 16 + psf.ORIG_SEQ)
+            raise AssertionError("Expected RuntimeError when FusionLight pattern appears twice")
+        except RuntimeError:
+            pass
+
+        # CLI round trip
+        src = tmp_path / "libsensorservice_orig.so"
+        dst = tmp_path / "libsensorservice.so"
+        src.write_bytes(bytes(buf))
+        r = subprocess.run(
+            [sys.executable, str(PORT_DIR / "shims" / "patch_sensorservice_fusionlight.py"), str(src), str(dst)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert "2cd1 -> 2ce0" in r.stdout
+        assert dst.read_bytes() == patched
+    finally:
+        sys.path.pop(0)
+
+    # 4. dccservice_stub.cpp implements SensorHubBridge (libsensor.so SensorManager + eventfd/poll + sendAck + MCU Protobufs)
+    dcc_cpp = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
+    for sym in (
+        "SensorManager::getInstanceForPackage",
+        "createEventQueue",
+        "sendAck",
+        "eventfd(",
+        "startSensorHubBridge",
+        "sensorHubWorkerLoop",
+        "handleSensorHubRequest",
+        "onHardwareSensorSample",
+        "wakeDisplayIfSleeping",
+        "encodeHeartRateRealtimeProto",
+        "encodeHrStatsProto",
+        "encodeDailyUiStatsProto",
+        "encodeAltitudePressureProto",
+        "encodeTemperatureStatsProto",
+        "encodeCombinedStatsProto",
+        "kMcuMsgOwStatusReq",
+        "kMcuMsgLiftWristSwitchReq",
+        "kMcuMsgHrSwitchReq",
+        "kMcuMsgHrStatsReq",
+        "kMcuMsgDailyStatsReq",
+        "kMcuMsgAltitudeReq",
+        "kMcuMsgTempStatsReq",
+        "kMcuMsgCombinedStatsReq",
+    ):
+        assert sym in dcc_cpp, f"Missing {sym} in dccservice_stub.cpp"
+
+    # 5. SELinux defense-in-depth allow rules for sensorservice_service, power_service, and system_server FD use
+    se_py = SELINUX_SCRIPT.read_text(encoding="utf-8")
+    assert "(allow gw_oww251_bridge sensorservice_service (service_manager (find)))" in se_py
+    assert "(allow gw_oww251_bridge power_service (service_manager (find)))" in se_py
+    assert "(allow gw_oww251_bridge system_server (fd (use)))" in se_py
+    assert "(allow system_server gw_oww251_bridge (fd (use)))" in se_py
+

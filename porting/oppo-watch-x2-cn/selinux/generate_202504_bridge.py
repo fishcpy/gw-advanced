@@ -347,6 +347,13 @@ def generate_bridge(
         lines.append("(allow gw_oww251_bridge deamonserver_service (service_manager (add find)))")
         if "system_server" in all_known_types:
             lines.append("(allow system_server deamonserver_service (service_manager (find)))")
+    if "sensorservice_service" in all_known_types:
+        lines.append("(allow gw_oww251_bridge sensorservice_service (service_manager (find)))")
+    if "power_service" in all_known_types:
+        lines.append("(allow gw_oww251_bridge power_service (service_manager (find)))")
+    if "system_server" in all_known_types:
+        lines.append("(allow gw_oww251_bridge system_server (fd (use)))")
+        lines.append("(allow system_server gw_oww251_bridge (fd (use)))")
     if "mediacodec" in all_known_types and "default_prop" in all_known_types:
         # SM-L705F Android 16 samsung.hardware.media.c2-service reads media.c2.hal.selection (default_prop)
         lines.append("(allow mediacodec default_prop (file (read open getattr map)))")

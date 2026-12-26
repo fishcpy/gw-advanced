@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # Reproducible China OPPO Watch X2 (OWW251_11_A.319, ColorOS 17.0.0 Watch 8.0)
-# -> SM-L705F Stage-2 EROFS DSU Bundle Builder (v0.3.0)
+# -> SM-L705F Stage-2 EROFS DSU Bundle Builder (v0.3.1)
 #
 # Usage:
 #   ./build_dsu_bundle_a319.sh \
 #     --oww-parts       /path/to/oww251_a319/parts \
 #     --vendor-selinux  /path/to/l705f/vendor/etc/selinux \
 #     --odm-selinux     /path/to/l705f/odm/etc/selinux \
-#     --out-dir         /path/to/dsu_out_a319_v0.3.0 \
+#     --out-dir         /path/to/dsu_out_a319_v0.3.1 \
 #     [--vendor-root    /path/to/l705f/vendor/root] \
 #     [--aosp-src       /home/antigravity/twrp_build/src] \
-#     [--work-dir       /path/to/build_v0.3.0] \
+#     [--work-dir       /path/to/build_v0.3.1] \
 #     [--erofs-bin-dir  /path/to/erofs-utils-1.8.9/bin] \
 #     [--aosp-bt-lib    /path/to/libbluetooth_aosp11.so] \
 #     [--bakasu-apk     /path/to/BakaSU-Wear.apk] \
@@ -79,7 +79,7 @@ if echo "${MKFS_VER:-}" | grep -qE '^1\.[0-7](\.|$)'; then
     exit 1
 fi
 
-[ -n "$WORK_DIR" ] || WORK_DIR="${OUT_DIR}/../build_v0.3.0"
+[ -n "$WORK_DIR" ] || WORK_DIR="${OUT_DIR}/../build_v0.3.1"
 BRIDGES_DIR="${WORK_DIR}/bridges"
 SELINUX_SRC="${WORK_DIR}/selinux_src"
 SELINUX_OUT="${WORK_DIR}/selinux"
@@ -434,9 +434,9 @@ fi
     cat > MANIFEST.env <<EOF
 DONOR=oppo-watch-x2-cn-oww251-11-a.319
 TARGET=sm-l705f-l705fxxs3bzf4
-VERSION=oww251-a319-stage2-v0.3.0
-MILESTONE=STAGE2_COLOROS17_A319_FULL_HARDWARE_BEZEL_OTA_BAKASU_MTMANAGER_AUTOHWLOG
-STATUS=STAGE2_A319_V030_VERIFIED
+VERSION=oww251-a319-stage2-v0.3.1
+MILESTONE=STAGE2_COLOROS17_A319_FULL_HARDWARE_BEZEL_OTA_BAKASU_MTMANAGER_AUTOHWLOG_SENSORHUB_FUSIONLIGHT
+STATUS=STAGE2_A319_V031_VERIFIED
 FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-fec2-rsa4096
 SYSTEM_BYTES=$(stat -c%s system.img)
 SYSTEM_EXT_BYTES=$(stat -c%s system_ext.img)

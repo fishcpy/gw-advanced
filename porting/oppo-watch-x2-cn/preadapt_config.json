@@ -520,6 +520,14 @@
           "selinux": "u:object_r:system_lib_file:s0"
         },
         {
+          "path": "system/lib/libsensorservice.so",
+          "source": "@BUILD_BRIDGES_DIR@/lib/libsensorservice.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
           "path": "system/lib/libion.so",
           "source": "@BUILD_BRIDGES_DIR@/lib/libion.so",
           "mode": "0644",

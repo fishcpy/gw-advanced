@@ -90,7 +90,7 @@ LINK_LIBS=(
     libaudioclient.so libaudiofoundation.so libaudiomanager.so libaudiopolicy.so
     libaudioutils.so libevent.so libmedia_helper.so libmediametrics.so
     libmediautils.so libnblog.so libprotobuf-cpp-lite.so libspeexresampler.so
-    libvibrator.so capture_state_listener-aidl-V1-cpp.so
+    libvibrator.so libsensor.so capture_state_listener-aidl-V1-cpp.so
     android.hidl.memory@1.0.so
     android.hidl.safe_union@1.0.so
     android.hidl.token@1.0.so
@@ -253,6 +253,7 @@ CXX_BASE_FLAGS=(
     -I"$AOSP_SRC/system/core/include"
     -I"$AOSP_SRC/system/libbase/include"
     -I"$AOSP_SRC/system/logging/liblog/include"
+    -I"$AOSP_SRC/frameworks/native/include"
     -I"$AOSP_SRC/frameworks/native/libs/binder/ndk/include_ndk"
     -I"$AOSP_SRC/frameworks/native/libs/binder/ndk/include_platform"
     -I"$AOSP_SRC/frameworks/native/libs/binder/include"
@@ -337,6 +338,10 @@ python3 "$SCRIPT_DIR/shims/patch_ble_public_adv.py" "$LIB_OUT/libbluetoot0.so"
 debugfs -R "dump /system/lib/libstagefright.so $WORK/libstagefright_orig.so" "$OWW_SYSTEM" >/dev/null
 python3 "$SCRIPT_DIR/shims/patch_stagefright_codec2.py" "$WORK/libstagefright_orig.so" "$LIB_OUT/libstagefright.so"
 
+# 7b. Patch OWW251 libsensorservice.so to bypass OPPO FusionLight::process() div-by-zero (inf lux)
+debugfs -R "dump /system/lib/libsensorservice.so $WORK/libsensorservice_orig.so" "$OWW_SYSTEM" >/dev/null
+python3 "$SCRIPT_DIR/shims/patch_sensorservice_fusionlight.py" "$WORK/libsensorservice_orig.so" "$LIB_OUT/libsensorservice.so"
+
 # 8. libion.so -> /dev/dma_heap/system compatibility shim for Linux 6.1 GKI (C2AllocatorIon)
 "$CLANG" "${C_BASE_FLAGS[@]}" \
     -I"$AOSP_SRC/system/logging/liblog/include" \
@@ -390,7 +395,7 @@ link_exe "$OBJ/health21_bridge.o" "$BIN_OUT/android.hardware.health@2.1-service.
 
 "$CLANGPP" "${CXX_BASE_FLAGS[@]}" -c "$SCRIPT_DIR/hal_bridges/dcc_stub/dccservice_stub.cpp" -o "$OBJ/dccservice_stub.o"
 link_exe "$OBJ/dccservice_stub.o" "$BIN_OUT/dccservice_stub" \
-    -lbinder -lutils -llog
+    -lsensor -lbinder -lutils -llog
 
 # --- Stage-2 Bridges (8) ---
 
