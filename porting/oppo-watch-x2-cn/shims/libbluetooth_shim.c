@@ -71,6 +71,11 @@
 #define BT_GATT_IFACE_SLOT_INIT             1u
 #define BT_GATT_IFACE_SLOT_CLEANUP          2u
 #define BT_GATT_IFACE_SLOT_SERVER           4u
+#define BT_GATT_IFACE_SLOT_ADVERTISER       6u
+
+#define BLE_ADV_VTABLE_SLOT_UNREGISTER      7u
+#define BLE_ADV_VTABLE_SLOT_START_SET       9u
+#define GW_MAX_A319_ADV_WORKERS             8
 
 #define BT_GATTS_SLOT_UNREGISTER_SERVER     1u
 #define BT_GATTS_SLOT_DISCONNECT            3u
@@ -186,6 +191,72 @@ typedef struct {
     uint8_t* end_cap;
 } gw_byte_vec_t;
 
+/* Exact AOSP 11 ARM32 AdvertiseParameters (20 B, verified against libbluetooth_jni_oppo.so 0x20c20). */
+typedef struct {
+    uint16_t advertising_event_properties;
+    uint16_t _pad0;
+    uint32_t min_interval;
+    uint32_t max_interval;
+    uint8_t  channel_map;
+    int8_t   tx_power;
+    uint8_t  primary_advertising_phy;
+    uint8_t  secondary_advertising_phy;
+    uint8_t  scan_request_notification_enable;
+    uint8_t  _pad1[3];
+} gw_ble_adv_params_t;
+
+_Static_assert(sizeof(gw_ble_adv_params_t) == 20, "AdvertiseParameters size must be 20");
+_Static_assert(__builtin_offsetof(gw_ble_adv_params_t, min_interval) == 4, "min_interval offset");
+_Static_assert(__builtin_offsetof(gw_ble_adv_params_t, max_interval) == 8, "max_interval offset");
+_Static_assert(__builtin_offsetof(gw_ble_adv_params_t, channel_map) == 12, "channel_map offset");
+_Static_assert(__builtin_offsetof(gw_ble_adv_params_t, tx_power) == 13, "tx_power offset");
+_Static_assert(__builtin_offsetof(gw_ble_adv_params_t, primary_advertising_phy) == 14, "primary_phy offset");
+_Static_assert(__builtin_offsetof(gw_ble_adv_params_t, secondary_advertising_phy) == 15, "secondary_phy offset");
+_Static_assert(__builtin_offsetof(gw_ble_adv_params_t, scan_request_notification_enable) == 16, "scan_req offset");
+
+/* Exact AOSP 11 ARM32 PeriodicAdvertisingParameters (8 B, verified against libbluetooth_jni_oppo.so). */
+typedef struct {
+    uint8_t  enable;
+    uint8_t  _pad0;
+    uint16_t min_interval;
+    uint16_t max_interval;
+    uint16_t periodic_advertising_properties;
+} gw_ble_periodic_params_t;
+
+_Static_assert(sizeof(gw_ble_periodic_params_t) == 8, "PeriodicAdvertisingParameters size must be 8");
+
+/* Exact AOSP 11 libchrome base::CallbackBase / BindStateBase layout (verified in libchrome.so 0x6a518). */
+typedef struct {
+    void* bind_state;
+} gw_base_callback_t;
+
+typedef struct {
+    uint32_t ref_count;
+    void (*polymorphic_invoke)(void);
+    void (*destructor)(const void*);
+    int  (*query_cancellation_traits)(const void*);
+    uint32_t gen;
+    uint32_t retry;
+    void (*free_fn)(void*);
+} gw_adv_bind_state_t;
+
+_Static_assert(sizeof(gw_adv_bind_state_t) == 28, "gw_adv_bind_state_t size must be 28");
+
+typedef void (*libchrome_bind_state_ctor_fn)(void* self, void (*invoke)(void), void (*dtor)(const void*));
+typedef void (*libchrome_cb_dtor_fn)(gw_base_callback_t* self);
+typedef void (*ble_adv_unregister_fn)(void* self, uint8_t advertiser_id);
+typedef void (*ble_adv_start_set_fn)(
+    void* self,
+    gw_base_callback_t* start_cb,
+    gw_ble_adv_params_t params,
+    gw_byte_vec_t* adv_data,
+    gw_byte_vec_t* scan_resp,
+    gw_ble_periodic_params_t periodic_params,
+    gw_byte_vec_t* periodic_data,
+    uint16_t duration,
+    uint8_t max_ext_adv_events,
+    gw_base_callback_t* timeout_cb);
+
 typedef int (*bt_init_fn)(void* callbacks, uintptr_t a1, uintptr_t a2,
                           uintptr_t a3, uintptr_t a4, uintptr_t a5);
 typedef int (*bt_get_adapter_property_fn)(int type);
@@ -259,7 +330,28 @@ static bt_gatts_stop_service_fn g_orig_gatts_stop_service = NULL;
 static bt_gatts_delete_service_fn g_orig_gatts_delete_service = NULL;
 static bt_gatts_send_indication_fn g_orig_gatts_send_indication = NULL;
 static bt_gatts_send_response_fn g_orig_gatts_send_response = NULL;
+static void* g_ble_advertiser = NULL;
 static int g_gatt_ready = 0;
+
+/*
+ * A.319 (ColorOS 17.0.0) synthetic connectable 0000bb15 BLE advertising state:
+ *   A.319 removed both HeySetupWizard's `setup_wizard_state` writes and
+ *   HeyAccessory BluetoothAdvertiser.startAdvertising()'s actual startAdvertising()
+ *   call, delegating connectable 0000bb15 BLE advertising to the BES2700 MCU
+ *   via McuManager(4, 85). On SM-L705F (no BES MCU), restore A.125's exact
+ *   connectable 0000bb15 + MAC16 + OPPO 0x079A advertising set directly through
+ *   AOSP 11 BleAdvertiserInterface::StartAdvertisingSet whenever 0000bb15 is ready
+ *   and no BLE GATT client is connected.
+ */
+static int g_a319_adv_id = -1;
+static int g_a319_adv_in_flight = 0;
+static uint32_t g_a319_adv_gen = 0;
+static int g_a319_adv_workers = 0;
+static struct {
+    int in_use;
+    int conn_id;
+} g_aa15_live_conns[GW_MAX_BB15_CONNS];
+static unsigned g_aa15_live_conn_cursor = 0;
 
 static uint32_t g_shim_gatt_cb[GW_MAX_GATT_CB_WORDS];
 static uint32_t g_shim_gatts_cb[AOSP_GATT_SERVER_CB_WORDS];
@@ -350,7 +442,7 @@ static uint8_t g_bb15_capex_rsp_body[GW_MAX_BB15_CAPEX_BODY];
 
 /*
  * Active 0000aa15 OAF sessions & MCU->OAF multi-channel bridge (v0.2.24 / v0.2.25):
- *   - Channel 0 (wear:devicemanager): 1034/1038/1040/1054 -> cmd 5/7/8/73/15
+ *   - Channel 0 (wear:devicemanager): 1034/1038/1040/1054/1105/1118 -> cmd 5/7/8/73/15/35/166
  *   - Channel 1 (wear:health):        9907 -> cmd 135 (HeyHealthService Lk4/e;.b)
  *   - Channel 2 (wear:sports):        10007/10011/10000 -> cmd 12/14/44
  *   Plus dynamic ANCS link state (g_aa15_ancs_conn_id) pushed over abstract
@@ -376,6 +468,9 @@ static unsigned g_gatts_ind_q_count = 0;
 static void load_aosp_backend_once(void);
 static void reset_bb15_shadow_locked(void);
 static void notify_dcc_ancs_state(int connected);
+static int is_coloros17_multilink_dm(void);
+static void schedule_a319_bb15_adv_start(const char* reason, int delay_ms, uint32_t retry);
+static void a319_bb15_adv_unregister_now(void* adv_iface, int adv_id, const char* reason);
 
 /* Exported symbol matching libbluetooth.so ABI: 152-byte bt_interface_t. */
 __attribute__((visibility("default")))
@@ -515,6 +610,9 @@ static void shim_adapter_state_changed_cb(int state) {
     if (orig_cb) {
         orig_cb(state);
     }
+    if (state == BT_STATE_ON) {
+        schedule_a319_bb15_adv_start("BT_STATE_ON", 150, 0u);
+    }
 }
 
 static int is_default_watch_mac_name(const char* val, int len) {
@@ -588,6 +686,9 @@ static void shim_adapter_properties_cb(int status, int num_properties,
     }
 
     if (!orig_cb) {
+        if (newly_got_mac) {
+            schedule_a319_bb15_adv_start("BDADDR_arrived", 150, 0u);
+        }
         return;
     }
     if (!properties || num_properties <= 0) {
@@ -637,6 +738,7 @@ static void shim_adapter_properties_cb(int status, int num_properties,
         orig_cb(status, num_properties, properties);
         if (newly_got_mac) {
             try_commit_watch_bdname("BDADDR_arrived");
+            schedule_a319_bb15_adv_start("BDADDR_arrived", 150, 0u);
         }
         return;
     }
@@ -651,6 +753,9 @@ static void shim_adapter_properties_cb(int status, int num_properties,
         out_props = (gw_bt_property_t*)malloc((size_t)num_properties * sizeof(gw_bt_property_t));
         if (!out_props) {
             orig_cb(status, num_properties, properties);
+            if (newly_got_mac) {
+                schedule_a319_bb15_adv_start("BDADDR_arrived", 150, 0u);
+            }
             return;
         }
     }
@@ -660,6 +765,9 @@ static void shim_adapter_properties_cb(int status, int num_properties,
 
     orig_cb(status, num_properties, out_props);
     try_commit_watch_bdname("adapter_properties_cb");
+    if (newly_got_mac) {
+        schedule_a319_bb15_adv_start("BDADDR_arrived", 150, 0u);
+    }
 
     if (out_props != stack_props) {
         free(out_props);
@@ -1467,6 +1575,487 @@ static void snoop_aa15_oaf_locked(int conn_id, const gw_byte_vec_t* vec, const c
     }
 }
 
+/* ============================================================================
+ * A.319 (ColorOS 17.0.0) Connectable 0000bb15 BLE Advertiser
+ *
+ * On A.125, HeySetupWizard writes Settings.Secure "setup_wizard_state" and
+ * HeyAccessory's BluetoothAdvertiser.startAdvertising() advertises connectable
+ * legacy BLE with:
+ *   - ADV:  Mfr 0x079A {AA 00 00 00 01} + 16-bit Service UUIDs {MAC16, 0xBB15}
+ *   - SCAN: Complete Local Name "OPPO Watch X2 XXXX" + TX Power Level
+ *
+ * A.319 deleted both HeySetupWizard's setup_wizard_state writes AND
+ * BluetoothAdvertiser.startAdvertising()'s actual startAdvertising() call,
+ * delegating connectable 0000bb15 BLE advertising to the BES2700 MCU via
+ * McuManager(4, 85). On SM-L705F (no BES MCU), this leaves zero connectable
+ * BLE advertising during OOBE and post-OOBE. We emit the exact A.125 payload
+ * directly through AOSP 11 BleAdvertiserInterface::StartAdvertisingSet when
+ * 0000bb15 is ready and no BLE GATT client is connected.
+ * ============================================================================ */
+
+static void aa15_live_conn_set_locked(int conn_id, int connected) {
+    if (connected) {
+        int free_slot = -1;
+        for (unsigned i = 0; i < GW_MAX_BB15_CONNS; ++i) {
+            if (g_aa15_live_conns[i].in_use && g_aa15_live_conns[i].conn_id == conn_id) {
+                return;
+            }
+            if (!g_aa15_live_conns[i].in_use && free_slot < 0) {
+                free_slot = (int)i;
+            }
+        }
+        unsigned slot = (free_slot >= 0) ? (unsigned)free_slot
+                                         : (g_aa15_live_conn_cursor++ % GW_MAX_BB15_CONNS);
+        g_aa15_live_conns[slot].in_use = 1;
+        g_aa15_live_conns[slot].conn_id = conn_id;
+    } else {
+        for (unsigned i = 0; i < GW_MAX_BB15_CONNS; ++i) {
+            if (g_aa15_live_conns[i].in_use && g_aa15_live_conns[i].conn_id == conn_id) {
+                g_aa15_live_conns[i].in_use = 0;
+                g_aa15_live_conns[i].conn_id = 0;
+            }
+        }
+    }
+}
+
+static unsigned aa15_live_conn_count_locked(void) {
+    unsigned count = 0u;
+    for (unsigned i = 0; i < GW_MAX_BB15_CONNS; ++i) {
+        if (g_aa15_live_conns[i].in_use) {
+            count++;
+        }
+    }
+    return count;
+}
+
+static size_t build_a319_bb15_adv_data(uint8_t out[31], const uint8_t mac[6]) {
+    /* Exact A.125 BluetoothAdvertiser.buildAdvertiseData() + AdvertiseHelper:
+     *   1. Manufacturer Specific Data (0xFF): companyId=0x079A (LE 9A 07), {AA 00 00 00 01}
+     *   2. Complete List of 16-bit Service UUIDs (0x03): MAC16 (mac[5], mac[4]), 0xBB15 (15, BB)
+     * Total = 15 bytes (+ 3 bytes Flags prepended by Fluoride = 18 bytes <= 31 bytes). */
+    size_t pos = 0u;
+    out[pos++] = 8u;
+    out[pos++] = 0xffu;
+    out[pos++] = 0x9au;
+    out[pos++] = 0x07u;
+    out[pos++] = 0xaau;
+    out[pos++] = 0x00u;
+    out[pos++] = 0x00u;
+    out[pos++] = 0x00u;
+    out[pos++] = 0x01u;
+    out[pos++] = 5u;
+    out[pos++] = 0x03u;
+    out[pos++] = mac[5];
+    out[pos++] = mac[4];
+    out[pos++] = 0x15u;
+    out[pos++] = 0xbbu;
+    return pos;
+}
+
+static size_t build_a319_bb15_scan_resp(uint8_t out[31], const uint8_t mac[6]) {
+    /* Exact A.125 BluetoothAdvertiser.buildScanResponseData() + AdvertiseHelper:
+     *   1. Complete Local Name (0x09) [or Shortened Local Name (0x08) if > 26 B]
+     *   2. TX Power Level (0x0A): 1-byte placeholder 0x00 (Fluoride fills controller TX power)
+     * Total = 23 bytes for "OPPO Watch X2 XXXX" (<= 31 bytes). */
+    char name_buf[64];
+    format_watch_bt_name(name_buf, sizeof(name_buf), 1, mac);
+    size_t nlen = strlen(name_buf);
+    uint8_t name_type = 0x09u;
+    if (nlen > 26u) {
+        nlen = 26u;
+        name_type = 0x08u;
+    }
+    size_t pos = 0u;
+    out[pos++] = (uint8_t)(nlen + 1u);
+    out[pos++] = name_type;
+    memcpy(out + pos, name_buf, nlen);
+    pos += nlen;
+    out[pos++] = 2u;
+    out[pos++] = 0x0au;
+    out[pos++] = 0x00u;
+    return pos;
+}
+
+static int a319_adv_query_not_cancelled(const void* bs) {
+    (void)bs;
+    return 0;
+}
+
+static void a319_adv_bind_state_destroy(const void* ptr) {
+    if (!ptr) {
+        return;
+    }
+    const gw_adv_bind_state_t* bs = (const gw_adv_bind_state_t*)ptr;
+    void (*free_fn)(void*) = bs->free_fn;
+    if (free_fn) {
+        free_fn((void*)ptr);
+    } else {
+        free((void*)ptr);
+    }
+}
+
+static void a319_adv_release_callback(gw_base_callback_t* cb, libchrome_cb_dtor_fn cb_dtor) {
+    if (!cb || !cb->bind_state) {
+        return;
+    }
+    if (cb_dtor) {
+        cb_dtor(cb);
+        cb->bind_state = NULL;
+        return;
+    }
+    gw_adv_bind_state_t* bs = (gw_adv_bind_state_t*)cb->bind_state;
+    cb->bind_state = NULL;
+    if (__sync_sub_and_fetch(&bs->ref_count, 1u) == 0u && bs->destructor) {
+        bs->destructor(bs);
+    }
+}
+
+static void a319_bb15_adv_unregister_now(void* adv_iface, int adv_id, const char* reason) {
+    if (!adv_iface || adv_id < 0 || adv_id > 255) {
+        return;
+    }
+    void* const* vtbl = *(void* const* const*)adv_iface;
+    if (!vtbl || !vtbl[BLE_ADV_VTABLE_SLOT_UNREGISTER]) {
+        return;
+    }
+    ble_adv_unregister_fn unreg_fn =
+        (ble_adv_unregister_fn)vtbl[BLE_ADV_VTABLE_SLOT_UNREGISTER];
+    ALOGI("A.319 connectable 0000bb15 BLE adv Unregister(adv_id=%d, reason=%s)",
+          adv_id, reason ? reason : "?");
+    unreg_fn(adv_iface, (uint8_t)adv_id);
+}
+
+static void a319_adv_start_invoke(gw_adv_bind_state_t* bs, uint8_t adv_id,
+                                  int8_t tx_power, uint8_t status) {
+    void* unreg_iface = NULL;
+    int need_unreg_new = 0;
+    int prev_adv_id = -1;
+    void* prev_iface = NULL;
+    int need_retry = 0;
+    uint32_t next_retry = 0u;
+    uint32_t retry = bs ? bs->retry : 0u;
+
+    pthread_mutex_lock(&g_shim_lock);
+    uint32_t gen = bs ? bs->gen : 0u;
+    int stale = (gen != g_a319_adv_gen) || !g_bt_state_on || !g_bb15_shadow_ready ||
+                (aa15_live_conn_count_locked() > 0u);
+    if (gen == g_a319_adv_gen) {
+        g_a319_adv_in_flight = 0;
+    }
+    if (status == 0u) {
+        if (stale) {
+            need_unreg_new = 1;
+            unreg_iface = g_ble_advertiser;
+        } else {
+            if (g_a319_adv_id >= 0 && g_a319_adv_id != (int)adv_id) {
+                prev_adv_id = g_a319_adv_id;
+                prev_iface = g_ble_advertiser;
+            }
+            g_a319_adv_id = (int)adv_id;
+        }
+    } else if (!stale && retry < 3u) {
+        need_retry = 1;
+        next_retry = retry + 1u;
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (need_unreg_new) {
+        a319_bb15_adv_unregister_now(unreg_iface, (int)adv_id, "stale_start_cb");
+    } else if (status == 0u) {
+        if (prev_adv_id >= 0) {
+            a319_bb15_adv_unregister_now(prev_iface, prev_adv_id, "replaced_adv_id");
+        }
+        ALOGI("A.319 connectable 0000bb15 BLE adv STARTED (adv_id=%u, tx_power=%d dBm)",
+              (unsigned)adv_id, (int)tx_power);
+    } else {
+        ALOGE("A.319 connectable 0000bb15 BLE adv start FAILED (status=%u, retry=%u)",
+              (unsigned)status, (unsigned)retry);
+        if (need_retry) {
+            schedule_a319_bb15_adv_start("start_retry", 1000, next_retry);
+        }
+    }
+}
+
+static void a319_adv_timeout_invoke(gw_adv_bind_state_t* bs, uint8_t adv_id, uint8_t status) {
+    void* unreg_iface = NULL;
+    int was_active = 0;
+    int can_recheck = 0;
+
+    pthread_mutex_lock(&g_shim_lock);
+    uint32_t gen = bs ? bs->gen : 0u;
+    if (g_a319_adv_id == (int)adv_id) {
+        was_active = 1;
+        g_a319_adv_id = -1;
+        unreg_iface = g_ble_advertiser;
+    }
+    if (was_active && gen == g_a319_adv_gen && g_bt_state_on && g_bb15_shadow_ready &&
+        g_has_bdaddr && aa15_live_conn_count_locked() == 0u) {
+        can_recheck = 1;
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+
+    ALOGI("A.319 connectable 0000bb15 BLE adv terminated (adv_id=%u, status=%u, was_active=%d)",
+          (unsigned)adv_id, (unsigned)status, was_active);
+    if (was_active) {
+        a319_bb15_adv_unregister_now(unreg_iface, (int)adv_id, "adv_terminated");
+    }
+    if (can_recheck) {
+        /* If status==0 (peer connected via BLE AE), wait 800 ms: gatts_connection_cb(connected=1)
+         * bumps g_a319_adv_gen and cancels this recheck; if the connection aborted before GATT
+         * conn_cb, connectable advertising recovers automatically. */
+        schedule_a319_bb15_adv_start("terminated_recheck", status == 0u ? 800 : 400, 0u);
+    }
+}
+
+typedef struct {
+    uint32_t gen;
+    uint32_t retry;
+    int delay_ms;
+    char reason[32];
+} gw_a319_adv_task_t;
+
+static void* a319_bb15_adv_worker_thread(void* arg) {
+    gw_a319_adv_task_t* task = (gw_a319_adv_task_t*)arg;
+    if (!task) {
+        return NULL;
+    }
+
+    int slices = task->delay_ms / 20;
+    if (slices < 0) {
+        slices = 0;
+    }
+    for (int i = 0; i < slices; ++i) {
+        usleep(20000);
+        pthread_mutex_lock(&g_shim_lock);
+        int ok = (g_a319_adv_gen == task->gen &&
+                  g_bt_state_on &&
+                  g_bb15_shadow_ready &&
+                  g_has_bdaddr &&
+                  g_ble_advertiser != NULL &&
+                  g_a319_adv_id < 0 &&
+                  !g_a319_adv_in_flight &&
+                  aa15_live_conn_count_locked() == 0u);
+        pthread_mutex_unlock(&g_shim_lock);
+        if (!ok) {
+            goto done;
+        }
+    }
+
+    void* adv_iface = NULL;
+    void* aosp_handle = NULL;
+    uint8_t mac_copy[6];
+    int can_start = 0;
+
+    pthread_mutex_lock(&g_shim_lock);
+    if (g_a319_adv_gen == task->gen &&
+        g_bt_state_on &&
+        g_bb15_shadow_ready &&
+        g_has_bdaddr &&
+        g_ble_advertiser != NULL &&
+        g_a319_adv_id < 0 &&
+        !g_a319_adv_in_flight &&
+        aa15_live_conn_count_locked() == 0u) {
+        g_a319_adv_in_flight = 1;
+        adv_iface = g_ble_advertiser;
+        aosp_handle = g_aosp_handle;
+        memcpy(mac_copy, g_bdaddr, 6);
+        can_start = 1;
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (!can_start) {
+        goto done;
+    }
+
+    void* const* vtbl = *(void* const* const*)adv_iface;
+    ble_adv_start_set_fn start_set_fn =
+        vtbl ? (ble_adv_start_set_fn)vtbl[BLE_ADV_VTABLE_SLOT_START_SET] : NULL;
+    if (!start_set_fn) {
+        ALOGE("A.319 connectable 0000bb15 BLE adv: missing StartAdvertisingSet vtable slot");
+        pthread_mutex_lock(&g_shim_lock);
+        if (g_a319_adv_gen == task->gen) {
+            g_a319_adv_in_flight = 0;
+        }
+        pthread_mutex_unlock(&g_shim_lock);
+        goto done;
+    }
+
+    cpp_operator_new_fn op_new = (cpp_operator_new_fn)dlsym(RTLD_DEFAULT, "_Znwj");
+    if (!op_new && aosp_handle) {
+        op_new = (cpp_operator_new_fn)dlsym(aosp_handle, "_Znwj");
+    }
+    cpp_operator_delete_fn op_del = (cpp_operator_delete_fn)dlsym(RTLD_DEFAULT, "_ZdlPv");
+    if (!op_del && aosp_handle) {
+        op_del = (cpp_operator_delete_fn)dlsym(aosp_handle, "_ZdlPv");
+    }
+    libchrome_bind_state_ctor_fn bs_ctor = (libchrome_bind_state_ctor_fn)dlsym(
+        RTLD_DEFAULT, "_ZN4base8internal13BindStateBaseC2EPFvvEPFvPKS1_E");
+    if (!bs_ctor && aosp_handle) {
+        bs_ctor = (libchrome_bind_state_ctor_fn)dlsym(
+            aosp_handle, "_ZN4base8internal13BindStateBaseC2EPFvvEPFvPKS1_E");
+    }
+    libchrome_cb_dtor_fn cb_dtor = (libchrome_cb_dtor_fn)dlsym(
+        RTLD_DEFAULT, "_ZN4base8internal12CallbackBaseD2Ev");
+    if (!cb_dtor && aosp_handle) {
+        cb_dtor = (libchrome_cb_dtor_fn)dlsym(
+            aosp_handle, "_ZN4base8internal12CallbackBaseD2Ev");
+    }
+
+    int use_cpp_alloc = (op_new != NULL && op_del != NULL);
+    void (*free_fn)(void*) = use_cpp_alloc ? op_del : free;
+
+    uint8_t adv_bytes[31];
+    uint8_t scan_bytes[31];
+    size_t adv_len = build_a319_bb15_adv_data(adv_bytes, mac_copy);
+    size_t scan_len = build_a319_bb15_scan_resp(scan_bytes, mac_copy);
+
+    gw_adv_bind_state_t* start_bs = (gw_adv_bind_state_t*)(use_cpp_alloc
+                                        ? op_new(sizeof(gw_adv_bind_state_t))
+                                        : malloc(sizeof(gw_adv_bind_state_t)));
+    gw_adv_bind_state_t* timeout_bs = (gw_adv_bind_state_t*)(use_cpp_alloc
+                                          ? op_new(sizeof(gw_adv_bind_state_t))
+                                          : malloc(sizeof(gw_adv_bind_state_t)));
+    uint8_t* adv_buf = (uint8_t*)(use_cpp_alloc ? op_new(adv_len) : malloc(adv_len));
+    uint8_t* scan_buf = (uint8_t*)(use_cpp_alloc ? op_new(scan_len) : malloc(scan_len));
+
+    if (!start_bs || !timeout_bs || !adv_buf || !scan_buf) {
+        ALOGE("A.319 connectable 0000bb15 BLE adv: OOM");
+        if (start_bs) free_fn(start_bs);
+        if (timeout_bs) free_fn(timeout_bs);
+        if (adv_buf) free_fn(adv_buf);
+        if (scan_buf) free_fn(scan_buf);
+        pthread_mutex_lock(&g_shim_lock);
+        if (g_a319_adv_gen == task->gen) {
+            g_a319_adv_in_flight = 0;
+        }
+        pthread_mutex_unlock(&g_shim_lock);
+        goto done;
+    }
+
+    memset(start_bs, 0, sizeof(*start_bs));
+    memset(timeout_bs, 0, sizeof(*timeout_bs));
+    if (bs_ctor) {
+        bs_ctor(start_bs, (void (*)(void))&a319_adv_start_invoke, &a319_adv_bind_state_destroy);
+        bs_ctor(timeout_bs, (void (*)(void))&a319_adv_timeout_invoke, &a319_adv_bind_state_destroy);
+    } else {
+        start_bs->ref_count = 1u;
+        start_bs->polymorphic_invoke = (void (*)(void))&a319_adv_start_invoke;
+        start_bs->destructor = &a319_adv_bind_state_destroy;
+        start_bs->query_cancellation_traits = &a319_adv_query_not_cancelled;
+        timeout_bs->ref_count = 1u;
+        timeout_bs->polymorphic_invoke = (void (*)(void))&a319_adv_timeout_invoke;
+        timeout_bs->destructor = &a319_adv_bind_state_destroy;
+        timeout_bs->query_cancellation_traits = &a319_adv_query_not_cancelled;
+    }
+    start_bs->gen = task->gen;
+    start_bs->retry = task->retry;
+    start_bs->free_fn = free_fn;
+    timeout_bs->gen = task->gen;
+    timeout_bs->retry = task->retry;
+    timeout_bs->free_fn = free_fn;
+
+    gw_base_callback_t start_cb = { start_bs };
+    gw_base_callback_t timeout_cb = { timeout_bs };
+
+    memcpy(adv_buf, adv_bytes, adv_len);
+    gw_byte_vec_t adv_vec = { adv_buf, adv_buf + adv_len, adv_buf + adv_len };
+
+    memcpy(scan_buf, scan_bytes, scan_len);
+    gw_byte_vec_t scan_vec = { scan_buf, scan_buf + scan_len, scan_buf + scan_len };
+
+    gw_byte_vec_t periodic_vec = { NULL, NULL, NULL };
+
+    gw_ble_adv_params_t params;
+    memset(&params, 0, sizeof(params));
+    params.advertising_event_properties = 0x0013u; /* Legacy (0x10) | Connectable (0x01) | Scannable (0x02) */
+    params.min_interval = 160u;                    /* 100 ms (ADVERTISE_MODE_LOW_LATENCY) */
+    params.max_interval = 210u;                    /* 160 + 50 (AdvertiseManager.java) */
+    params.channel_map = 0x07u;                    /* All 3 advertising channels */
+    params.tx_power = 1;                           /* +1 dBm (ADVERTISE_TX_POWER_HIGH) */
+    params.primary_advertising_phy = 1u;           /* LE 1M */
+    params.secondary_advertising_phy = 1u;         /* LE 1M */
+    params.scan_request_notification_enable = 0u;
+
+    gw_ble_periodic_params_t periodic_params;
+    memset(&periodic_params, 0, sizeof(periodic_params));
+
+    ALOGI("Starting A.319 connectable 0000bb15 BLE adv (reason=%s, retry=%u, mac=%02X%02X, adv=%zuB, scan=%zuB)",
+          task->reason, (unsigned)task->retry,
+          (unsigned)mac_copy[4], (unsigned)mac_copy[5], adv_len, scan_len);
+
+    start_set_fn(adv_iface, &start_cb, params, &adv_vec, &scan_vec,
+                 periodic_params, &periodic_vec, 0u, 0u, &timeout_cb);
+
+    a319_adv_release_callback(&timeout_cb, cb_dtor);
+    a319_adv_release_callback(&start_cb, cb_dtor);
+    if (periodic_vec.begin != NULL) {
+        free_fn(periodic_vec.begin);
+    }
+    if (scan_vec.begin != NULL) {
+        free_fn(scan_vec.begin);
+    }
+    if (adv_vec.begin != NULL) {
+        free_fn(adv_vec.begin);
+    }
+
+done:
+    pthread_mutex_lock(&g_shim_lock);
+    if (g_a319_adv_workers > 0) {
+        g_a319_adv_workers--;
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+    free(task);
+    return NULL;
+}
+
+static void schedule_a319_bb15_adv_start(const char* reason, int delay_ms, uint32_t retry) {
+    if (!is_coloros17_multilink_dm()) {
+        return;
+    }
+
+    gw_a319_adv_task_t* task = NULL;
+    pthread_mutex_lock(&g_shim_lock);
+    if (!g_bt_state_on || !g_bb15_shadow_ready || !g_has_bdaddr ||
+        g_ble_advertiser == NULL || g_a319_adv_id >= 0 || g_a319_adv_in_flight ||
+        aa15_live_conn_count_locked() > 0u) {
+        pthread_mutex_unlock(&g_shim_lock);
+        return;
+    }
+    if (g_a319_adv_workers >= GW_MAX_A319_ADV_WORKERS) {
+        pthread_mutex_unlock(&g_shim_lock);
+        ALOGE("A.319 connectable 0000bb15 BLE adv worker limit reached (%d)", GW_MAX_A319_ADV_WORKERS);
+        return;
+    }
+    task = (gw_a319_adv_task_t*)calloc(1u, sizeof(*task));
+    if (!task) {
+        pthread_mutex_unlock(&g_shim_lock);
+        return;
+    }
+    g_a319_adv_gen++;
+    task->gen = g_a319_adv_gen;
+    task->retry = retry;
+    task->delay_ms = delay_ms;
+    snprintf(task->reason, sizeof(task->reason), "%s", reason ? reason : "?");
+    g_a319_adv_workers++;
+    pthread_mutex_unlock(&g_shim_lock);
+
+    pthread_t tid;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int prc = pthread_create(&tid, &attr, a319_bb15_adv_worker_thread, task);
+    pthread_attr_destroy(&attr);
+    if (prc != 0) {
+        ALOGE("A.319 connectable 0000bb15 BLE adv pthread_create failed rc=%d", prc);
+        pthread_mutex_lock(&g_shim_lock);
+        if (g_a319_adv_workers > 0) {
+            g_a319_adv_workers--;
+        }
+        pthread_mutex_unlock(&g_shim_lock);
+        free(task);
+    }
+}
+
 static void reset_bb15_shadow_locked(void) {
     g_aa15_server_if = -1;
     memset(g_aa15_handles, 0, sizeof(g_aa15_handles));
@@ -1475,6 +2064,11 @@ static void reset_bb15_shadow_locked(void) {
     g_bb15_shadow_pending = 0;
     g_bb15_shadow_cancel_on_add = 0;
     g_bb15_shadow_ready = 0;
+    g_a319_adv_id = -1;
+    g_a319_adv_in_flight = 0;
+    g_a319_adv_gen++;
+    memset(g_aa15_live_conns, 0, sizeof(g_aa15_live_conns));
+    g_aa15_live_conn_cursor = 0;
     memset(g_bb15_conns, 0, sizeof(g_bb15_conns));
     g_bb15_conn_cursor = 0;
     memset(g_bb15_handed_off_conns, 0, sizeof(g_bb15_handed_off_conns));
@@ -1785,17 +2379,38 @@ static void spawn_bb15_shadow_service(int server_if) {
 static void shim_gatts_connection_cb(int conn_id, int server_if, int connected, const void* bda) {
     bt_gatts_connection_cb_fn orig_cb = NULL;
     int notify_ancs_off = 0;
+    int unreg_adv_id = -1;
+    void* unreg_adv_iface = NULL;
+    int need_restart_adv = 0;
+
     pthread_mutex_lock(&g_shim_lock);
     if (g_orig_gatts_cb_valid) {
         orig_cb = (bt_gatts_connection_cb_fn)(uintptr_t)g_orig_gatts_cb[BT_GATTS_CB_SLOT_CONNECTION];
     }
     if (connected) {
-        if (g_bb15_shadow_ready && server_if == g_aa15_server_if && bda_uses_bb15_locked(bda)) {
-            conn_set_bb15_locked(conn_id, 1, 0);
+        if (server_if == g_aa15_server_if) {
+            aa15_live_conn_set_locked(conn_id, 1);
+            g_a319_adv_gen++;
+            g_a319_adv_in_flight = 0;
+            if (g_a319_adv_id >= 0) {
+                unreg_adv_id = g_a319_adv_id;
+                unreg_adv_iface = g_ble_advertiser;
+                g_a319_adv_id = -1;
+            }
+            if (g_bb15_shadow_ready && bda_uses_bb15_locked(bda)) {
+                conn_set_bb15_locked(conn_id, 1, 0);
+            }
         }
     } else {
         int was_bb15 = conn_uses_bb15_locked(conn_id);
         int was_handed_off = conn_handed_off_locked(conn_id);
+        if (server_if == g_aa15_server_if) {
+            aa15_live_conn_set_locked(conn_id, 0);
+            if (aa15_live_conn_count_locked() == 0u && g_bt_state_on &&
+                g_bb15_shadow_ready && g_has_bdaddr) {
+                need_restart_adv = 1;
+            }
+        }
         conn_set_bb15_locked(conn_id, 0, 1);
         conn_set_handed_off_locked(conn_id, 0);
         gatts_ind_q_purge_conn_locked(conn_id);
@@ -1827,11 +2442,17 @@ static void shim_gatts_connection_cb(int conn_id, int server_if, int connected, 
     }
     pthread_mutex_unlock(&g_shim_lock);
 
+    if (unreg_adv_id >= 0) {
+        a319_bb15_adv_unregister_now(unreg_adv_iface, unreg_adv_id, "gatts_connect");
+    }
     if (notify_ancs_off) {
         notify_dcc_ancs_state(0);
     }
     if (orig_cb) {
         orig_cb(conn_id, server_if, connected, bda);
+    }
+    if (need_restart_adv) {
+        schedule_a319_bb15_adv_start("gatts_disconnect", 250, 0u);
     }
 }
 
@@ -1858,6 +2479,7 @@ static void shim_gatts_service_added_cb(int status, int server_if, gw_btgatt_db_
 
     if (svc_uuid16 == 0xbb15u) {
         int swallow = 0;
+        int need_start_a319_adv = 0;
         uint16_t cancel_del_hdl = 0u;
         bt_gatts_delete_service_fn del_fn = NULL;
         pthread_mutex_lock(&g_shim_lock);
@@ -1898,6 +2520,7 @@ static void shim_gatts_service_added_cb(int status, int server_if, gw_btgatt_db_
                 } else if (captured[0] && captured[1] && captured[2] && captured[3] && captured[4]) {
                     memcpy(g_bb15_handles, captured, sizeof(g_bb15_handles));
                     g_bb15_shadow_ready = 1;
+                    need_start_a319_adv = 1;
                     ALOGI("Shadow 0000bb15 ready (server_if=%d): "
                           "svc %u<->%u, 16:%u<->%u, 2902:%u<->%u, 18:%u<->%u, 17:%u<->%u",
                           server_if,
@@ -1918,6 +2541,9 @@ static void shim_gatts_service_added_cb(int status, int server_if, gw_btgatt_db_
         pthread_mutex_unlock(&g_shim_lock);
         if (cancel_del_hdl != 0u && del_fn != NULL) {
             (void)del_fn(server_if, (int)cancel_del_hdl);
+        }
+        if (need_start_a319_adv) {
+            schedule_a319_bb15_adv_start("bb15_shadow_ready", 150, 0u);
         }
         if (swallow) {
             return;
@@ -2716,16 +3342,26 @@ static int is_coloros17_multilink_dm(void) {
     char prop[PROP_VALUE_MAX];
     memset(prop, 0, sizeof(prop));
     int n = __system_property_get("ro.build.version.opporom", prop);
+    if (n <= 0) {
+        const char* env_rom = getenv("GW_TEST_OPPOROM");
+        if (env_rom && env_rom[0] != '\0') {
+            snprintf(prop, sizeof(prop), "%s", env_rom);
+            n = (int)strlen(prop);
+        }
+    }
     cached = (n >= 3 && prop[0] == 'V' && prop[1] == '1' && prop[2] == '7') ? 1 : 0;
-    ALOGI("Detected opporom='%s' -> A.319 Multi-Link DM 5B mChannel framing=%d", prop, cached);
+    ALOGI("Detected opporom='%s' -> A.319 ColorOS 17 mode=%d (5B mChannel DM + connectable 0000bb15 adv)",
+          prop, cached);
     return cached;
 }
 
 /*
  * On A.319 (ColorOS 17.0.0), HeyDeviceCompanion's SystemInfo(7), Battery(8),
- * PeerDeviceInfo(35), and TouchTransferWF(140) handlers unconditionally call
- * AbsMessageHandler.g(), which splits a 5-byte MCU Multi-Link mChannel header
- * ({0x00, 0x00, 0x00, 0x00, deviceSequence=1}) off the start of incoming payloads.
+ * PeerDeviceInfo(35), and TouchTransferWF(166 = 0xA6) handlers unconditionally
+ * call AbsMessageHandler.g(), which splits a 5-byte MCU Multi-Link mChannel
+ * header ({0x00, 0x00, 0x00, 0x00, deviceSequence=1}) off the start of incoming
+ * payloads. (Note: cmd=140 is UnpairSecondaryDeviceHandler, which does NOT use
+ * the 5-byte mChannel header.)
  * When iOS delivers these commands directly over 0000aa15 OAF (no BES MCU),
  * insert the 5-byte primary-phone mChannel prefix so HeyDeviceCompanion parses
  * the protobuf intact (and never throws IllegalArgumentException on 0-byte cmd=8).
@@ -2762,7 +3398,7 @@ static int maybe_inject_a319_dm_channel_prefix(const gw_byte_vec_t* vec,
         return 0;
     }
     uint8_t cmd = body[3];
-    if (cmd != 7u && cmd != 8u && cmd != 35u && cmd != 140u) {
+    if (cmd != 7u && cmd != 8u && cmd != 35u && cmd != 166u) {
         return 0;
     }
     if (oaf_crc16_arc(body, frame_len) != read_be16(buf + 4u + frame_len)) {
@@ -3226,10 +3862,21 @@ static int shim_gatt_init(const void* callbacks) {
 static void shim_gatt_cleanup(void) {
     bt_gatt_cleanup_fn orig_cleanup = NULL;
     int notify_ancs_off = 0;
+    int old_adv_id = -1;
+    void* adv_iface = NULL;
+
     pthread_mutex_lock(&g_shim_lock);
     orig_cleanup = g_orig_gatt_cleanup;
+    old_adv_id = g_a319_adv_id;
+    adv_iface = g_ble_advertiser;
+    g_a319_adv_id = -1;
+    g_a319_adv_in_flight = 0;
+    g_a319_adv_gen++;
     pthread_mutex_unlock(&g_shim_lock);
 
+    if (old_adv_id >= 0) {
+        a319_bb15_adv_unregister_now(adv_iface, old_adv_id, "gatt_cleanup");
+    }
     if (orig_cleanup) {
         orig_cleanup();
     }
@@ -3251,9 +3898,14 @@ static void shim_gatt_cleanup(void) {
 static int shim_gatts_unregister_server(int server_if) {
     bt_gatts_unregister_server_fn orig_fn = NULL;
     int notify_ancs_off = 0;
+    int old_adv_id = -1;
+    void* adv_iface = NULL;
+
     pthread_mutex_lock(&g_shim_lock);
     orig_fn = g_orig_gatts_unregister_server;
     if (server_if == g_aa15_server_if) {
+        old_adv_id = g_a319_adv_id;
+        adv_iface = g_ble_advertiser;
         if (g_aa15_ancs_conn_id >= 0) {
             notify_ancs_off = 1;
         }
@@ -3261,6 +3913,9 @@ static int shim_gatts_unregister_server(int server_if) {
     }
     pthread_mutex_unlock(&g_shim_lock);
 
+    if (old_adv_id >= 0) {
+        a319_bb15_adv_unregister_now(adv_iface, old_adv_id, "unregister_server");
+    }
     if (notify_ancs_off) {
         notify_dcc_ancs_state(0);
     }
@@ -3321,6 +3976,8 @@ static int shim_gatts_delete_service(int server_if, int service_handle) {
     bt_gatts_delete_service_fn orig_fn = NULL;
     uint16_t bb_srvc_hdl = 0u;
     int notify_ancs_off = 0;
+    int old_adv_id = -1;
+    void* adv_iface = NULL;
 
     pthread_mutex_lock(&g_shim_lock);
     orig_fn = g_orig_gatts_delete_service;
@@ -3332,6 +3989,11 @@ static int shim_gatts_delete_service(int server_if, int service_handle) {
             g_bb15_shadow_cancel_on_add = 1;
         }
         g_bb15_shadow_ready = 0;
+        old_adv_id = g_a319_adv_id;
+        adv_iface = g_ble_advertiser;
+        g_a319_adv_id = -1;
+        g_a319_adv_in_flight = 0;
+        g_a319_adv_gen++;
         memset(g_bb15_conns, 0, sizeof(g_bb15_conns));
         g_bb15_conn_cursor = 0;
         memset(g_bb15_handed_off_conns, 0, sizeof(g_bb15_handed_off_conns));
@@ -3361,6 +4023,9 @@ static int shim_gatts_delete_service(int server_if, int service_handle) {
     }
     pthread_mutex_unlock(&g_shim_lock);
 
+    if (old_adv_id >= 0) {
+        a319_bb15_adv_unregister_now(adv_iface, old_adv_id, "delete_service");
+    }
     if (notify_ancs_off) {
         notify_dcc_ancs_state(0);
     }
@@ -3672,6 +4337,10 @@ static const void* shim_get_profile_interface(const char* profile_id) {
                 (const uint32_t*)(uintptr_t)orig_gatt[BT_GATT_IFACE_SLOT_SERVER];
             if (orig_server && orig_server[BT_GATTS_SLOT_ADD_SERVICE] != 0u) {
                 pthread_mutex_lock(&g_shim_lock);
+                if (orig_gatt[BT_GATT_IFACE_SLOT_ADVERTISER] != 0u) {
+                    g_ble_advertiser =
+                        (void*)(uintptr_t)orig_gatt[BT_GATT_IFACE_SLOT_ADVERTISER];
+                }
                 if (!g_gatt_ready) {
                     memcpy(g_gatt_iface, orig_gatt, AOSP_GATT_IFACE_WORDS * sizeof(uint32_t));
                     memcpy(g_gatt_server_iface, orig_server,

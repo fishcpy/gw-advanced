@@ -536,8 +536,8 @@ bool mapMcuMsgToOafDmCmd(int32_t msgId, size_t payloadLen, uint8_t* outCmd) {
         case 1105:  // (4<<8)+81: A.319 PeerDeviceInfoHandler -> commandId 35
             *outCmd = 35u;
             return true;
-        case 1118:  // (4<<8)+94: A.319 TouchTransferWFHandler -> commandId 140
-            *outCmd = 140u;
+        case 1118:  // (4<<8)+94: A.319 TouchTransferWFHandler -> commandId 166 (0xA6)
+            *outCmd = 166u;
             return true;
         default:
             return false;
@@ -561,8 +561,8 @@ void stripA319DmChannelPrefix(int32_t msgId, const uint8_t* payload, size_t payl
     }
 }
 
-// Extended multi-channel MCU->OAF mapper (v0.2.25 / v0.3.2 A.319):
-//   - Channel 0 (wear:devicemanager): 1034->5, 1038->7, 1040->8/73, 1054->15, 1105->35, 1118->140
+// Extended multi-channel MCU->OAF mapper (v0.2.25 / v0.3.3 A.319):
+//   - Channel 0 (wear:devicemanager): 1034->5, 1038->7, 1040->8/73, 1054->15, 1105->35, 1118->166
 //   - Channel 1 (wear:health):        9907 ((38<<8)+179) -> 135 (HeyHealthService Lk4/e;.b)
 //   - Channel 2 (wear:sports):        10007 ((39<<8)+23) -> 12,
 //                                     10011 ((39<<8)+27) -> 14,
@@ -2159,7 +2159,7 @@ int runSelfTest() {
             !mapMcuMsgToOafDmCmd(1040, 0, &cmd) || cmd != 73 ||
             !mapMcuMsgToOafDmCmd(1054, 2, &cmd) || cmd != 15 ||
             !mapMcuMsgToOafDmCmd(1105, 7, &cmd) || cmd != 35 ||
-            !mapMcuMsgToOafDmCmd(1118, 9, &cmd) || cmd != 140 ||
+            !mapMcuMsgToOafDmCmd(1118, 9, &cmd) || cmd != 166 ||
             mapMcuMsgToOafDmCmd(1052, 8, &cmd)) {
             std::fprintf(stderr, "[FAIL] mapMcuMsgToOafDmCmd mapping mismatch\n");
             return 1;

@@ -1485,13 +1485,13 @@ def test_a319_v031_config_and_bundle():
         assert sk["persist.sys.oaf.support"] == "true"
         assert sk["ro.gw_port.donor"] == "oppo-watch-x2-cn-oww251-11-a.319"
         assert sk["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
-        assert sk["ro.gw_port.patch"] == "v0.3.2"
+        assert sk["ro.gw_port.patch"] == "v0.3.3"
 
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
     assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
     assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
 
-    # Retain all v0.2.25 + v0.2.26 + v0.3.1 + v0.3.2 files/dirs
+    # Retain all v0.2.25 + v0.2.26 + v0.3.1 + v0.3.2 + v0.3.3 files/dirs
     added_dirs = {d["path"] for d in sys_part["add_dirs"]}
     for req_dir in ("second_stage_resources", "system/etc/bakasu", "system/etc/tools"):
         assert req_dir in added_dirs
@@ -1528,33 +1528,52 @@ def test_a319_v031_config_and_bundle():
     assert "preadapt_config_a319.json" in bundle_a319
     assert "gw_oww251_port_a319.rc" in bundle_a319
     assert "DONOR=oppo-watch-x2-cn-oww251-11-a.319" in bundle_a319
-    assert "VERSION=oww251-a319-stage2-v0.3.2" in bundle_a319
+    assert "VERSION=oww251-a319-stage2-v0.3.3" in bundle_a319
     assert "SENSORHUB_FUSIONLIGHT" in bundle_a319
-    assert "WIFIP2P_MULTILINK_DM" in bundle_a319
+    assert "WIFIP2P_MULTILINK_DM_CONNECTABLE_BB15_ADV" in bundle_a319
     assert "898cb340d3ed54637f7c49a79bca2e1d902a46229fd4cc6e2b874576674c6ff7" in bundle_a319
     assert "0e1916d83d6aca3f464888ac035e765fdbe3d07eb26469d6b1b96f5fcba98a77" in bundle_a319
     assert "44eb58584727b27161c502b9ced19166121877225ef3e8718904271ffa271058" in bundle_a319
     assert (PORT_DIR / "install.sh").is_file()
     install_txt = (PORT_DIR / "install.sh").read_text(encoding="utf-8")
-    assert "/sdcard/oww251_a319_stage2_v0.3.2" in install_txt
+    assert "/sdcard/oww251_a319_stage2_v0.3.3" in install_txt
+    assert install_txt.index("oww251_a319_stage2_v0.3.3") < install_txt.index("oww251_a319_stage2_v0.3.2")
     assert install_txt.index("oww251_a319_stage2_v0.3.2") < install_txt.index("oww251_a319_stage2_v0.3.1")
 
-    # v0.3.2 A.319 Wi-Fi Direct + Multi-Link DM pairing fixes & incremental patcher invariants
+    # v0.3.2 + v0.3.3 A.319 Wi-Fi Direct, Multi-Link DM (cmd 166), and connectable 0000bb15 BLE adv fixes
     wifi_p2p_xml = (OVERLAY_DIR / "android.hardware.wifi.direct.xml").read_text(encoding="utf-8")
     assert 'name="android.hardware.wifi.direct"' in wifi_p2p_xml
     bt_shim = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
     assert "maybe_inject_a319_dm_channel_prefix" in bt_shim
     assert "is_coloros17_multilink_dm" in bt_shim
     assert "PeerDeviceInfoHandler" in bt_shim
+    assert "cmd != 7u && cmd != 8u && cmd != 35u && cmd != 166u" in bt_shim
+    assert "BLE_ADV_VTABLE_SLOT_UNREGISTER      7u" in bt_shim
+    assert "BLE_ADV_VTABLE_SLOT_START_SET       9u" in bt_shim
+    assert "sizeof(gw_ble_adv_params_t) == 20" in bt_shim
+    assert "sizeof(gw_ble_periodic_params_t) == 8" in bt_shim
+    assert "build_a319_bb15_adv_data" in bt_shim
+    assert "build_a319_bb15_scan_resp" in bt_shim
+    assert "schedule_a319_bb15_adv_start" in bt_shim
+    assert "a319_bb15_adv_unregister_now" in bt_shim
     dcc_cpp = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
     assert "stripA319DmChannelPrefix" in dcc_cpp
     assert "case 1105:" in dcc_cpp
     assert "case 1118:" in dcc_cpp
+    assert "*outCmd = 166u;" in dcc_cpp
     apply_v32 = (PORT_DIR / "apply_patch_a319_v032.sh").read_text(encoding="utf-8")
     assert "system_a319_v031_to_v032.bdp" in apply_v32
     assert "355a901ed8e59072df2420e398b0b2d837328e41b7f8d1de2cb98a22b24014b6" in apply_v32
     assert "adb shell" not in apply_v32
     assert apply_v32.index("\nCUR_SHA=") < apply_v32.index("\ngsi_tool wipe")
+
+    apply_v33 = (PORT_DIR / "apply_patch_a319_v033.sh").read_text(encoding="utf-8")
+    assert "system_a319_v031_to_v033.bdp" in apply_v33
+    assert "system_a319_v032_to_v033.bdp" in apply_v33
+    assert "18a728afcae1bc8b145c59cd0cc8f6efa944ed947fb3e73efcf8a50d75e026c0" in apply_v33
+    assert "SYSTEM_BYTES=1696124928" in apply_v33
+    assert "adb shell" not in apply_v33
+    assert apply_v33.index("\nCUR_SHA=") < apply_v33.index("\ngsi_tool wipe")
 
 
 def test_v031_sensorhub_bridge_and_fusionlight_patch(tmp_path):
