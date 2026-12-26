@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Declares standard android.hardware.wifi.direct feature on SM-L705F, whose stock
+  /vendor/etc/permissions/sem.hardware.wifi.direct.xml renames it to
+  sem.hardware.wifi.direct. Without this feature, SystemServer does not publish
+  the wifip2p service, causing A.319 HeyAccessory WifiP2pDisableState.enter() to
+  crash-loop with NullPointerException on WearP2PManager.enableP2p(false).
+-->
+<permissions>
+    <feature name="android.hardware.wifi.direct" />
+</permissions>

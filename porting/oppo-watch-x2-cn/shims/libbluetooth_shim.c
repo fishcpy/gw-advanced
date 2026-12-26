@@ -42,6 +42,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/system_properties.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -2707,6 +2708,96 @@ static gw_dm_reply_task_t* maybe_prepare_bb15_sc_reject_locked(int conn_id,
     return task;
 }
 
+static int is_coloros17_multilink_dm(void) {
+    static int cached = -1;
+    if (cached >= 0) {
+        return cached;
+    }
+    char prop[PROP_VALUE_MAX];
+    memset(prop, 0, sizeof(prop));
+    int n = __system_property_get("ro.build.version.opporom", prop);
+    cached = (n >= 3 && prop[0] == 'V' && prop[1] == '1' && prop[2] == '7') ? 1 : 0;
+    ALOGI("Detected opporom='%s' -> A.319 Multi-Link DM 5B mChannel framing=%d", prop, cached);
+    return cached;
+}
+
+/*
+ * On A.319 (ColorOS 17.0.0), HeyDeviceCompanion's SystemInfo(7), Battery(8),
+ * PeerDeviceInfo(35), and TouchTransferWF(140) handlers unconditionally call
+ * AbsMessageHandler.g(), which splits a 5-byte MCU Multi-Link mChannel header
+ * ({0x00, 0x00, 0x00, 0x00, deviceSequence=1}) off the start of incoming payloads.
+ * When iOS delivers these commands directly over 0000aa15 OAF (no BES MCU),
+ * insert the 5-byte primary-phone mChannel prefix so HeyDeviceCompanion parses
+ * the protobuf intact (and never throws IllegalArgumentException on 0-byte cmd=8).
+ */
+static int maybe_inject_a319_dm_channel_prefix(const gw_byte_vec_t* vec,
+                                               uint16_t dm_session_id,
+                                               uint8_t* out_buf,
+                                               size_t out_cap,
+                                               size_t* out_len,
+                                               uint8_t* out_cmd) {
+    if (dm_session_id == 0u || !vec || !vec->begin || vec->end <= vec->begin ||
+        !out_buf || !out_len || !out_cmd) {
+        return 0;
+    }
+    size_t total = (size_t)(vec->end - vec->begin);
+    /* Minimum OAF data frame: 4 (len+lenCrc) + 4 (hdr2+0x00+cmd) + 2 (payloadCrc) = 10 B. */
+    if (total < 10u || total + 5u > out_cap) {
+        return 0;
+    }
+    const uint8_t* buf = vec->begin;
+    uint16_t frame_len = read_be16(buf);
+    if (frame_len < 4u || total != (size_t)frame_len + 6u) {
+        return 0;
+    }
+    if (oaf_crc16_arc(buf, 2u) != read_be16(buf + 2u)) {
+        return 0;
+    }
+    const uint8_t* body = buf + 4u;
+    uint16_t hdr16 = read_be16(body);
+    if ((hdr16 & 0x0003u) != 0u || (uint16_t)(hdr16 >> 2) != dm_session_id) {
+        return 0;
+    }
+    if (body[2] != 0x00u) {
+        return 0;
+    }
+    uint8_t cmd = body[3];
+    if (cmd != 7u && cmd != 8u && cmd != 35u && cmd != 140u) {
+        return 0;
+    }
+    if (oaf_crc16_arc(body, frame_len) != read_be16(buf + 4u + frame_len)) {
+        return 0;
+    }
+    size_t proto_len = (size_t)frame_len - 4u;
+    /* Guard against double-injection if payload already carries the 5-byte mChannel prefix. */
+    if (proto_len >= 5u &&
+        body[4] == 0x00u && body[5] == 0x00u && body[6] == 0x00u && body[7] == 0x00u &&
+        (body[8] == 0x01u || body[8] == 0x02u)) {
+        return 0;
+    }
+    uint16_t new_frame_len = (uint16_t)(frame_len + 5u);
+    out_buf[0] = (uint8_t)((new_frame_len >> 8) & 0xffu);
+    out_buf[1] = (uint8_t)(new_frame_len & 0xffu);
+    uint16_t len_crc = oaf_crc16_arc(out_buf, 2u);
+    out_buf[2] = (uint8_t)((len_crc >> 8) & 0xffu);
+    out_buf[3] = (uint8_t)(len_crc & 0xffu);
+    memcpy(out_buf + 4u, body, 4u);
+    out_buf[8] = 0x00u;
+    out_buf[9] = 0x00u;
+    out_buf[10] = 0x00u;
+    out_buf[11] = 0x00u;
+    out_buf[12] = 0x01u; /* mDeviceSequence = 1 (primary phone) */
+    if (proto_len > 0u) {
+        memcpy(out_buf + 13u, body + 4u, proto_len);
+    }
+    uint16_t body_crc = oaf_crc16_arc(out_buf + 4u, new_frame_len);
+    out_buf[4u + new_frame_len] = (uint8_t)((body_crc >> 8) & 0xffu);
+    out_buf[5u + new_frame_len] = (uint8_t)(body_crc & 0xffu);
+    *out_len = (size_t)new_frame_len + 6u;
+    *out_cmd = cmd;
+    return 1;
+}
+
 static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, const void* bda,
                                      int attr_handle, int offset, int need_rsp,
                                      int is_prep, void* value_vec) {
@@ -2716,6 +2807,8 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
     void* fwd_value_vec = value_vec;
     uint8_t capex_q_buf[64];
     gw_byte_vec_t capex_q_vec;
+    uint8_t a319_dm_buf[544];
+    gw_byte_vec_t a319_dm_vec;
     int fwd_handle = attr_handle;
     int swallow_bb15 = 0;
     int handoff_to_aa15 = 0;
@@ -2750,6 +2843,13 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
                     dm_task = maybe_prepare_bb15_sc_reject_locked(conn_id,
                                                                   (const gw_byte_vec_t*)value_vec);
                 }
+            } else if (dm_task != NULL) {
+                /* Swallow MCU-only DM_WORK_MODE(35) on 0000bb15 so it never leaks into
+                 * A.319 HeyDeviceCompanion PeerDeviceInfoHandler (which also uses cmd=35). */
+                conn_set_bb15_locked(conn_id, 1, 0);
+                bda_set_bb15_locked(bda, 1);
+                swallow_bb15 = 1;
+                orig_send_rsp = g_orig_gatts_send_response;
             } else {
                 conn_set_bb15_locked(conn_id, 1, 0);
                 bda_set_bb15_locked(bda, 1);
@@ -2794,6 +2894,22 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
                        attr_handle == (int)g_aa15_handles[4] &&
                        !is_prep && offset == 0 && value_vec != NULL) {
                 snoop_aa15_oaf_locked(conn_id, (const gw_byte_vec_t*)value_vec, "rx", &ancs_notify);
+                if (is_coloros17_multilink_dm() &&
+                    g_aa15_dm_session_id != 0u && g_aa15_dm_conn_id == conn_id) {
+                    size_t inj_len = 0u;
+                    uint8_t inj_cmd = 0u;
+                    if (maybe_inject_a319_dm_channel_prefix((const gw_byte_vec_t*)value_vec,
+                                                            g_aa15_dm_session_id,
+                                                            a319_dm_buf, sizeof(a319_dm_buf),
+                                                            &inj_len, &inj_cmd)) {
+                        a319_dm_vec.begin = a319_dm_buf;
+                        a319_dm_vec.end = a319_dm_buf + inj_len;
+                        a319_dm_vec.end_cap = a319_dm_buf + inj_len;
+                        fwd_value_vec = &a319_dm_vec;
+                        ALOGI("Injected A.319 5B mChannel prefix on 0000aa15 wear:devicemanager cmd=%u (conn_id=%d, sess=%u, %zu B)",
+                              (unsigned)inj_cmd, conn_id, (unsigned)g_aa15_dm_session_id, inj_len);
+                    }
+                }
             }
             if (is_sub || is_unsub) {
                 if (g_aa15_dm_conn_id == conn_id) {

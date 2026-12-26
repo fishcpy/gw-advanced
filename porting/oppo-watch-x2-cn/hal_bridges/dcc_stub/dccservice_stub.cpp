@@ -533,13 +533,36 @@ bool mapMcuMsgToOafDmCmd(int32_t msgId, size_t payloadLen, uint8_t* outCmd) {
         case 1054:  // (4<<8)+30: FindPhoneMessageHandler -> commandId 15
             *outCmd = 15u;
             return true;
+        case 1105:  // (4<<8)+81: A.319 PeerDeviceInfoHandler -> commandId 35
+            *outCmd = 35u;
+            return true;
+        case 1118:  // (4<<8)+94: A.319 TouchTransferWFHandler -> commandId 140
+            *outCmd = 140u;
+            return true;
         default:
             return false;
     }
 }
 
-// Extended multi-channel MCU->OAF mapper (v0.2.25):
-//   - Channel 0 (wear:devicemanager): 1034->5, 1038->7, 1040->8/73, 1054->15
+// On A.319 (ColorOS 17.0.0), HeyDeviceCompanion's SystemInfo/Battery/PeerDeviceInfo/TouchTransferWF
+// handlers call AbsMessageHandler.e(), prepending a 5-byte Multi-Link mChannel header
+// ({0x00, 0x00, 0x00, 0x00, deviceSequence=1|2}) before sending to McuManager. Strip it so the
+// iPhone receives pure protobuf over 0000aa15 OAF while keeping A.125 raw payloads untouched.
+void stripA319DmChannelPrefix(int32_t msgId, const uint8_t* payload, size_t payloadLen,
+                              const uint8_t** outPayload, size_t* outLen) {
+    if (outPayload) *outPayload = payload;
+    if (outLen) *outLen = payloadLen;
+    if (!payload || payloadLen < 5u) return;
+    if (msgId != 1038 && msgId != 1040 && msgId != 1105 && msgId != 1118) return;
+    if (payload[0] == 0x00u && payload[1] == 0x00u && payload[2] == 0x00u && payload[3] == 0x00u &&
+        (payload[4] == 0x01u || payload[4] == 0x02u)) {
+        if (outPayload) *outPayload = payload + 5;
+        if (outLen) *outLen = payloadLen - 5;
+    }
+}
+
+// Extended multi-channel MCU->OAF mapper (v0.2.25 / v0.3.2 A.319):
+//   - Channel 0 (wear:devicemanager): 1034->5, 1038->7, 1040->8/73, 1054->15, 1105->35, 1118->140
 //   - Channel 1 (wear:health):        9907 ((38<<8)+179) -> 135 (HeyHealthService Lk4/e;.b)
 //   - Channel 2 (wear:sports):        10007 ((39<<8)+23) -> 12,
 //                                     10011 ((39<<8)+27) -> 14,
@@ -804,9 +827,12 @@ public:
                     uint8_t oafChan = 0;
                     uint8_t oafCmd = 0;
                     if (mapMcuMsgToOafBridge(msgId, payloadBytes.size(), &oafChan, &oafCmd)) {
+                        const uint8_t* fwdPtr = payloadBytes.empty() ? nullptr : payloadBytes.data();
+                        size_t fwdLen = payloadBytes.size();
+                        stripA319DmChannelPrefix(msgId, fwdPtr, fwdLen, &fwdPtr, &fwdLen);
                         (void)forwardDmPayloadToOafBridge(msgId, oafCmd,
-                                                          payloadBytes.empty() ? nullptr : payloadBytes.data(),
-                                                          payloadBytes.size(),
+                                                          fwdPtr,
+                                                          fwdLen,
                                                           nullptr,
                                                           oafChan);
                     }
@@ -2132,9 +2158,38 @@ int runSelfTest() {
             !mapMcuMsgToOafDmCmd(1040, 12, &cmd) || cmd != 8 ||
             !mapMcuMsgToOafDmCmd(1040, 0, &cmd) || cmd != 73 ||
             !mapMcuMsgToOafDmCmd(1054, 2, &cmd) || cmd != 15 ||
+            !mapMcuMsgToOafDmCmd(1105, 7, &cmd) || cmd != 35 ||
+            !mapMcuMsgToOafDmCmd(1118, 9, &cmd) || cmd != 140 ||
             mapMcuMsgToOafDmCmd(1052, 8, &cmd)) {
             std::fprintf(stderr, "[FAIL] mapMcuMsgToOafDmCmd mapping mismatch\n");
             return 1;
+        }
+        // Verify A.319 5-byte Multi-Link mChannel prefix strip (and no-op on A.125 raw payloads).
+        {
+            const uint8_t a319Prefixed[] = {0x00, 0x00, 0x00, 0x00, 0x01, 0x0a, 0x06, 'b', 't'};
+            const uint8_t a125Raw[] = {0x0a, 0x06, 'b', 't', '_', '1'};
+            const uint8_t* outP = nullptr;
+            size_t outL = 0;
+            stripA319DmChannelPrefix(1038, a319Prefixed, sizeof(a319Prefixed), &outP, &outL);
+            if (outP != a319Prefixed + 5 || outL != 4) {
+                std::fprintf(stderr, "[FAIL] stripA319DmChannelPrefix failed on A.319 prefixed 1038\n");
+                return 1;
+            }
+            stripA319DmChannelPrefix(1105, a319Prefixed, sizeof(a319Prefixed), &outP, &outL);
+            if (outP != a319Prefixed + 5 || outL != 4) {
+                std::fprintf(stderr, "[FAIL] stripA319DmChannelPrefix failed on A.319 prefixed 1105\n");
+                return 1;
+            }
+            stripA319DmChannelPrefix(1038, a125Raw, sizeof(a125Raw), &outP, &outL);
+            if (outP != a125Raw || outL != sizeof(a125Raw)) {
+                std::fprintf(stderr, "[FAIL] stripA319DmChannelPrefix erroneously altered A.125 raw payload\n");
+                return 1;
+            }
+            stripA319DmChannelPrefix(1034, a319Prefixed, sizeof(a319Prefixed), &outP, &outL);
+            if (outP != a319Prefixed || outL != sizeof(a319Prefixed)) {
+                std::fprintf(stderr, "[FAIL] stripA319DmChannelPrefix erroneously altered msgId 1034\n");
+                return 1;
+            }
         }
         if (!mapMcuMsgToOafBridge(9907, 16, &ch, &cmd) || ch != kOafBridgeChanHealth || cmd != 135 ||
             !mapMcuMsgToOafBridge(10007, 8, &ch, &cmd) || ch != kOafBridgeChanSports || cmd != 12 ||

@@ -1485,13 +1485,13 @@ def test_a319_v031_config_and_bundle():
         assert sk["persist.sys.oaf.support"] == "true"
         assert sk["ro.gw_port.donor"] == "oppo-watch-x2-cn-oww251-11-a.319"
         assert sk["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
-        assert sk["ro.gw_port.patch"] == "v0.3.1"
+        assert sk["ro.gw_port.patch"] == "v0.3.2"
 
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
     assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
     assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
 
-    # Retain all v0.2.25 + v0.2.26 + v0.3.1 files/dirs
+    # Retain all v0.2.25 + v0.2.26 + v0.3.1 + v0.3.2 files/dirs
     added_dirs = {d["path"] for d in sys_part["add_dirs"]}
     for req_dir in ("second_stage_resources", "system/etc/bakasu", "system/etc/tools"):
         assert req_dir in added_dirs
@@ -1501,6 +1501,7 @@ def test_a319_v031_config_and_bundle():
         "system/usr/keylayout/s2mpw05-power-keys.kl",
         "system/usr/keylayout/gpio_keys.kl",
         "system/usr/idc/detent_bezel.idc",
+        "system/etc/permissions/android.hardware.wifi.direct.xml",
         "system/bin/gw_seed_reserve.sh",
         "system/etc/bakasu/BakaSU-Wear.apk",
         "system/etc/bakasu/ksud",
@@ -1527,15 +1528,33 @@ def test_a319_v031_config_and_bundle():
     assert "preadapt_config_a319.json" in bundle_a319
     assert "gw_oww251_port_a319.rc" in bundle_a319
     assert "DONOR=oppo-watch-x2-cn-oww251-11-a.319" in bundle_a319
-    assert "VERSION=oww251-a319-stage2-v0.3.1" in bundle_a319
+    assert "VERSION=oww251-a319-stage2-v0.3.2" in bundle_a319
     assert "SENSORHUB_FUSIONLIGHT" in bundle_a319
+    assert "WIFIP2P_MULTILINK_DM" in bundle_a319
     assert "898cb340d3ed54637f7c49a79bca2e1d902a46229fd4cc6e2b874576674c6ff7" in bundle_a319
     assert "0e1916d83d6aca3f464888ac035e765fdbe3d07eb26469d6b1b96f5fcba98a77" in bundle_a319
     assert "44eb58584727b27161c502b9ced19166121877225ef3e8718904271ffa271058" in bundle_a319
     assert (PORT_DIR / "install.sh").is_file()
     install_txt = (PORT_DIR / "install.sh").read_text(encoding="utf-8")
-    assert "/sdcard/oww251_a319_stage2_v0.3.1" in install_txt
-    assert install_txt.index("oww251_a319_stage2_v0.3.1") < install_txt.index("oww251_a319_stage2_v0.3.0")
+    assert "/sdcard/oww251_a319_stage2_v0.3.2" in install_txt
+    assert install_txt.index("oww251_a319_stage2_v0.3.2") < install_txt.index("oww251_a319_stage2_v0.3.1")
+
+    # v0.3.2 A.319 Wi-Fi Direct + Multi-Link DM pairing fixes & incremental patcher invariants
+    wifi_p2p_xml = (OVERLAY_DIR / "android.hardware.wifi.direct.xml").read_text(encoding="utf-8")
+    assert 'name="android.hardware.wifi.direct"' in wifi_p2p_xml
+    bt_shim = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
+    assert "maybe_inject_a319_dm_channel_prefix" in bt_shim
+    assert "is_coloros17_multilink_dm" in bt_shim
+    assert "PeerDeviceInfoHandler" in bt_shim
+    dcc_cpp = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
+    assert "stripA319DmChannelPrefix" in dcc_cpp
+    assert "case 1105:" in dcc_cpp
+    assert "case 1118:" in dcc_cpp
+    apply_v32 = (PORT_DIR / "apply_patch_a319_v032.sh").read_text(encoding="utf-8")
+    assert "system_a319_v031_to_v032.bdp" in apply_v32
+    assert "355a901ed8e59072df2420e398b0b2d837328e41b7f8d1de2cb98a22b24014b6" in apply_v32
+    assert "adb shell" not in apply_v32
+    assert apply_v32.index("\nCUR_SHA=") < apply_v32.index("\ngsi_tool wipe")
 
 
 def test_v031_sensorhub_bridge_and_fusionlight_patch(tmp_path):
