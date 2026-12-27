@@ -366,6 +366,12 @@ def generate_bridge(
         lines.append("(allow gw_oww251_bridge sensorservice_service (service_manager (find)))")
     if "power_service" in all_known_types:
         lines.append("(allow gw_oww251_bridge power_service (service_manager (find)))")
+    if "hal_semsensor_service" in all_known_types:
+        lines.append("(allow gw_oww251_bridge hal_semsensor_service (service_manager (find)))")
+    if "sysfs" in all_known_types:
+        lines.append("(allow gw_oww251_bridge sysfs (file (read open getattr)))")
+        lines.append("(allow gw_oww251_bridge sysfs (dir (search read open getattr)))")
+        lines.append("(allow gw_oww251_bridge sysfs (lnk_file (read getattr)))")
     if "system_server" in all_known_types:
         lines.append("(allow gw_oww251_bridge system_server (fd (use)))")
         lines.append("(allow system_server gw_oww251_bridge (fd (use)))")

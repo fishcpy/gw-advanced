@@ -712,8 +712,7 @@ def test_v0211_mcu_ping_gatt_perm_and_nfc_removal() -> None:
 
     bt_conf = (OVERLAY_DIR / "bt_stack.conf").read_text(encoding="utf-8")
     assert "TraceConf=true" in bt_conf
-    assert "LoggingVModule=" in bt_conf
-    assert "TRC_SMP=5" in bt_conf
+    assert "TRC_SMP=" in bt_conf
 
     bt_shim = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
     assert "BT_IFACE_SLOT_GET_ADAPTER_PROPERTY  6u" in bt_shim
@@ -736,7 +735,7 @@ def test_v0211_mcu_ping_gatt_perm_and_nfc_removal() -> None:
 
 
 def test_v0212_ble_public_adv_and_bb15_shadow_bridge() -> None:
-    """Guard v0.2.12 fixes: BLE Public BD_ADDR advertising patch for QR scan, BES2700 0000bb15 shadow GATT service bridge, LoggingVModule diagnostics, and dual-base apply_patch_v0212.sh."""
+    """Guard v0.2.12 fixes: BLE Public BD_ADDR advertising patch for QR scan, BES2700 0000bb15 shadow GATT service bridge, and dual-base apply_patch_v0212.sh."""
     cfg = json.loads((PORT_DIR / "preadapt_config.json").read_text(encoding="utf-8"))
     sys_part = cfg["partitions"]["system"]
     assert "system/app/NfcNci" in sys_part["delete_paths"]
@@ -747,7 +746,7 @@ def test_v0212_ble_public_adv_and_bb15_shadow_bridge() -> None:
     assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.product.system.device"] == "projectx2ul"
 
     bt_conf = (OVERLAY_DIR / "bt_stack.conf").read_text(encoding="utf-8")
-    assert "LoggingVModule=--vmodule=*/gatt/*=2,*/btm/btm_ble_multi_adv*=2" in bt_conf
+    assert "TraceConf=true" in bt_conf
     assert "TRC_GATT=" not in bt_conf
 
     adv_patcher = (PORT_DIR / "shims" / "patch_ble_public_adv.py").read_text(encoding="utf-8")
@@ -835,7 +834,7 @@ def test_v0214_smp_public_conn_addr_fix() -> None:
     assert "20b1" in adv_patcher
 
     bt_conf = (OVERLAY_DIR / "bt_stack.conf").read_text(encoding="utf-8")
-    assert "TRC_BTM=5" in bt_conf
+    assert "TRC_BTM=" in bt_conf
 
     apply_v214 = (PORT_DIR / "apply_patch_v0214.sh").read_text(encoding="utf-8")
     assert "system_v024_to_v0214.bdp" in apply_v214
@@ -987,7 +986,7 @@ def test_v0218_bb15_to_aa15_handoff() -> None:
     assert "shim_gatts_disconnect" in bt_shim
     assert "conn_handed_off_locked" in bt_shim
     assert "Seamless 0000bb15->0000aa15 handoff started" in bt_shim
-    assert "Swallowed HeyAccessory serverDisconnect during 0000bb15->0000aa15 handoff" in bt_shim
+    assert "Swallowed %s HeyAccessory serverDisconnect during 0000bb15->0000aa15 handoff" in bt_shim
     assert "Isolated post-handoff 0000bb15 write" in bt_shim
 
     build_sh = (PORT_DIR / "build_bridges.sh").read_text(encoding="utf-8")
@@ -1485,13 +1484,13 @@ def test_a319_v031_config_and_bundle():
         assert sk["persist.sys.oaf.support"] == "true"
         assert sk["ro.gw_port.donor"] == "oppo-watch-x2-cn-oww251-11-a.319"
         assert sk["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
-        assert sk["ro.gw_port.patch"] == "v0.3.6"
+        assert sk["ro.gw_port.patch"] == "v0.3.7"
 
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
     assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
     assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
 
-    # Retain all v0.2.25..v0.3.6 files/dirs
+    # Retain all v0.2.25..v0.3.7 files/dirs
     added_dirs = {d["path"] for d in sys_part["add_dirs"]}
     for req_dir in ("second_stage_resources", "system/etc/bakasu", "system/etc/tools"):
         assert req_dir in added_dirs
@@ -1534,8 +1533,8 @@ def test_a319_v031_config_and_bundle():
     assert "preadapt_config_a319.json" in bundle_a319
     assert "gw_oww251_port_a319.rc" in bundle_a319
     assert "DONOR=oppo-watch-x2-cn-oww251-11-a.319" in bundle_a319
-    assert "VERSION=oww251-a319-stage2-v0.3.6" in bundle_a319
-    assert "BRIGHTNESS_AUTOLUX_GLOBALBEZEL_SLEEPMODE_POWERSAVERGUARD" in bundle_a319
+    assert "VERSION=oww251-a319-stage2-v0.3.7" in bundle_a319
+    assert "BTSTABILITY_DOZEKEEPALIVE_CONNSYNC_HOMEKEY_SAMSUNG_BEZEL_V2_SPO2_ECG_HRV_60SCHECKUP_ZEROWIPE" in bundle_a319
     assert "--watch-back-apk" in bundle_a319
     assert "--watch-bezel-apk" in bundle_a319
     assert "WatchBackKey.apk" in bundle_a319
@@ -1545,7 +1544,9 @@ def test_a319_v031_config_and_bundle():
     assert "44eb58584727b27161c502b9ced19166121877225ef3e8718904271ffa271058" in bundle_a319
     assert (PORT_DIR / "install.sh").is_file()
     install_txt = (PORT_DIR / "install.sh").read_text(encoding="utf-8")
-    assert "/sdcard/oww251_a319_stage2_v0.3.5" in install_txt
+    assert "/sdcard/oww251_a319_stage2_v0.3.7" in install_txt
+    assert install_txt.index("oww251_a319_stage2_v0.3.7") < install_txt.index("oww251_a319_stage2_v0.3.6")
+    assert install_txt.index("oww251_a319_stage2_v0.3.6") < install_txt.index("oww251_a319_stage2_v0.3.5")
     assert install_txt.index("oww251_a319_stage2_v0.3.5") < install_txt.index("oww251_a319_stage2_v0.3.4")
     assert install_txt.index("oww251_a319_stage2_v0.3.4") < install_txt.index("oww251_a319_stage2_v0.3.3")
     assert install_txt.index("oww251_a319_stage2_v0.3.3") < install_txt.index("oww251_a319_stage2_v0.3.2")
@@ -1805,5 +1806,109 @@ def test_a319_v036_brightness_bezel_sleep_powersaver() -> None:
     assert "sysfs_lcd_writable" in se_py
     assert "uhid_device" in se_py
     assert "/system/bin/gw_bezel_daemon" in se_py
+
+
+def test_a319_v037_bt_bezel_health_zerowipe() -> None:
+    """Verify v0.3.7 fixes: BT stability & Doze keepalive, root dcc_stub sync/home-key unlock, Samsung stock-tuned bezel v2, real SpO2/ECG/HRV/60s checkup bridge, and zero-wipe 6-base incremental patcher."""
+    # 1. BT stability: quiet bt_stack.conf, SM-L705F BLE props, Doze keepalive whitelist, handoff grace & full-disc ANCS=0
+    bt_conf = (OVERLAY_DIR / "bt_stack.conf").read_text(encoding="utf-8")
+    assert "TRC_BTM=2" in bt_conf
+    assert "LoggingVModule" not in bt_conf
+
+    cfg = json.loads((PORT_DIR / "preadapt_config_a319.json").read_text(encoding="utf-8"))
+    for prop_path in ("system/etc/prop.default", "system/build.prop"):
+        sk = cfg["partitions"]["system"]["prop_patches"][prop_path]["set_keys"]
+        assert sk["bluetooth.ble.random_address_rotation_interval_min"] == "55"
+        assert sk["bluetooth.ble.random_address_rotation_interval_max"] == "60"
+        assert sk["bluetooth.gatt.delay_close.enabled"] == "false"
+        assert sk["bluetooth.gatt.load_bonded.enabled"] == "true"
+
+    diag_sh = (OVERLAY_DIR / "gw_oww251_diag.sh").read_text(encoding="utf-8")
+    assert "ensure_bt_doze_keepalive" in diag_sh
+    assert "deviceidle whitelist" in diag_sh
+    assert "com.heytap.accessory" in diag_sh
+    assert "smart_mode_switch 0" in diag_sh
+    assert 'want_ver="2"' in diag_sh
+
+    bt_shim = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
+    for sym in (
+        "g_aa15_handoff_grace_until_ms",
+        "gw_monotonic_ms_now",
+        "a319_adv_start_invoke",
+    ):
+        assert sym in bt_shim, f"Missing {sym} in libbluetooth_shim.c"
+
+    # 2. Root oww_dcc_stub + low-power post-OOBE sync/home-key monitor
+    rc_a319 = (OVERLAY_DIR / "gw_oww251_port_a319.rc").read_text(encoding="utf-8")
+    dcc_idx = rc_a319.index("service oww_dcc_stub")
+    dcc_block = rc_a319[dcc_idx : dcc_idx + 240]
+    assert "user root" in dcc_block
+    assert "group root system bluetooth input" in dcc_block
+
+    dcc_cpp = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
+    for sym in (
+        "\"/system/bin/cmd\", \"settings\"",
+        "hasSeenAncsEvent",
+        "SemSensorClient",
+        "vendor.samsung.semsensorservices.ISemSensorServices/default",
+        "kMcuMsgSpo2MeasureReq",
+        "kMcuMsgSpo2MeasureResp",
+        "kMcuMsgHrvMeasureReq",
+        "kMcuMsgHrvMeasureStartResp",
+        "kMcuMsgHrvMeasureCloseReq",
+        "kMcuMsgHrvMeasureStopResp",
+        "kMcuMsgHrvMeasureDataResp",
+        "kMcuMsgAssessmentPwvReq",
+        "kMcuMsgEcgLeadOnResp",
+        "parseSamsungSpo2ManualPacket",
+        "parseSamsungHrvPacket",
+        "parseSamsungStressPacket",
+        "readSamsungEcgLeadOnSysfs",
+    ):
+        assert sym in dcc_cpp, f"Missing {sym} in dccservice_stub.cpp"
+
+    # 3. Virtual OPPO ECG (0x110b4 <- AFE4510S ECG 69669 + leadoff) & SELinux hal_semsensor_service
+    sens_cpp = (BRIDGES_DIR / "sensors_bridge" / "sensors21_bridge_service.cpp").read_text(encoding="utf-8")
+    for sym in (
+        "kSamsungEcgSensorType = 69669",
+        "kOppoEcgSensorType = 69812",
+        "kVirtualOppoEcgHandle",
+        "makeVirtualOppoEcgSensorInfo",
+        "translateSamsungEcgPacketToOppo",
+        "parseEcgLeadOffSysfsLine",
+    ):
+        assert sym in sens_cpp, f"Missing {sym} in sensors21_bridge_service.cpp"
+
+    se_py = SELINUX_SCRIPT.read_text(encoding="utf-8")
+    assert "(allow gw_oww251_bridge hal_semsensor_service (service_manager (find)))" in se_py
+
+    # 4. Samsung stock-tuned Virtual Bezel v2 (ROTARY default, ABS_MISC recovery, velocity curve, infinite idle poll)
+    rotary_idc = (OVERLAY_DIR / "gw_bezel_rotary.idc").read_text(encoding="utf-8")
+    assert "device.res = 4.774" in rotary_idc
+    bezel_cpp = (BRIDGES_DIR / "bezel_daemon" / "gw_bezel_daemon.cpp").read_text(encoding="utf-8")
+    for sym in (
+        "computeRotaryCounts",
+        "computeVelocityScaleX100",
+        "computeEffectiveDetents",
+        "kPacerIntervalMs",
+        "ver=2",
+    ):
+        assert sym in bezel_cpp, f"Missing {sym} in gw_bezel_daemon.cpp"
+    bezel_manifest = (PORT_DIR / "apps" / "watch_bezel_tune" / "AndroidManifest.xml").read_text(encoding="utf-8")
+    assert 'android:versionCode="2"' in bezel_manifest
+
+    # 5. 6-base Zero-Wipe incremental patcher (preserves userdata_gsi via gsi_tool create-partition --partition-name system)
+    apply_v37 = (PORT_DIR / "apply_patch_a319_v037.sh").read_text(encoding="utf-8")
+    for base in ("v031", "v032", "v033", "v034", "v035", "v036"):
+        assert f"system_a319_{base}_to_v037.bdp" in apply_v37
+    assert "gsi_tool create-partition" in apply_v37
+    assert "--partition-name system" in apply_v37
+    assert "KEEP_USERDATA=1" in apply_v37
+    assert "--wipe" in apply_v37
+    assert "adb shell" not in apply_v37
+    assert apply_v37.index("\nCUR_SHA=") < apply_v37.index("gsi_tool wipe"), (
+        "apply_patch_a319_v037.sh must validate CUR_SHA before any gsi_tool wipe!"
+    )
+
 
 

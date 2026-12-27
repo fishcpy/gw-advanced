@@ -667,6 +667,142 @@ static void convertAidlEventToHidl(const AidlSensorEvent& src, V2_1::Event* dst)
     }
 }
 
+// ============================================================================
+// SM-L705F AFE4510S ECG (69669 / 0x11025) -> OPPO HeyEcg (69812 / 0x110b4)
+// Verified against OWW251 A.319 HeyEcg EcgMeasureManager.onSensorChanged (y=5):
+//   values[0] = state (1=measuring/lead-on, 2=lead-off error)
+//   values[1] = leadOn (1.0f=on, 0.0f=off)
+//   values[2] = sampleCount (1..4)
+//   values[3..6] = up to 4 ECG waveform samples (rounded to int by HeyEcg)
+//   values[7] = monotonic frame counter
+// Verified against SM-L705F sensors.default.so ECGSensor::parse & EcgDiagnosis:
+//   - Each 128-byte sensorhub packet is delivered as 2 consecutive 64-byte
+//     sensors_event_t payloads with identical timestamp (bytes[0..2] = 24-bit tick,
+//     bytes[3] = flags, bytes[4..127] = 31 little-endian 32-bit raw ADC words).
+//   - /sys/class/sensors/ecg_sensor/leadoff reports 5 ints; int[1] == 5 indicates
+//     electrode lead-off (EcgDiagnosis::getElectrodeResult() / checkElectrode()).
+// ============================================================================
+
+constexpr int32_t kSamsungEcgSensorType = 69669;    // 0x11025 com.samsung.sensor.ecg
+constexpr int32_t kOppoEcgSensorType = 69812;       // 0x110b4 com.oplus.sensor.ecg
+constexpr int32_t kVirtualOppoEcgHandle = 0x4f570001;
+constexpr const char* kEcgLeadOffSysfsPath = "/sys/class/sensors/ecg_sensor/leadoff";
+
+static bool parseEcgLeadOffSysfsLine(const char* text, int* outElectrodeCode) {
+    if (!text) return false;
+    int vals[5] = {0, 0, 0, 0, 0};
+    int n = std::sscanf(text, "%d %d %d %d %d", &vals[0], &vals[1], &vals[2], &vals[3], &vals[4]);
+    if (n < 2) {
+        // Also handle "ecg leadoff: %d %d ..." prefix if emitted by kernel driver.
+        const char* colon = std::strchr(text, ':');
+        if (colon) {
+            n = std::sscanf(colon + 1, "%d %d %d %d %d", &vals[0], &vals[1], &vals[2], &vals[3], &vals[4]);
+        }
+    }
+    if (n < 2) return false;
+    if (outElectrodeCode) *outElectrodeCode = vals[1];
+    return true;
+}
+
+static bool readSamsungEcgLeadOn(bool* outReadOk = nullptr, int* outCode = nullptr, std::string* outRaw = nullptr) {
+    if (outReadOk) *outReadOk = false;
+    if (outCode) *outCode = 0;
+    FILE* fp = std::fopen(kEcgLeadOffSysfsPath, "r");
+    if (!fp) return true;  // Fail-open when sysfs node is absent; waveform check still applies.
+    char buf[128] = {0};
+    size_t nr = std::fread(buf, 1, sizeof(buf) - 1, fp);
+    std::fclose(fp);
+    if (nr == 0) return true;
+    while (nr > 0 && (buf[nr - 1] == '\n' || buf[nr - 1] == '\r' || buf[nr - 1] == ' ')) {
+        buf[--nr] = '\0';
+    }
+    if (outRaw) *outRaw = buf;
+    int code = 0;
+    if (!parseEcgLeadOffSysfsLine(buf, &code)) return true;
+    if (outReadOk) *outReadOk = true;
+    if (outCode) *outCode = code;
+    return (code != 5);  // EcgDiagnosis::checkElectrode(): 5 = electrode fail / lead-off
+}
+
+static V2_1::SensorInfo makeVirtualOppoEcgSensorInfo() {
+    V2_1::SensorInfo info{};
+    info.sensorHandle = kVirtualOppoEcgHandle;
+    info.name = "OPPO Virtual ECG (AFE4510S Bridge)";
+    info.vendor = "OPPO";
+    info.version = 5;
+    info.type = static_cast<V2_1::SensorType>(kOppoEcgSensorType);
+    info.typeAsString = "com.oplus.sensor.ecg";
+    info.maxRange = 1000000.0f;
+    info.resolution = 1.0f;
+    info.power = 4.0f;
+    info.minDelay = 4000;     // 250 Hz (matches HeyEcg ecgSamplingRate=250)
+    info.maxDelay = 1000000;
+    info.fifoReservedEventCount = 0;
+    info.fifoMaxEventCount = 128;
+    info.requiredPermission = "android.permission.BODY_SENSORS";
+    info.flags = 0;           // continuous, non-wakeup
+    return info;
+}
+
+static void translateSamsungEcgPacketToOppo(const uint8_t pkt[128],
+                                            int64_t tsNs,
+                                            bool leadOn,
+                                            uint32_t* frameSeq,
+                                            std::vector<V2_1::Event>* out) {
+    if (!pkt || !frameSeq || !out) return;
+
+    if (!leadOn) {
+        V2_1::Event ev{};
+        ev.timestamp = tsNs;
+        ev.sensorHandle = kVirtualOppoEcgHandle;
+        ev.sensorType = static_cast<V2_1::SensorType>(kOppoEcgSensorType);
+        ev.u.data[0] = 2.0f;  // state = 2 (lead-off)
+        ev.u.data[1] = 0.0f;  // leadOn = 0
+        ev.u.data[2] = 0.0f;  // size = 0
+        ev.u.data[7] = static_cast<float>((*frameSeq)++);
+        out->push_back(ev);
+        return;
+    }
+
+    // Bytes [0..2]: 24-bit CHUB tick, Byte [3]: packet flags, Bytes [4..127]: 31 x int32 LE samples.
+    // Sign-extend 24-bit TI AFE4510S ADC words if upper byte is zero/tag while preserving full signed range.
+    constexpr size_t kNumSamples = 31;
+    float samples[kNumSamples];
+    for (size_t i = 0; i < kNumSamples; ++i) {
+        const size_t off = 4u + i * 4u;
+        uint32_t raw = static_cast<uint32_t>(pkt[off]) |
+                       (static_cast<uint32_t>(pkt[off + 1]) << 8) |
+                       (static_cast<uint32_t>(pkt[off + 2]) << 16) |
+                       (static_cast<uint32_t>(pkt[off + 3]) << 24);
+        int32_t sval = static_cast<int32_t>(raw);
+        // If upper byte is 0x00 and bit 23 is set (unsigned 24-bit two's-complement ADC word), sign-extend.
+        if ((raw & 0xFF800000u) == 0x00800000u) {
+            sval = static_cast<int32_t>(raw | 0xFF000000u);
+        }
+        // Clamp to safe finite range for float->Math.round() inside HeyEcg NativeLib.ECGAlgoProcess.
+        if (sval > 8388607) sval = 8388607;
+        if (sval < -8388608) sval = -8388608;
+        samples[i] = static_cast<float>(sval);
+    }
+
+    // Pack into 4-sample batches matching OPPO A.319 HeyEcg y=5 SensorEvent format.
+    for (size_t pos = 0; pos < kNumSamples; pos += 4u) {
+        const size_t count = (kNumSamples - pos < 4u) ? (kNumSamples - pos) : 4u;
+        V2_1::Event ev{};
+        ev.timestamp = tsNs + static_cast<int64_t>(pos) * 4000000LL;  // 4 ms spacing @ 250 Hz
+        ev.sensorHandle = kVirtualOppoEcgHandle;
+        ev.sensorType = static_cast<V2_1::SensorType>(kOppoEcgSensorType);
+        ev.u.data[0] = 1.0f;  // state = 1 (measuring / lead-on)
+        ev.u.data[1] = 1.0f;  // leadOn = 1
+        ev.u.data[2] = static_cast<float>(count);
+        for (size_t k = 0; k < count; ++k) {
+            ev.u.data[3 + k] = samples[pos + k];
+        }
+        ev.u.data[7] = static_cast<float>((*frameSeq)++);
+        out->push_back(ev);
+    }
+}
+
 static void convertHidlEventToAidl(const V2_1::Event& src, AidlSensorEvent* dst) {
     std::memset(dst, 0, sizeof(*dst));
     dst->timestamp = src.timestamp;
@@ -955,19 +1091,55 @@ public:
     }
 
     Return<V1_0::Result> activate(int32_t sensorHandle, bool enabled) override {
+        int32_t targetHandle = sensorHandle;
+        bool targetEnabled = enabled;
+        {
+            std::lock_guard<std::mutex> lk(mEcgLock);
+            if (sensorHandle == kVirtualOppoEcgHandle) {
+                if (mVendorEcgHandle < 0) return V1_0::Result::BAD_VALUE;
+                mVirtualEcgActive.store(enabled, std::memory_order_release);
+                if (!enabled) {
+                    mEcgHalfValid = false;
+                    mEcgLoggedPackets = 0;
+                }
+                const bool wantVendor = mVirtualEcgActive.load(std::memory_order_acquire) ||
+                                        mVendorEcgDirectActive.load(std::memory_order_acquire);
+                ALOGI("Virtual OPPO ECG (0x110b4) activate(%d) -> vendor AFE4510 handle=%d want=%d",
+                      enabled ? 1 : 0, mVendorEcgHandle, wantVendor ? 1 : 0);
+                if (wantVendor == mVendorEcgHwOn) {
+                    return V1_0::Result::OK;
+                }
+                targetHandle = mVendorEcgHandle;
+                targetEnabled = wantVendor;
+                mVendorEcgHwOn = wantVendor;
+            } else if (mVendorEcgHandle >= 0 && sensorHandle == mVendorEcgHandle) {
+                mVendorEcgDirectActive.store(enabled, std::memory_order_release);
+                const bool wantVendor = mVirtualEcgActive.load(std::memory_order_acquire) ||
+                                        mVendorEcgDirectActive.load(std::memory_order_acquire);
+                if (wantVendor == mVendorEcgHwOn) {
+                    return V1_0::Result::OK;
+                }
+                targetEnabled = wantVendor;
+                mVendorEcgHwOn = wantVendor;
+            }
+        }
         ScopedAIBinder b = getBackend();
         if (!b) return V1_0::Result::INVALID_OPERATION;
         AParcel* in = nullptr;
         AParcel* out = nullptr;
         if (AIBinder_prepareTransaction(b.get(), &in) != STATUS_OK) return V1_0::Result::INVALID_OPERATION;
-        AParcel_writeInt32(in, sensorHandle);
-        AParcel_writeBool(in, enabled);
+        AParcel_writeInt32(in, targetHandle);
+        AParcel_writeBool(in, targetEnabled);
         binder_status_t st = AIBinder_transact(b.get(), TX_ACTIVATE, &in, &out, 0);
         AStatus* status = nullptr;
         if (st == STATUS_OK && out) AParcel_readStatusHeader(out, &status);
         V1_0::Result res = statusToHidlResult(status, st);
         if (status) AStatus_delete(status);
         if (out) AParcel_delete(out);
+        if (res != V1_0::Result::OK && mVendorEcgHandle >= 0 && targetHandle == mVendorEcgHandle) {
+            std::lock_guard<std::mutex> lk(mEcgLock);
+            mVendorEcgHwOn = !targetEnabled;
+        }
         return res;
     }
 
@@ -988,12 +1160,18 @@ public:
     Return<V1_0::Result> batch(int32_t sensorHandle,
                                int64_t samplingPeriodNs,
                                int64_t maxReportLatencyNs) override {
+        int32_t targetHandle = sensorHandle;
+        if (sensorHandle == kVirtualOppoEcgHandle) {
+            std::lock_guard<std::mutex> lk(mEcgLock);
+            if (mVendorEcgHandle < 0) return V1_0::Result::BAD_VALUE;
+            targetHandle = mVendorEcgHandle;
+        }
         ScopedAIBinder b = getBackend();
         if (!b) return V1_0::Result::INVALID_OPERATION;
         AParcel* in = nullptr;
         AParcel* out = nullptr;
         if (AIBinder_prepareTransaction(b.get(), &in) != STATUS_OK) return V1_0::Result::INVALID_OPERATION;
-        AParcel_writeInt32(in, sensorHandle);
+        AParcel_writeInt32(in, targetHandle);
         AParcel_writeInt64(in, samplingPeriodNs);
         AParcel_writeInt64(in, maxReportLatencyNs);
         binder_status_t st = AIBinder_transact(b.get(), TX_BATCH, &in, &out, 0);
@@ -1006,12 +1184,18 @@ public:
     }
 
     Return<V1_0::Result> flush(int32_t sensorHandle) override {
+        int32_t targetHandle = sensorHandle;
+        if (sensorHandle == kVirtualOppoEcgHandle) {
+            std::lock_guard<std::mutex> lk(mEcgLock);
+            if (mVendorEcgHandle < 0) return V1_0::Result::BAD_VALUE;
+            targetHandle = mVendorEcgHandle;
+        }
         ScopedAIBinder b = getBackend();
         if (!b) return V1_0::Result::INVALID_OPERATION;
         AParcel* in = nullptr;
         AParcel* out = nullptr;
         if (AIBinder_prepareTransaction(b.get(), &in) != STATUS_OK) return V1_0::Result::INVALID_OPERATION;
-        AParcel_writeInt32(in, sensorHandle);
+        AParcel_writeInt32(in, targetHandle);
         binder_status_t st = AIBinder_transact(b.get(), TX_FLUSH, &in, &out, 0);
         AStatus* status = nullptr;
         if (st == STATUS_OK && out) AParcel_readStatusHeader(out, &status);
@@ -1106,6 +1290,25 @@ private:
             AStatus* status = nullptr;
             if (AParcel_readStatusHeader(outParcel, &status) == STATUS_OK && status && AStatus_isOk(status)) {
                 readAidlSensorInfoVector(outParcel, out);
+                int32_t foundEcgHandle = -1;
+                bool hasOppoEcg = false;
+                for (const auto& info : *out) {
+                    const int32_t t = static_cast<int32_t>(info.type);
+                    if (t == kSamsungEcgSensorType || info.typeAsString == "com.samsung.sensor.ecg") {
+                        foundEcgHandle = info.sensorHandle;
+                    } else if (t == kOppoEcgSensorType) {
+                        hasOppoEcg = true;
+                    }
+                }
+                if (foundEcgHandle >= 0 && !hasOppoEcg) {
+                    {
+                        std::lock_guard<std::mutex> lk(mEcgLock);
+                        mVendorEcgHandle = foundEcgHandle;
+                    }
+                    out->push_back(makeVirtualOppoEcgSensorInfo());
+                    ALOGI("getSensorsList: exposed virtual OPPO ECG (0x110b4 handle=0x%x) backed by SM-L705F AFE4510S (handle=%d)",
+                          kVirtualOppoEcgHandle, foundEcgHandle);
+                }
                 ALOGI("getSensorsList: bridged %zu sensors from SM-L705F multihal", out->size());
             } else {
                 ALOGW("getSensorsList AIDL error: %s", status ? AStatus_getDescription(status) : "null");
@@ -1277,11 +1480,70 @@ private:
         return V1_0::Result::OK;
     }
 
+    void handleVendorEcgEvent(const AidlSensorEvent& aev, std::vector<V2_1::Event>* out) {
+        if (!out || aev.payload.tag != TAG_DATA) return;
+        uint8_t half[64];
+        std::memcpy(half, aev.payload.u.data.values, sizeof(half));
+
+        bool ready = false;
+        uint8_t fullPkt[128];
+        int64_t pktTs = aev.timestamp;
+        uint32_t logIdx = 0;
+        uint32_t frameSeq = 0;
+        bool leadOn = true;
+        std::string leadRaw;
+        int leadCode = 0;
+        bool leadReadOk = false;
+        {
+            std::lock_guard<std::mutex> lk(mEcgLock);
+            if (!mEcgHalfValid || mEcgHalfTs != aev.timestamp) {
+                std::memcpy(mEcgHalfBytes, half, sizeof(half));
+                mEcgHalfTs = aev.timestamp;
+                mEcgHalfValid = true;
+                return;
+            }
+            std::memcpy(fullPkt, mEcgHalfBytes, 64);
+            std::memcpy(fullPkt + 64, half, 64);
+            mEcgHalfValid = false;
+            ready = true;
+            if (mLastLeadReadNs == 0 || (pktTs - mLastLeadReadNs) >= 150000000LL || pktTs < mLastLeadReadNs) {
+                mCachedLeadOn = readSamsungEcgLeadOn(&leadReadOk, &leadCode, &leadRaw);
+                mLastLeadReadNs = pktTs;
+            }
+            leadOn = mCachedLeadOn;
+            logIdx = mEcgLoggedPackets;
+            if (mEcgLoggedPackets < 4u) {
+                ++mEcgLoggedPackets;
+            }
+            frameSeq = mEcgFrameSeq;
+        }
+        if (!ready) return;
+
+        if (logIdx < 4u) {
+            char hex[128];
+            size_t pos = 0;
+            for (size_t i = 0; i < 32u && pos + 3 < sizeof(hex); ++i) {
+                pos += static_cast<size_t>(std::snprintf(hex + pos, sizeof(hex) - pos, "%02X ", fullPkt[i]));
+            }
+            ALOGI("AFE4510S ECG raw pkt#%u ts=%lld leadOn=%d(ok=%d code=%d raw='%s') first32=[%s]",
+                  logIdx, static_cast<long long>(pktTs), leadOn ? 1 : 0,
+                  leadReadOk ? 1 : 0, leadCode, leadRaw.c_str(), hex);
+        }
+
+        translateSamsungEcgPacketToOppo(fullPkt, pktTs, leadOn, &frameSeq, out);
+        {
+            std::lock_guard<std::mutex> lk(mEcgLock);
+            mEcgFrameSeq = frameSeq;
+        }
+    }
+
     void eventPumpLoop() {
         constexpr size_t kBatch = 64;
         AidlSensorEvent aidlBuf[kBatch];
-        V2_1::Event hidl21Buf[kBatch];
-        V1_0::Event hidl20Buf[kBatch];
+        std::vector<V2_1::Event> hidl21Out;
+        std::vector<V1_0::Event> hidl20Out;
+        hidl21Out.reserve(kBatch * 2);
+        hidl20Out.reserve(kBatch * 2);
 
         while (!mStopPumps.load()) {
             uint32_t efState = 0;
@@ -1294,25 +1556,62 @@ private:
                 if (!mAidlEventQueue->read(aidlBuf, toRead)) break;
                 mAidlEventFlag->wake(kEventQueueEventsRead);
 
-                if (mHidlEventQueue21) {
-                    for (size_t i = 0; i < toRead; ++i) {
-                        convertAidlEventToHidl(aidlBuf[i], &hidl21Buf[i]);
+                hidl21Out.clear();
+                const int32_t vendorEcgH = mVendorEcgHandle;
+                const bool virtualEcgOn = mVirtualEcgActive.load(std::memory_order_acquire);
+                const bool directEcgOn = mVendorEcgDirectActive.load(std::memory_order_acquire);
+
+                for (size_t i = 0; i < toRead; ++i) {
+                    if (vendorEcgH >= 0 && aidlBuf[i].sensorHandle == vendorEcgH) {
+                        if (virtualEcgOn) {
+                            handleVendorEcgEvent(aidlBuf[i], &hidl21Out);
+                        }
+                        if (directEcgOn) {
+                            V2_1::Event ev{};
+                            convertAidlEventToHidl(aidlBuf[i], &ev);
+                            hidl21Out.push_back(ev);
+                        }
+                    } else {
+                        V2_1::Event ev{};
+                        convertAidlEventToHidl(aidlBuf[i], &ev);
+                        hidl21Out.push_back(ev);
                     }
-                    size_t space = mHidlEventQueue21->availableToWrite();
-                    size_t toWrite = toRead < space ? toRead : space;
-                    if (toWrite > 0 && mHidlEventQueue21->write(hidl21Buf, toWrite)) {
-                        mHidlEventFlag->wake(kEventQueueReadAndProcess);
+                }
+
+                if (hidl21Out.empty()) {
+                    avail = mAidlEventQueue->availableToRead();
+                    continue;
+                }
+
+                if (mHidlEventQueue21) {
+                    size_t sent = 0;
+                    while (sent < hidl21Out.size() && !mStopPumps.load()) {
+                        size_t space = mHidlEventQueue21->availableToWrite();
+                        if (space == 0) break;
+                        size_t chunk = (hidl21Out.size() - sent) < space ? (hidl21Out.size() - sent) : space;
+                        if (mHidlEventQueue21->write(hidl21Out.data() + sent, chunk)) {
+                            mHidlEventFlag->wake(kEventQueueReadAndProcess);
+                            sent += chunk;
+                        } else {
+                            break;
+                        }
                     }
                 } else if (mHidlEventQueue20) {
-                    for (size_t i = 0; i < toRead; ++i) {
-                        V2_1::Event tmp{};
-                        convertAidlEventToHidl(aidlBuf[i], &tmp);
-                        std::memcpy(&hidl20Buf[i], &tmp, sizeof(V1_0::Event));
+                    hidl20Out.resize(hidl21Out.size());
+                    for (size_t i = 0; i < hidl21Out.size(); ++i) {
+                        std::memcpy(&hidl20Out[i], &hidl21Out[i], sizeof(V1_0::Event));
                     }
-                    size_t space = mHidlEventQueue20->availableToWrite();
-                    size_t toWrite = toRead < space ? toRead : space;
-                    if (toWrite > 0 && mHidlEventQueue20->write(hidl20Buf, toWrite)) {
-                        mHidlEventFlag->wake(kEventQueueReadAndProcess);
+                    size_t sent = 0;
+                    while (sent < hidl20Out.size() && !mStopPumps.load()) {
+                        size_t space = mHidlEventQueue20->availableToWrite();
+                        if (space == 0) break;
+                        size_t chunk = (hidl20Out.size() - sent) < space ? (hidl20Out.size() - sent) : space;
+                        if (mHidlEventQueue20->write(hidl20Out.data() + sent, chunk)) {
+                            mHidlEventFlag->wake(kEventQueueReadAndProcess);
+                            sent += chunk;
+                        } else {
+                            break;
+                        }
                     }
                 }
                 avail = mAidlEventQueue->availableToRead();
@@ -1357,6 +1656,20 @@ private:
     std::atomic<bool> mStopPumps{false};
     std::thread mEventPumpThread;
     std::thread mWakeLockPumpThread;
+
+    // Virtual OPPO ECG (0x110b4) <- SM-L705F AFE4510S ECG (69669) state
+    std::mutex mEcgLock;
+    int32_t mVendorEcgHandle = -1;
+    bool mVendorEcgHwOn = false;
+    std::atomic<bool> mVirtualEcgActive{false};
+    std::atomic<bool> mVendorEcgDirectActive{false};
+    bool mEcgHalfValid = false;
+    int64_t mEcgHalfTs = 0;
+    uint8_t mEcgHalfBytes[64] = {};
+    uint32_t mEcgFrameSeq = 0;
+    uint32_t mEcgLoggedPackets = 0;
+    int64_t mLastLeadReadNs = 0;
+    bool mCachedLeadOn = true;
 };
 
 static bool runSelfTest() {
@@ -1514,10 +1827,53 @@ static bool runSelfTest() {
         return false;
     }
 
+    // 8. Verify virtual OPPO ECG (0x110b4) SensorInfo, leadoff parser, and AFE4510S packet translation
+    {
+        const V2_1::SensorInfo ecgInfo = makeVirtualOppoEcgSensorInfo();
+        if (ecgInfo.sensorHandle != kVirtualOppoEcgHandle ||
+            static_cast<int32_t>(ecgInfo.type) != kOppoEcgSensorType ||
+            ecgInfo.requiredPermission != "android.permission.BODY_SENSORS") {
+            fprintf(stderr, "[FAIL] makeVirtualOppoEcgSensorInfo mismatch\n");
+            return false;
+        }
+        int codeOk = -1, codeFail = -1;
+        if (!parseEcgLeadOffSysfsLine("0 0 1 0 0", &codeOk) || codeOk != 0 ||
+            !parseEcgLeadOffSysfsLine("ecg leadoff: 0 5 0 0 0", &codeFail) || codeFail != 5) {
+            fprintf(stderr, "[FAIL] parseEcgLeadOffSysfsLine mismatch\n");
+            return false;
+        }
+        uint8_t pkt[128] = {0};
+        // Sample 0 = +1234, Sample 1 = -500 (24-bit unsigned 0x00FFFE0C sign-extended)
+        int32_t s0 = 1234;
+        uint32_t s1 = 0x00FFFE0Cu;
+        std::memcpy(pkt + 4, &s0, 4);
+        std::memcpy(pkt + 8, &s1, 4);
+        std::vector<V2_1::Event> outOn;
+        uint32_t seq = 0;
+        translateSamsungEcgPacketToOppo(pkt, 1000000000LL, true, &seq, &outOn);
+        if (outOn.size() != 8u || seq != 8u ||
+            outOn[0].sensorHandle != kVirtualOppoEcgHandle ||
+            static_cast<int32_t>(outOn[0].sensorType) != kOppoEcgSensorType ||
+            outOn[0].u.data[0] != 1.0f || outOn[0].u.data[1] != 1.0f ||
+            outOn[0].u.data[2] != 4.0f || outOn[0].u.data[3] != 1234.0f ||
+            outOn[0].u.data[4] != -500.0f || outOn[7].u.data[2] != 3.0f) {
+            fprintf(stderr, "[FAIL] translateSamsungEcgPacketToOppo lead-on mismatch (n=%zu s0=%.1f s1=%.1f)\n",
+                    outOn.size(), outOn.empty() ? 0.0f : outOn[0].u.data[3],
+                    outOn.empty() ? 0.0f : outOn[0].u.data[4]);
+            return false;
+        }
+        std::vector<V2_1::Event> outOff;
+        translateSamsungEcgPacketToOppo(pkt, 2000000000LL, false, &seq, &outOff);
+        if (outOff.size() != 1u || outOff[0].u.data[0] != 2.0f || outOff[0].u.data[1] != 0.0f) {
+            fprintf(stderr, "[FAIL] translateSamsungEcgPacketToOppo lead-off mismatch\n");
+            return false;
+        }
+    }
+
     sp<Sensors21Bridge> svc = new Sensors21Bridge();
     sp<Sensors21Bridge> svc2 = new Sensors21Bridge();
     svc2.clear();
-    printf("[PASS] oww251 sensors@2.1 -> AIDL ISensors V3 bridge instantiated (%p) + sizeof(Event)=96B + memfd FMQ + class/status(-12) + SSENSOR remap OK\n",
+    printf("[PASS] oww251 sensors@2.1 -> AIDL ISensors V3 bridge instantiated (%p) + sizeof(Event)=96B + memfd FMQ + class/status(-12) + SSENSOR remap + virtual ECG 0x110b4 OK\n",
            svc.get());
     return true;
 }

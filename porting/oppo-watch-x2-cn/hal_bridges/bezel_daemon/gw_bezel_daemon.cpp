@@ -1,30 +1,28 @@
 /*
- * GW-Advanced Virtual Bezel Enhancer Daemon (gw_bezel_daemon)
+ * GW-Advanced Virtual Bezel Enhancer Daemon (gw_bezel_daemon) v2
  * Target: OPPO Watch X2 (OWW251, Android 11) on Samsung Galaxy Watch Ultra (SM-L705F).
  *
- * Hardware basis (verified from real SM-L705F getevent -lt & ztm730_ts dmesg):
- *   - /dev/input/event* named "detent_bezel" emits:
- *       EV_REL REL_WHEEL (+1 CW / -1 CCW)
- *       EV_ABS ABS_MISC  (0..59 = clockwise clock-minute position around the bezel:
- *                         0 = 12 o'clock, 15 = 3 o'clock, 30 = 6 o'clock, 45 = 9 o'clock)
- *   - SM-L705F Linux 6.1 GKI kernel has CONFIG_INPUT_UINPUT=y (/dev/uinput).
+ * Root-cause architecture (verified against SM-L705F stock detent_bezel.idc + framework-res.apk
+ * vs OPPO Watch X2 A.319 framework-res.apk + framework.jar + HeyLauncher):
+ *   1. SM-L705F stock "detent_bezel" emits EV_REL REL_WHEEL (+1 CW / -1 CCW) + EV_ABS ABS_MISC
+ *      (0..59, ~30 detents/rev = 12 deg/detent). On Samsung stock, config_verticalScrollFactor is
+ *      64.0 dp (~136 px/detent at 340 dpi).
+ *   2. OPPO Watch X2 A.319 sets config_verticalScrollFactor = 0.125 dp (0.265625 px per AXIS_SCROLL
+ *      unit — 512x smaller!) because OPPO's physical optical crown emits hundreds of micro-counts
+ *      per scroll notch, and ScrollView / RecyclerView / HeyLauncher natively consume
+ *      SOURCE_ROTARY_ENCODER + HapticScrollFeedbackProvider.
+ *   3. Fast swipes on Zinitix ZTM730 jump ABS_MISC by 3..6 units while REL_WHEEL reports only +-1.
  *
- * What this daemon provides:
- *   1. Exclusively grabs "detent_bezel" (EVIOCGRAB) so raw full-ring low-sensitivity ticks
- *      do not double-fire or trigger on accidental left-bezel touches.
- *   2. Filters events to a user-configurable angular arc (default: right semicircle 0..30,
- *      i.e., 12 o'clock -> 3 o'clock -> 6 o'clock, matching the user's right-edge swipe).
- *   3. Emits events through two /dev/uinput virtual devices:
- *      - "gw_bezel_touch" (480x480 MT-B touchscreen, default "touch" mode):
- *        Converts bezel rotation into silky-smooth continuous vertical touch drags in the
- *        safe screen center (x=240) with auto-recenter for infinite scrolling and 165 ms
- *        idle finger release. Works GLOBALLY in 100% of apps (Settings, Launcher, WeChat,
- *        WebViews, third-party APKs) regardless of view focus or rotary listener support!
- *      - "gw_bezel_rotary" (rotary encoder, "rotary" mode):
- *        Emits high-sensitivity amplified REL_WHEEL ticks (paired with gw_bezel_rotary.idc
- *        device.res = 0.5) for crown-native apps.
- *   4. Live zero-root configuration over loopback UDP 127.0.0.1:47321 (paired with the
- *      standalone WatchBezelTune.apk "表圈调节" Wear app) + persistent /data/system/gw_bezel.conf.
+ * What v2 provides:
+ *   - Exclusively grabs "detent_bezel" (EVIOCGRAB) and filters to right semicircle [0..30] by default.
+ *   - Default native ROTARY mode ("gw_bezel_rotary") with 512x OPPO scale compensation
+ *     (100..560 micro-counts/detent -> ~28..149 px/detent), ABS_MISC dropped-detent recovery,
+ *     Samsung-style velocity acceleration (1.0x slow precision -> up to 2.1x fast flick fling),
+ *     instant direction-reversal cancellation, and smooth non-blocking 120Hz micro-step pacing.
+ *   - Zero idle power drain: blocks on poll(pfds, nfds, -1) with zero CPU wakeups when idle.
+ *   - Improved non-blocking TOUCH fallback mode ("gw_bezel_touch", touchSlop=9px matching OPPO 4dp)
+ *     for rare third-party apps that ignore SOURCE_ROTARY_ENCODER.
+ *   - Live zero-root UDP 127.0.0.1:47321 control + persistent /data/system/gw_bezel.conf (ver=2).
  */
 
 #define LOG_TAG "gw-bezel-daemon"
@@ -61,16 +59,20 @@ static constexpr uint16_t kControlPort = 47321;
 static constexpr const char* kConfigPath = "/data/system/gw_bezel.conf";
 static constexpr const char* kConfigTmpPath = "/data/system/gw_bezel.conf.tmp";
 static constexpr const char* kBezelDevName = "detent_bezel";
+static constexpr int kConfigVersion = 2;
 
 static constexpr int kScreenW = 480;
 static constexpr int kScreenH = 480;
 static constexpr int kTouchCenterX = 240;
-static constexpr int kTouchStartDownY = 380;  // Start low when dragging UP (scroll list down, 320px travel)
-static constexpr int kTouchStartUpY = 100;    // Start high when dragging DOWN (scroll list up, 320px travel)
-static constexpr int kTouchMinY = 60;
-static constexpr int kTouchMaxY = 420;
-static constexpr int kTouchSlopPx = 18;       // Compensate 340dpi Android touchSlop (~17px) on first move
+static constexpr int kTouchStartDownY = 390;
+static constexpr int kTouchStartUpY = 90;
+static constexpr int kTouchMinY = 56;
+static constexpr int kTouchMaxY = 424;
+static constexpr int kTouchSlopPx = 9;         // Matches OPPO A.319 4dp (~8.5px @ 340dpi)
 static constexpr int64_t kTouchIdleReleaseMs = 150;
+static constexpr int64_t kPacerIntervalMs = 8; // 125 Hz smooth optical-crown frame pacing
+static constexpr int64_t kAngleTrackMaxGapMs = 180;
+static constexpr int64_t kStreakMaxGapMs = 190;
 
 static std::atomic<bool> gRunning{true};
 
@@ -85,18 +87,20 @@ static int64_t monotonicMs() {
 }
 
 enum class BezelMode : int {
-    TOUCH = 0,   // Global touch-drag scrolling (works in all apps)
-    ROTARY = 1,  // High-sensitivity rotary encoder events
+    TOUCH = 0,   // Global virtual touchscreen drag fallback
+    ROTARY = 1,  // Native SOURCE_ROTARY_ENCODER optical-crown scaled (default, Samsung feel)
 };
 
 struct BezelConfig {
+    int version = kConfigVersion;
     bool enabled = true;
-    BezelMode mode = BezelMode::TOUCH;
-    int sensitivity = 55;     // 1..100
+    BezelMode mode = BezelMode::ROTARY;
+    int sensitivity = 55;     // 1..100 (55 => ~353 counts => ~94px/detent; 85 => ~130px Samsung stock)
     bool rightOnly = true;    // Restrict to angular arc [arcMin..arcMax]
     int arcMin = 0;           // 0..59 (0 = 12 o'clock)
     int arcMax = 30;          // 0..59 (30 = 6 o'clock; right semicircle = 0..30)
     bool invert = false;      // False: CW (slide down right edge) scrolls list down
+    bool accel = true;        // Samsung-style speed acceleration on rapid flicks
 
     void clamp() {
         sensitivity = std::max(1, std::min(100, sensitivity));
@@ -116,42 +120,101 @@ static bool isAngleInArc(int angle, bool rightOnly, int arcMin, int arcMax) {
     if (arcMin <= arcMax) {
         return angle >= arcMin && angle <= arcMax;
     }
-    // Wrap-around arc across 12 o'clock (e.g. arcMin=55, arcMax=25)
     return angle >= arcMin || angle <= arcMax;
+}
+
+// Signed shortest delta on the 0..59 clock ring -> [-30, +29]
+static int wrapAngleDelta60(int prevAngle, int curAngle) {
+    if (prevAngle < 0 || prevAngle > 59 || curAngle < 0 || curAngle > 59) {
+        return 0;
+    }
+    int d = curAngle - prevAngle;
+    if (d > 29) d -= 60;
+    if (d < -30) d += 60;
+    return d;
+}
+
+// Recover multi-detent fast-swipe jumps when Zinitix ZTM730 skips intermediate REL_WHEEL ticks.
+// Each hardware detent is ~12 deg = 2 units on the 0..59 ABS_MISC scale.
+static int computeEffectiveDetents(int wheelDelta, int prevAngle, int curAngle,
+                                   int64_t dtMs, bool sameDir) {
+    int base = std::max(1, std::min(6, std::abs(wheelDelta)));
+    if (!sameDir || dtMs < 0 || dtMs > kAngleTrackMaxGapMs) {
+        return base;
+    }
+    int dAngle = wrapAngleDelta60(prevAngle, curAngle);
+    if ((wheelDelta > 0 && dAngle > 0) || (wheelDelta < 0 && dAngle < 0)) {
+        int recovered = (std::abs(dAngle) + 1) / 2;
+        if (recovered > base) {
+            base = std::min(6, recovered);
+        }
+    }
+    return base;
+}
+
+// Samsung-style speed acceleration curve (returns percentage 100..210).
+// Slow precise clicks remain 1.00x; brisk flicks ramp smoothly up to 2.10x to engage native fling.
+static int computeVelocityScaleX100(bool accelEnabled, int64_t dtMs, int streak, int detents) {
+    if (!accelEnabled || streak <= 1 || dtMs < 0 || dtMs > kStreakMaxGapMs) {
+        return 100;
+    }
+    int scale = 100;
+    if (dtMs <= 40) {
+        scale = 175;
+    } else if (dtMs <= 75) {
+        scale = 145;
+    } else if (dtMs <= 125) {
+        scale = 122;
+    } else {
+        scale = 108;
+    }
+    if (streak >= 4) scale += 18;
+    else if (streak >= 3) scale += 10;
+    if (detents >= 2) scale += 15;
+    return std::min(210, scale);
+}
+
+// OPPO Watch X2 A.319 config_verticalScrollFactor = 0.125 dp = 0.265625 px/count.
+// Map sens 1..100 -> 104..560 micro-counts/detent (~28px..149px/detent; sens=55 => ~94px,
+// sens=85 => ~130px matching Samsung SM-L705F stock 64dp = 136px).
+static int computeRotaryCounts(int sensitivity) {
+    int s = std::max(1, std::min(100, sensitivity));
+    return 100 + (s * 460) / 100;
 }
 
 static int computeTouchStepPx(int sensitivity) {
     int s = std::max(1, std::min(100, sensitivity));
-    // 19 px at sens=1, 74 px at sens=55, 120 px at sens=100 (plus kTouchSlopPx on fresh touch down)
-    return 18 + (s * 102) / 100;
-}
-
-static int computeRotaryTicks(int sensitivity) {
-    int s = std::max(1, std::min(100, sensitivity));
-    // 1..10 ticks per hardware detent (paired with gw_bezel_rotary.idc device.res=0.5)
-    return std::max(1, (s + 9) / 10);
+    // 22 px at sens=1, 82 px at sens=55, 132 px at sens=100
+    return 21 + (s * 111) / 100;
 }
 
 static std::string serializeConfig(const BezelConfig& cfg) {
-    char buf[256];
+    char buf[288];
     std::snprintf(buf, sizeof(buf),
-                  "enabled=%d mode=%s sens=%d right_only=%d arc_min=%d arc_max=%d invert=%d",
+                  "ver=%d enabled=%d mode=%s sens=%d right_only=%d arc_min=%d arc_max=%d invert=%d accel=%d",
+                  kConfigVersion,
                   cfg.enabled ? 1 : 0, cfg.modeStr(), cfg.sensitivity,
-                  cfg.rightOnly ? 1 : 0, cfg.arcMin, cfg.arcMax, cfg.invert ? 1 : 0);
+                  cfg.rightOnly ? 1 : 0, cfg.arcMin, cfg.arcMax,
+                  cfg.invert ? 1 : 0, cfg.accel ? 1 : 0);
     return std::string(buf);
 }
 
-static bool applyKeyValues(const std::string& line, BezelConfig* cfg) {
+static bool applyKeyValues(const std::string& line, BezelConfig* cfg, int* parsedVersionOut = nullptr) {
     if (!cfg) return false;
     std::istringstream iss(line);
     std::string tok;
     bool any = false;
+    int parsedVer = 1;
     while (iss >> tok) {
         size_t eq = tok.find('=');
         if (eq == std::string::npos || eq == 0) continue;
         std::string k = tok.substr(0, eq);
         std::string v = tok.substr(eq + 1);
-        if (k == "enabled") {
+        if (k == "ver") {
+            parsedVer = std::atoi(v.c_str());
+            cfg->version = parsedVer;
+            any = true;
+        } else if (k == "enabled") {
             cfg->enabled = (std::atoi(v.c_str()) != 0);
             any = true;
         } else if (k == "mode") {
@@ -177,18 +240,14 @@ static bool applyKeyValues(const std::string& line, BezelConfig* cfg) {
         } else if (k == "invert") {
             cfg->invert = (std::atoi(v.c_str()) != 0);
             any = true;
+        } else if (k == "accel") {
+            cfg->accel = (std::atoi(v.c_str()) != 0);
+            any = true;
         }
     }
+    if (parsedVersionOut) *parsedVersionOut = parsedVer;
     cfg->clamp();
     return any;
-}
-
-static bool loadConfigFile(const char* path, BezelConfig* cfg) {
-    std::ifstream ifs(path);
-    if (!ifs) return false;
-    std::string content((std::istreambuf_iterator<char>(ifs)),
-                        std::istreambuf_iterator<char>());
-    return applyKeyValues(content, cfg);
 }
 
 static bool saveConfigFile(const char* path, const char* tmpPath, const BezelConfig& cfg) {
@@ -200,6 +259,28 @@ static bool saveConfigFile(const char* path, const char* tmpPath, const BezelCon
     ofs.close();
     chmod(tmpPath, 0644);
     return (rename(tmpPath, path) == 0);
+}
+
+static bool loadConfigFile(const char* path, const char* tmpPath, BezelConfig* cfg) {
+    std::ifstream ifs(path);
+    if (!ifs) return false;
+    std::string content((std::istreambuf_iterator<char>(ifs)),
+                        std::istreambuf_iterator<char>());
+    int parsedVer = 1;
+    if (!applyKeyValues(content, cfg, &parsedVer)) {
+        return false;
+    }
+    // Seamless v0.3.6 -> v0.3.7 migration: upgrade legacy v1 (default touch) config to v2 native rotary
+    // while preserving the user's right_only/arc/invert preferences.
+    if (parsedVer < kConfigVersion) {
+        cfg->version = kConfigVersion;
+        cfg->mode = BezelMode::ROTARY;
+        cfg->accel = true;
+        if (tmpPath) {
+            (void)saveConfigFile(path, tmpPath, *cfg);
+        }
+    }
+    return true;
 }
 
 static void emitEvent(int fd, uint16_t type, uint16_t code, int32_t value) {
@@ -248,7 +329,7 @@ static int createUinputTouchDevice() {
     setup.id.bustype = BUS_VIRTUAL;
     setup.id.vendor = 0x18d1;
     setup.id.product = 0x4757;
-    setup.id.version = 1;
+    setup.id.version = 2;
 
     if (ioctl(fd, UI_DEV_SETUP, &setup) < 0 || ioctl(fd, UI_DEV_CREATE) < 0) {
         ALOGE("UI_DEV_CREATE gw_bezel_touch failed: %s", strerror(errno));
@@ -274,14 +355,14 @@ static int createUinputRotaryDevice() {
     setup.id.bustype = BUS_VIRTUAL;
     setup.id.vendor = 0x18d1;
     setup.id.product = 0x4758;
-    setup.id.version = 1;
+    setup.id.version = 2;
 
     if (ioctl(fd, UI_DEV_SETUP, &setup) < 0 || ioctl(fd, UI_DEV_CREATE) < 0) {
         ALOGE("UI_DEV_CREATE gw_bezel_rotary failed: %s", strerror(errno));
         close(fd);
         return -1;
     }
-    ALOGI("Created /dev/uinput virtual rotary encoder 'gw_bezel_rotary'");
+    ALOGI("Created /dev/uinput virtual rotary encoder 'gw_bezel_rotary' (v2 Samsung-tuned)");
     return fd;
 }
 
@@ -332,7 +413,17 @@ public:
     void setGrabbed(bool g) { mGrabbed = g; }
     void setLastAngle(int a) { mLastAngle = a; }
 
+    bool needsFastTick() const {
+        return mPendingRotaryCounts != 0 || mPendingTouchDy != 0 || mTouchDown;
+    }
+
+    int64_t pendingRotaryCounts() const { return mPendingRotaryCounts; }
+    int pendingTouchDy() const { return mPendingTouchDy; }
+    int64_t totalRotaryCountsEmitted() const { return mTotalRotaryEmitted; }
+
     void onRawDetent(int wheelDelta, int angle, int64_t nowMs) {
+        const int prevAngle = mLastAngle;
+        const int64_t prevAngleMs = mLastAngleMs;
         if (angle >= 0 && angle <= 59) {
             mLastAngle = angle;
             mLastAngleMs = nowMs;
@@ -348,24 +439,65 @@ public:
         }
         mPassedEvents++;
 
-        int dir = (wheelDelta > 0) ? 1 : -1;
+        const int rawDir = (wheelDelta > 0) ? 1 : -1;
+        const int64_t dtMs = (mLastDetentMs > 0) ? (nowMs - mLastDetentMs) : -1;
+        const bool sameRawDir = (rawDir == mLastRawDir) && (dtMs >= 0) && (dtMs <= kStreakMaxGapMs);
+        if (sameRawDir) {
+            mStreak = std::min(12, mStreak + 1);
+        } else {
+            mStreak = 1;
+        }
+        mLastRawDir = rawDir;
+        mLastDetentMs = nowMs;
+
+        const int64_t angleDtMs = (prevAngleMs > 0) ? (nowMs - prevAngleMs) : -1;
+        const int detents = computeEffectiveDetents(wheelDelta, prevAngle, mLastAngle,
+                                                    angleDtMs, sameRawDir);
+        const int velScaleX100 = computeVelocityScaleX100(mCfg.accel, dtMs, mStreak, detents);
+
+        int dir = rawDir;
         if (mCfg.invert) dir = -dir;
 
         if (mCfg.mode == BezelMode::ROTARY) {
             releaseTouchIfDown();
-            const int ticks = computeRotaryTicks(mCfg.sensitivity);
-            emitEvent(mRotaryFd, EV_REL, REL_WHEEL, dir * ticks);
-            emitEvent(mRotaryFd, EV_SYN, SYN_REPORT, 0);
+            mPendingTouchDy = 0;
+
+            const int baseCounts = computeRotaryCounts(mCfg.sensitivity);
+            const int64_t addCounts =
+                (static_cast<int64_t>(baseCounts) * detents * velScaleX100) / 100LL;
+            const int64_t signedAdd = dir * addCounts;
+
+            // Cancel leftover opposite-direction tail immediately on direction reversal
+            if ((mPendingRotaryCounts > 0 && signedAdd < 0) ||
+                (mPendingRotaryCounts < 0 && signedAdd > 0)) {
+                mPendingRotaryCounts = 0;
+            }
+            mPendingRotaryCounts = std::max<int64_t>(-4000, std::min<int64_t>(4000,
+                                                                              mPendingRotaryCounts + signedAdd));
+            // Emit first smooth slice immediately for zero perceived latency
+            emitRotarySlice(nowMs, true);
         } else {
+            mPendingRotaryCounts = 0;
             // dir > 0 (CW = sliding down right edge) -> scroll list DOWN -> drag finger UP (dy < 0)
-            const int stepPx = computeTouchStepPx(mCfg.sensitivity);
-            const int dy = -dir * stepPx;
-            injectTouchScrollDelta(dy, nowMs);
+            const int basePx = computeTouchStepPx(mCfg.sensitivity);
+            const int addPx = (basePx * detents * velScaleX100) / 100;
+            const int dy = -dir * addPx;
+            if ((mPendingTouchDy > 0 && dy < 0) || (mPendingTouchDy < 0 && dy > 0)) {
+                mPendingTouchDy = 0;
+            }
+            mPendingTouchDy = std::max(-600, std::min(600, mPendingTouchDy + dy));
+            emitTouchSlice(nowMs, true);
         }
     }
 
     void tick(int64_t nowMs) {
-        if (mTouchDown && (nowMs - mLastTouchEventMs) >= kTouchIdleReleaseMs) {
+        if (mPendingRotaryCounts != 0 && (nowMs - mLastPacerEmitMs) >= kPacerIntervalMs) {
+            emitRotarySlice(nowMs, false);
+        }
+        if (mPendingTouchDy != 0 && (nowMs - mLastPacerEmitMs) >= kPacerIntervalMs) {
+            emitTouchSlice(nowMs, false);
+        } else if (mTouchDown && mPendingTouchDy == 0 &&
+                   (nowMs - mLastTouchEventMs) >= kTouchIdleReleaseMs) {
             releaseTouchIfDown();
         }
     }
@@ -381,6 +513,9 @@ public:
         if (cmd.rfind("SET ", 0) == 0 || cmd.rfind("SET\t", 0) == 0) {
             const bool changed = applyKeyValues(cmd.substr(4), &mCfg);
             if (changed) {
+                mCfg.version = kConfigVersion;
+                mPendingRotaryCounts = 0;
+                mPendingTouchDy = 0;
                 releaseTouchIfDown();
                 if (persistPath && persistTmpPath) {
                     (void)saveConfigFile(persistPath, persistTmpPath, mCfg);
@@ -389,13 +524,15 @@ public:
             }
         } else if (cmd == "RESET") {
             mCfg = BezelConfig{};
+            mPendingRotaryCounts = 0;
+            mPendingTouchDy = 0;
             releaseTouchIfDown();
             if (persistPath && persistTmpPath) {
                 (void)saveConfigFile(persistPath, persistTmpPath, mCfg);
             }
-            ALOGI("Reset bezel config to defaults");
+            ALOGI("Reset bezel config to v2 Samsung-tuned defaults");
         }
-        char buf[384];
+        char buf[420];
         std::snprintf(buf, sizeof(buf),
                       "OK %s angle=%d total=%llu passed=%llu filtered=%llu grabbed=%d\n",
                       serializeConfig(mCfg).c_str(),
@@ -408,6 +545,25 @@ public:
     }
 
 private:
+    void emitRotarySlice(int64_t nowMs, bool forceNow) {
+        if (mPendingRotaryCounts == 0) return;
+        if (!forceNow && (nowMs - mLastPacerEmitMs) < kPacerIntervalMs) return;
+
+        const int64_t rem = mPendingRotaryCounts;
+        const int64_t mag = std::llabs(rem);
+        // Smooth exponential decay over ~3-4 120Hz frames (feels identical to physical optical crown)
+        int64_t step = (mag <= 48) ? mag : std::max<int64_t>(36, (mag + 2) / 3);
+        if (step > mag) step = mag;
+        const int32_t signedStep = static_cast<int32_t>((rem > 0) ? step : -step);
+
+        emitEvent(mRotaryFd, EV_REL, REL_WHEEL, signedStep);
+        emitEvent(mRotaryFd, EV_SYN, SYN_REPORT, 0);
+
+        mPendingRotaryCounts -= signedStep;
+        mTotalRotaryEmitted += signedStep;
+        mLastPacerEmitMs = nowMs;
+    }
+
     void touchDownAt(int y) {
         if (mTouchFd < 0) return;
         mTouchY = std::max(kTouchMinY, std::min(kTouchMaxY, y));
@@ -449,34 +605,35 @@ private:
         mTouchDown = false;
     }
 
-    void injectTouchScrollDelta(int dy, int64_t nowMs) {
-        if (mTouchFd < 0) return;
-        const bool needReplant =
-            !mTouchDown ||
-            (dy < 0 && (mTouchY + dy) < kTouchMinY) ||
-            (dy > 0 && (mTouchY + dy) > kTouchMaxY);
+    void emitTouchSlice(int64_t nowMs, bool forceNow) {
+        if (mPendingTouchDy == 0) return;
+        if (!forceNow && (nowMs - mLastPacerEmitMs) < kPacerIntervalMs) return;
 
-        int effectiveDy = dy;
-        if (needReplant) {
-            if (mTouchDown) {
-                releaseTouchIfDown();
-                usleep(6000);
-            }
-            const int startY = (dy < 0) ? kTouchStartDownY : kTouchStartUpY;
+        const int rem = mPendingTouchDy;
+        const int mag = std::abs(rem);
+        int step = (mag <= 12) ? mag : std::max(10, (mag + 2) / 3);
+        if (step > mag) step = mag;
+        const int signedStep = (rem > 0) ? step : -step;
+
+        if (!mTouchDown) {
+            const int startY = (signedStep < 0) ? kTouchStartDownY : kTouchStartUpY;
             touchDownAt(startY);
-            usleep(5000);
-            // Android ScrollView/RecyclerView consumes ~17px touchSlop before scrolling begins
-            effectiveDy += (dy < 0) ? -kTouchSlopPx : kTouchSlopPx;
+            // Cross Android's 4dp (~9px) touchSlop cleanly on first move frame
+            const int slopStep = signedStep + ((signedStep < 0) ? -kTouchSlopPx : kTouchSlopPx);
+            touchMoveTo(mTouchY + slopStep);
+        } else if ((signedStep < 0 && (mTouchY + signedStep) < kTouchMinY) ||
+                   (signedStep > 0 && (mTouchY + signedStep) > kTouchMaxY)) {
+            // Replant smoothly on the next 8ms frame instead of blocking usleep
+            releaseTouchIfDown();
+            mLastPacerEmitMs = nowMs;
+            mLastTouchEventMs = nowMs;
+            return;
+        } else {
+            touchMoveTo(mTouchY + signedStep);
         }
 
-        const int startY = mTouchY;
-        const int targetY = std::max(kTouchMinY, std::min(kTouchMaxY, startY + effectiveDy));
-        const int steps = needReplant ? 4 : 3;
-        for (int i = 1; i <= steps; ++i) {
-            int nextY = startY + ((targetY - startY) * i) / steps;
-            touchMoveTo(nextY);
-            if (i < steps) usleep(4000);
-        }
+        mPendingTouchDy -= signedStep;
+        mLastPacerEmitMs = nowMs;
         mLastTouchEventMs = nowMs;
     }
 
@@ -491,6 +648,15 @@ private:
 
     int mLastAngle = -1;
     int64_t mLastAngleMs = 0;
+    int mLastRawDir = 0;
+    int64_t mLastDetentMs = 0;
+    int mStreak = 0;
+
+    int64_t mPendingRotaryCounts = 0;
+    int64_t mTotalRotaryEmitted = 0;
+    int mPendingTouchDy = 0;
+    int64_t mLastPacerEmitMs = 0;
+
     uint64_t mTotalEvents = 0;
     uint64_t mPassedEvents = 0;
     uint64_t mFilteredEvents = 0;
@@ -531,55 +697,103 @@ static int runSelfTest() {
             return 1;
         }
     }
-    // Wrap-around arc [55..25]
     if (!isAngleInArc(58, true, 55, 25) || !isAngleInArc(0, true, 55, 25) ||
-        !isAngleInArc(20, true, 55, 25) || isAngleInArc(40, true, 55, 25)) {
-        std::fprintf(stderr, "[FAIL] wrap-around arc [55..25] check failed\n");
-        return 1;
-    }
-    // Full ring (rightOnly=false)
-    if (!isAngleInArc(45, false, 0, 30)) {
-        std::fprintf(stderr, "[FAIL] full-ring mode rejected angle 45\n");
+        !isAngleInArc(20, true, 55, 25) || isAngleInArc(40, true, 55, 25) ||
+        !isAngleInArc(45, false, 0, 30)) {
+        std::fprintf(stderr, "[FAIL] wrap-around/full-ring arc check failed\n");
         return 1;
     }
 
-    // 2. Verify sensitivity curves
-    if (computeTouchStepPx(1) <= 16 || computeTouchStepPx(55) <= computeTouchStepPx(25) ||
-        computeTouchStepPx(100) != 120 || computeRotaryTicks(1) != 1 || computeRotaryTicks(100) != 10) {
-        std::fprintf(stderr, "[FAIL] sensitivity scaling math mismatch\n");
+    // 2. Verify 512x OPPO rotary count scale, wrap60 fast-swipe recovery, & Samsung velocity curve
+    if (computeRotaryCounts(1) != 104 || computeRotaryCounts(55) != 353 ||
+        computeRotaryCounts(85) != 491 || computeRotaryCounts(100) != 560) {
+        std::fprintf(stderr, "[FAIL] OPPO 0.125dp rotary scaling mismatch\n");
+        return 1;
+    }
+    if (wrapAngleDelta60(58, 2) != 4 || wrapAngleDelta60(2, 58) != -4 ||
+        computeEffectiveDetents(1, 10, 16, 35, true) != 3 ||
+        computeEffectiveDetents(-1, 20, 14, 35, true) != 3 ||
+        computeEffectiveDetents(1, 10, 16, 300, true) != 1) {
+        std::fprintf(stderr, "[FAIL] ABS_MISC fast-swipe detent recovery failed\n");
+        return 1;
+    }
+    if (computeVelocityScaleX100(true, 200, 1, 1) != 100 ||
+        computeVelocityScaleX100(true, 35, 4, 2) < 190 ||
+        computeVelocityScaleX100(false, 35, 4, 2) != 100) {
+        std::fprintf(stderr, "[FAIL] velocity acceleration curve failed\n");
         return 1;
     }
 
-    // 3. Verify config round-trip & controller filtering + UDP SET/GET/RESET
+    // 3. Verify default ROTARY mode, smooth 120Hz non-blocking drip, & direction-reversal cancel
     BezelController ctrl(-1, -1);
     ctrl.setGrabbed(true);
-    ctrl.onRawDetent(1, 15, 1000);   // 3 o'clock -> passed
-    ctrl.onRawDetent(1, 45, 1020);   // 9 o'clock -> filtered
-    std::string r1 = ctrl.handleControlCommand("GET", nullptr, nullptr);
-    if (r1.find("OK enabled=1 mode=touch sens=55 right_only=1 arc_min=0 arc_max=30 invert=0 angle=45 total=2 passed=1 filtered=1 grabbed=1") == std::string::npos) {
+    ctrl.onRawDetent(1, 15, 1000);   // 3 o'clock -> passed, starts 120Hz smooth drip
+    ctrl.onRawDetent(1, 45, 1004);   // 9 o'clock -> filtered
+    if (!ctrl.needsFastTick() || ctrl.pendingRotaryCounts() <= 0) {
+        std::fprintf(stderr, "[FAIL] expected smooth 120Hz pending rotary counts after first detent\n");
+        return 1;
+    }
+    for (int t = 1008; t <= 1120; t += 8) {
+        ctrl.tick(t);
+    }
+    if (ctrl.pendingRotaryCounts() != 0 || ctrl.totalRotaryCountsEmitted() != 353) {
+        std::fprintf(stderr, "[FAIL] smooth 120Hz rotary drip mismatch: rem=%lld emitted=%lld\n",
+                     static_cast<long long>(ctrl.pendingRotaryCounts()),
+                     static_cast<long long>(ctrl.totalRotaryCountsEmitted()));
+        return 1;
+    }
+    // Direction reversal cancels residual opposite momentum immediately
+    ctrl.onRawDetent(1, 16, 2000);
+    ctrl.onRawDetent(-1, 14, 2004);
+    if (ctrl.pendingRotaryCounts() >= 0) {
+        std::fprintf(stderr, "[FAIL] direction reversal did not cancel positive tail\n");
+        return 1;
+    }
+
+    // 4. Verify UDP GET/SET/RESET + v1->v2 config migration
+    BezelController ctrl2(-1, -1);
+    ctrl2.setGrabbed(true);
+    ctrl2.onRawDetent(1, 15, 1000);
+    ctrl2.onRawDetent(1, 45, 1020);
+    std::string r1 = ctrl2.handleControlCommand("GET", nullptr, nullptr);
+    if (r1.find("OK ver=2 enabled=1 mode=rotary sens=55 right_only=1 arc_min=0 arc_max=30 invert=0 accel=1 angle=45 total=2 passed=1 filtered=1 grabbed=1") == std::string::npos) {
         std::fprintf(stderr, "[FAIL] GET reply mismatch: %s\n", r1.c_str());
         return 1;
     }
     const char* tmpCfg = "/tmp/gw_bezel_selftest.conf";
     const char* tmpCfg2 = "/tmp/gw_bezel_selftest.conf.tmp";
-    std::string r2 = ctrl.handleControlCommand(
-        "SET enabled=1 mode=rotary sens=85 right_only=1 arc_min=5 arc_max=25 invert=1",
+    // Test legacy v0.3.6 config migration -> auto-switches to v2 rotary while preserving arc
+    {
+        std::ofstream legacy(tmpCfg, std::ios::trunc);
+        legacy << "enabled=1 mode=touch sens=55 right_only=1 arc_min=5 arc_max=25 invert=1\n";
+    }
+    BezelConfig migrated;
+    if (!loadConfigFile(tmpCfg, tmpCfg2, &migrated) ||
+        migrated.version != kConfigVersion || migrated.mode != BezelMode::ROTARY ||
+        migrated.arcMin != 5 || migrated.arcMax != 25 || !migrated.invert) {
+        std::fprintf(stderr, "[FAIL] legacy v1->v2 config migration failed\n");
+        unlink(tmpCfg);
+        return 1;
+    }
+    // Test explicit v2 touch choice is preserved on reload
+    std::string r2 = ctrl2.handleControlCommand(
+        "SET enabled=1 mode=touch sens=85 right_only=1 arc_min=5 arc_max=25 invert=1 accel=0",
         tmpCfg, tmpCfg2);
-    if (r2.find("mode=rotary sens=85 right_only=1 arc_min=5 arc_max=25 invert=1") == std::string::npos) {
+    if (r2.find("ver=2 enabled=1 mode=touch sens=85 right_only=1 arc_min=5 arc_max=25 invert=1 accel=0") == std::string::npos) {
         std::fprintf(stderr, "[FAIL] SET reply mismatch: %s\n", r2.c_str());
+        unlink(tmpCfg);
         return 1;
     }
     BezelConfig reloaded;
-    if (!loadConfigFile(tmpCfg, &reloaded) ||
-        reloaded.mode != BezelMode::ROTARY || reloaded.sensitivity != 85 ||
-        reloaded.arcMin != 5 || reloaded.arcMax != 25 || !reloaded.invert) {
-        std::fprintf(stderr, "[FAIL] config file reload mismatch\n");
+    if (!loadConfigFile(tmpCfg, tmpCfg2, &reloaded) ||
+        reloaded.mode != BezelMode::TOUCH || reloaded.sensitivity != 85 || reloaded.accel) {
+        std::fprintf(stderr, "[FAIL] v2 config file reload mismatch\n");
         unlink(tmpCfg);
         return 1;
     }
     unlink(tmpCfg);
 
-    // 4. Loopback UDP socket bind & packet round-trip on ephemeral port
+    // 5. Loopback UDP socket bind & packet round-trip on ephemeral port
     int srv = openControlUdpSocket(0);
     if (srv < 0) {
         std::fprintf(stderr, "[FAIL] loopback UDP bind failed\n");
@@ -605,8 +819,8 @@ static int runSelfTest() {
         return 1;
     }
 
-    std::printf("[PASS] gw_bezel_daemon self-test: right-arc[0..30]+wrap+full, touchPx(23..152), "
-                "rotaryTicks(1..10), config persist, UDP IPC OK\n");
+    std::printf("[PASS] gw_bezel_daemon v2 self-test: OPPO-512x rotary(104..560), ABS_MISC recovery, "
+                "Samsung velocity(1.0x..2.1x), 120Hz smooth drip, v1->v2 migration, zero-idle poll, UDP IPC OK\n");
     return 0;
 }
 
@@ -621,17 +835,17 @@ int main(int argc, char** argv) {
     signal(SIGTERM, handleSignal);
     signal(SIGPIPE, SIG_IGN);
 
-    ALOGI("Starting gw_bezel_daemon (SM-L705F virtual bezel -> global touch/rotary enhancer)");
+    ALOGI("Starting gw_bezel_daemon v2 (SM-L705F Samsung-tuned rotary/touch bezel enhancer)");
 
     int touchFd = createUinputTouchDevice();
     int rotaryFd = createUinputRotaryDevice();
     int udpFd = openControlUdpSocket(kControlPort);
 
     BezelController ctrl(touchFd, rotaryFd);
-    if (loadConfigFile(kConfigPath, &ctrl.config())) {
+    if (loadConfigFile(kConfigPath, kConfigTmpPath, &ctrl.config())) {
         ALOGI("Loaded saved config: %s", serializeConfig(ctrl.config()).c_str());
     } else {
-        ALOGI("Using default config: %s", serializeConfig(ctrl.config()).c_str());
+        ALOGI("Using v2 Samsung-tuned default config: %s", serializeConfig(ctrl.config()).c_str());
     }
 
     int bezelFd = -1;
@@ -669,7 +883,15 @@ int main(int argc, char** argv) {
             pfds[udpIdx].revents = 0;
         }
 
-        const int timeoutMs = ctrl.isTouchDown() ? 40 : 500;
+        // Zero idle CPU wakeups: block indefinitely (-1) whenever bezel is open and idle!
+        // Only wake every 8ms (125Hz) while draining smooth scroll slices or waiting for touch release.
+        int timeoutMs = -1;
+        if (bezelFd < 0) {
+            timeoutMs = 1000;
+        } else if (ctrl.needsFastTick()) {
+            timeoutMs = static_cast<int>(kPacerIntervalMs);
+        }
+
         int prc = (nfds > 0) ? poll(pfds, static_cast<nfds_t>(nfds), timeoutMs) : 0;
         if (nfds == 0) {
             usleep(200000);

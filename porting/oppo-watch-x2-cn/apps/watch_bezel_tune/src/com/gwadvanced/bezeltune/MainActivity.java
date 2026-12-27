@@ -61,12 +61,13 @@ public class MainActivity extends Activity {
 
     private boolean connected = false;
     private boolean enabled = true;
-    private String mode = "touch";
+    private String mode = "rotary";
     private int sensitivity = 55;
     private boolean rightOnly = true;
     private int arcMin = 0;
     private int arcMax = 30;
     private boolean invert = false;
+    private boolean accel = true;
     private int lastAngle = -1;
     private long totalEvents = 0;
     private long passedEvents = 0;
@@ -80,8 +81,8 @@ public class MainActivity extends Activity {
     private TextView statusBadge;
     private TextView telemetryText;
     private Switch enableSwitch;
-    private Button btnModeTouch;
     private Button btnModeRotary;
+    private Button btnModeTouch;
     private TextView modeHintText;
     private TextView sensValueText;
     private SeekBar sensSeekBar;
@@ -90,6 +91,7 @@ public class MainActivity extends Activity {
     private Button btnArcHalf;
     private Button btnArcTight;
     private Button btnArcFull;
+    private Switch accelSwitch;
     private Switch invertSwitch;
 
     private final Runnable pollTask = new Runnable() {
@@ -208,6 +210,9 @@ public class MainActivity extends Activity {
         sv.setBackgroundColor(COL_BG);
         sv.setFillViewport(true);
         sv.setVerticalScrollBarEnabled(true);
+        sv.setFocusable(true);
+        sv.setFocusableInTouchMode(true);
+        sv.requestFocus();
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -218,7 +223,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // 1. Header + live badge
-        TextView title = makeLabel("表圈调节", 16f, COL_TEXT, true);
+        TextView title = makeLabel("表圈调节 v2", 16f, COL_TEXT, true);
         title.setGravity(Gravity.CENTER);
         root.addView(title);
 
@@ -258,12 +263,12 @@ public class MainActivity extends Activity {
         mrlp.topMargin = dp(6);
         modeCard.addView(modeRow, mrlp);
 
-        btnModeTouch = makeChipButton("全局滑动", v -> {
-            mode = "touch";
+        btnModeRotary = makeChipButton("原生表冠(推荐)", v -> {
+            mode = "rotary";
             pushCurrentConfig();
         });
-        btnModeRotary = makeChipButton("原生旋钮", v -> {
-            mode = "rotary";
+        btnModeTouch = makeChipButton("触控兼容", v -> {
+            mode = "touch";
             pushCurrentConfig();
         });
         LinearLayout.LayoutParams halfLeft = new LinearLayout.LayoutParams(
@@ -272,8 +277,8 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams halfRight = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         halfRight.leftMargin = dp(4);
-        modeRow.addView(btnModeTouch, halfLeft);
-        modeRow.addView(btnModeRotary, halfRight);
+        modeRow.addView(btnModeRotary, halfLeft);
+        modeRow.addView(btnModeTouch, halfRight);
 
         modeHintText = makeLabel("", 10.5f, COL_SUBTEXT, false);
         LinearLayout.LayoutParams mhlp = new LinearLayout.LayoutParams(
@@ -380,8 +385,13 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(arcCard);
 
-        // 7. Invert + reset card
+        // 7. Accel + Invert + reset card
         LinearLayout optCard = makeCard();
+        accelSwitch = makeSwitchRow(optCard, "快滑惯性加速 (三星手感)", (btn, isChecked) -> {
+            if (updatingUi) return;
+            accel = isChecked;
+            pushCurrentConfig();
+        });
         invertSwitch = makeSwitchRow(optCard, "反转滚动方向", (btn, isChecked) -> {
             if (updatingUi) return;
             invert = isChecked;
@@ -421,9 +431,9 @@ public class MainActivity extends Activity {
     private void pushCurrentConfig() {
         String cmd = String.format(
                 Locale.US,
-                "SET enabled=%d mode=%s sens=%d right_only=%d arc_min=%d arc_max=%d invert=%d",
+                "SET enabled=%d mode=%s sens=%d right_only=%d arc_min=%d arc_max=%d invert=%d accel=%d",
                 enabled ? 1 : 0, mode, sensitivity,
-                rightOnly ? 1 : 0, arcMin, arcMax, invert ? 1 : 0);
+                rightOnly ? 1 : 0, arcMin, arcMax, invert ? 1 : 0, accel ? 1 : 0);
         refreshUi();
         sendDaemonCommand(cmd, true);
     }
@@ -482,6 +492,7 @@ public class MainActivity extends Activity {
             if (kv.containsKey("arc_min")) arcMin = parseInt(kv.get("arc_min"), 0);
             if (kv.containsKey("arc_max")) arcMax = parseInt(kv.get("arc_max"), 30);
             if (kv.containsKey("invert")) invert = parseInt(kv.get("invert"), 0) != 0;
+            if (kv.containsKey("accel")) accel = parseInt(kv.get("accel"), 1) != 0;
         }
         if (kv.containsKey("angle")) lastAngle = parseInt(kv.get("angle"), -1);
         if (kv.containsKey("total")) totalEvents = parseLong(kv.get("total"), 0L);
@@ -494,11 +505,12 @@ public class MainActivity extends Activity {
 
     private void updateSensLabel() {
         if ("rotary".equals(mode)) {
-            int ticks = Math.max(1, (sensitivity + 9) / 10);
+            int counts = 100 + (sensitivity * 460) / 100;
+            int px = Math.round(counts * 0.265625f);
             sensValueText.setText(String.format(
-                    Locale.US, "灵敏度: %d (每格 %dx 表冠刻度)", sensitivity, ticks));
+                    Locale.US, "灵敏度: %d (每格约 %dpx · %d 脉冲)", sensitivity, px, counts));
         } else {
-            int px = 18 + (sensitivity * 102) / 100;
+            int px = 21 + (sensitivity * 111) / 100;
             sensValueText.setText(String.format(
                     Locale.US, "灵敏度: %d (每格约 %dpx 滑动)", sensitivity, px));
         }
@@ -525,10 +537,10 @@ public class MainActivity extends Activity {
         updatingUi = true;
         try {
             if (!connected) {
-                statusBadge.setText("未连接守护进程 (需 v0.3.6)");
+                statusBadge.setText("未连接守护进程 (需 v0.3.7)");
                 statusBadge.setBackground(roundBg(COL_WARN, 0, 12));
             } else if (grabbed == 1) {
-                statusBadge.setText("已连接 · 表圈已接管");
+                statusBadge.setText("已连接 · 三星调教已接管");
                 statusBadge.setBackground(roundBg(COL_OK, 0, 12));
             } else {
                 statusBadge.setText("已连接 · 等待表圈设备");
@@ -546,12 +558,12 @@ public class MainActivity extends Activity {
             }
 
             enableSwitch.setChecked(enabled);
-            boolean isTouch = !"rotary".equals(mode);
-            styleToggleButton(btnModeTouch, isTouch);
-            styleToggleButton(btnModeRotary, !isTouch);
-            modeHintText.setText(isTouch
-                    ? "模拟中轴滑动，设置/微信/所有第三方应用全部生效"
-                    : "高敏原生表冠事件，适合支持表冠缩放/选择的系统界面");
+            boolean isRotary = "rotary".equals(mode);
+            styleToggleButton(btnModeRotary, isRotary);
+            styleToggleButton(btnModeTouch, !isRotary);
+            modeHintText.setText(isRotary
+                    ? "120Hz 原生光学表冠脉冲 + 原厂触感反馈，顺滑不跳屏"
+                    : "中轴触控模拟，适合极少数不支持表冠的第三方应用");
 
             if (!draggingSeek) {
                 sensSeekBar.setProgress(Math.max(0, Math.min(99, sensitivity - 1)));
@@ -570,6 +582,7 @@ public class MainActivity extends Activity {
             styleToggleButton(btnArcTight, rightOnly && arcMin == 5 && arcMax == 25);
             styleToggleButton(btnArcFull, !rightOnly);
 
+            accelSwitch.setChecked(accel);
             invertSwitch.setChecked(invert);
         } finally {
             updatingUi = false;

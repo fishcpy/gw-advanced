@@ -704,7 +704,7 @@
             "ro.gw_port.donor": "oppo-watch-x2-cn-oww251-11-a.319",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
             "ro.gw_port.version": "oww251-a319-stage2-v0.3.1",
-            "ro.gw_port.patch": "v0.3.6",
+            "ro.gw_port.patch": "v0.3.7",
             "sys.build.display.full_id": "OWW251_11_A.319_261021",
             "ro.build.fingerprint": "OPPO/OWW251/OWW251:11/RKQ1.220916.001.11_A.319.261021233712/01:user/release-keys",
             "ro.bootimage.build.fingerprint": "OPPO/OWW251/OWW251:11/RKQ1.220916.001.11_A.319.261021233712/01:user/release-keys",
@@ -712,6 +712,11 @@
             "ro.build.version.base_os": "OPPO/OWW251/OWW251:11/RKQ1.220916.001.11_A.319.261021233712/01:user/release-keys",
             "ro.build.id": "RKQ1.220916.001.11_A.319.261021233712",
             "ro.bootloader": "OWW251-OWW251_11_A.319_261021",
+            "bluetooth.ble.random_address_rotation_interval_min": "55",
+            "bluetooth.ble.random_address_rotation_interval_max": "60",
+            "bluetooth.btm.sec.handle_unexpected_encryption_change.enabled": "true",
+            "bluetooth.gatt.load_bonded.enabled": "true",
+            "bluetooth.gatt.delay_close.enabled": "false",
             "bluetooth.gatt.over_bredr.enabled": "true"
           }
         },
@@ -807,7 +812,7 @@
             "ro.gw_port.donor": "oppo-watch-x2-cn-oww251-11-a.319",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
             "ro.gw_port.version": "oww251-a319-stage2-v0.3.1",
-            "ro.gw_port.patch": "v0.3.6",
+            "ro.gw_port.patch": "v0.3.7",
             "sys.build.display.full_id": "OWW251_11_A.319_261021",
             "ro.build.fingerprint": "OPPO/OWW251/OWW251:11/RKQ1.220916.001.11_A.319.261021233712/01:user/release-keys",
             "ro.bootimage.build.fingerprint": "OPPO/OWW251/OWW251:11/RKQ1.220916.001.11_A.319.261021233712/01:user/release-keys",
@@ -815,6 +820,11 @@
             "ro.build.version.base_os": "OPPO/OWW251/OWW251:11/RKQ1.220916.001.11_A.319.261021233712/01:user/release-keys",
             "ro.build.id": "RKQ1.220916.001.11_A.319.261021233712",
             "ro.bootloader": "OWW251-OWW251_11_A.319_261021",
+            "bluetooth.ble.random_address_rotation_interval_min": "55",
+            "bluetooth.ble.random_address_rotation_interval_max": "60",
+            "bluetooth.btm.sec.handle_unexpected_encryption_change.enabled": "true",
+            "bluetooth.gatt.load_bonded.enabled": "true",
+            "bluetooth.gatt.delay_close.enabled": "false",
             "bluetooth.gatt.over_bredr.enabled": "true"
           }
         }

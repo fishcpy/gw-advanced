@@ -408,6 +408,16 @@ static int g_aa15_handoff_in_progress = 0;
 static int g_aa15_handoff_disc_seen = 0;
 static int g_aa15_handoff_conn_id = -1;
 static int g_aa15_handoff_synth_tid = 0;
+static int g_aa15_handoff_grace_conn_id = -1;
+static int64_t g_aa15_handoff_grace_until_ms = 0;
+
+static int64_t gw_monotonic_ms_now(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
 
 /*
  * BES2700 MCU wear:devicemanager commandId=35 (DM_WORK_MODE) OAF reply state.
@@ -1547,7 +1557,7 @@ static void snoop_aa15_oaf_locked(int conn_id, const gw_byte_vec_t* vec, const c
         return;
     }
     uint8_t msg_type = body[2];
-    if (msg_type != 0x02u && msg_type != 0x03u && msg_type != 0x04u) {
+    if (msg_type != 0x01u && msg_type != 0x02u && msg_type != 0x03u && msg_type != 0x04u) {
         return;
     }
     if (oaf_crc16_arc(body, frame_len) != read_be16(buf + 4 + frame_len)) {
@@ -1564,8 +1574,13 @@ static void snoop_aa15_oaf_locked(int conn_id, const gw_byte_vec_t* vec, const c
         return;
     }
 
-    /* Any accepted 0000aa15 SC rsp means AP OAF + KSC is LIVE -> push ANCS=1 once per conn_id. */
-    if (msg_type == 0x02u && (size_t)frame_len >= semi + 4u && body[semi + 1u] == 0x00u) {
+    /* Any live 0000aa15 OAF SC REQ (0x01) or accepted SC RSP (0x02) proves AP OAF + KSC
+     * are LIVE on this BLE ACL -> push ANCS=1 once per conn_id (fixes iPhone reconnects
+     * where iOS sends SC REQ before/without waiting for another SC RSP). */
+    const int is_live_sc_req = (msg_type == 0x01u);
+    const int is_live_sc_rsp = (msg_type == 0x02u && (size_t)frame_len >= semi + 4u &&
+                                body[semi + 1u] == 0x00u);
+    if (is_live_sc_req || is_live_sc_rsp) {
         if (g_aa15_ancs_conn_id != conn_id) {
             uint8_t peer_bda[6];
             if (aa15_live_conn_get_bda_locked(conn_id, peer_bda)) {
@@ -1577,6 +1592,9 @@ static void snoop_aa15_oaf_locked(int conn_id, const gw_byte_vec_t* vec, const c
                 *out_ancs_notify = 1;
             }
         }
+    }
+    if (msg_type == 0x01u) {
+        return;
     }
 
     const uint8_t* prof = body + 7u;
@@ -1819,7 +1837,7 @@ static void a319_adv_start_invoke(gw_adv_bind_state_t* bs, uint8_t adv_id,
             }
             g_a319_adv_id = (int)adv_id;
         }
-    } else if (!stale && retry < 3u) {
+    } else if (!stale && retry < 6u) {
         need_retry = 1;
         next_retry = retry + 1u;
     }
@@ -2147,6 +2165,8 @@ static void reset_bb15_shadow_locked(void) {
     g_aa15_handoff_disc_seen = 0;
     g_aa15_handoff_conn_id = -1;
     g_aa15_handoff_synth_tid = 0;
+    g_aa15_handoff_grace_conn_id = -1;
+    g_aa15_handoff_grace_until_ms = 0;
     g_dm_session_id = 0;
     g_dm_session_conn_id = -1;
     g_dm_wm_resp_seq = 0;
@@ -2498,7 +2518,12 @@ static void shim_gatts_connection_cb(int conn_id, int server_if, int connected, 
             g_aa15_oobe_session_id = 0;
             g_aa15_oobe_conn_id = -1;
         }
-        if (g_aa15_ancs_conn_id == conn_id) {
+        if (g_aa15_handoff_grace_conn_id == conn_id) {
+            g_aa15_handoff_grace_conn_id = -1;
+            g_aa15_handoff_grace_until_ms = 0;
+        }
+        if (g_aa15_ancs_conn_id == conn_id ||
+            (server_if == g_aa15_server_if && aa15_live_conn_count_locked() == 0u)) {
             g_aa15_ancs_conn_id = -1;
             notify_ancs_off = 1;
         }
@@ -3655,7 +3680,7 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
                     g_aa15_oobe_session_id = 0;
                     g_aa15_oobe_conn_id = -1;
                 }
-                if (g_aa15_ancs_conn_id == conn_id) {
+                if (is_unsub && g_aa15_ancs_conn_id == conn_id) {
                     g_aa15_ancs_conn_id = -1;
                     ancs_notify = 0;
                 }
@@ -3798,6 +3823,13 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
             g_aa15_handoff_disc_seen = 0;
             g_aa15_handoff_conn_id = -1;
             g_aa15_handoff_synth_tid = 0;
+            if (!disc_seen) {
+                g_aa15_handoff_grace_conn_id = conn_id;
+                g_aa15_handoff_grace_until_ms = gw_monotonic_ms_now() + 2500LL;
+            } else {
+                g_aa15_handoff_grace_conn_id = -1;
+                g_aa15_handoff_grace_until_ms = 0;
+            }
             pthread_mutex_unlock(&g_shim_lock);
             ALOGI("Seamless 0000bb15->0000aa15 handoff ready (conn_id=%d, disc_seen=%d, waited=%dms, bb15_cleanup=%d) -> forwarding real 0000aa15 subscribe",
                   conn_id, disc_seen, waited_ms, sent_cleanup);
@@ -4023,6 +4055,7 @@ static int shim_gatts_unregister_server(int server_if) {
 static int shim_gatts_disconnect(int server_if, const void* bda, int conn_id) {
     bt_gatts_disconnect_fn orig_fn = NULL;
     int swallow = 0;
+    int swallow_grace = 0;
 
     pthread_mutex_lock(&g_shim_lock);
     orig_fn = g_orig_gatts_disconnect;
@@ -4031,12 +4064,20 @@ static int shim_gatts_disconnect(int server_if, const void* bda, int conn_id) {
         conn_id == g_aa15_handoff_conn_id) {
         g_aa15_handoff_disc_seen = 1;
         swallow = 1;
+    } else if (server_if == g_aa15_server_if &&
+               conn_id == g_aa15_handoff_grace_conn_id &&
+               g_aa15_handoff_grace_until_ms > 0) {
+        if (gw_monotonic_ms_now() <= g_aa15_handoff_grace_until_ms) {
+            swallow_grace = 1;
+        }
+        g_aa15_handoff_grace_conn_id = -1;
+        g_aa15_handoff_grace_until_ms = 0;
     }
     pthread_mutex_unlock(&g_shim_lock);
 
-    if (swallow) {
-        ALOGI("Swallowed HeyAccessory serverDisconnect during 0000bb15->0000aa15 handoff (server_if=%d, conn_id=%d)",
-              server_if, conn_id);
+    if (swallow || swallow_grace) {
+        ALOGI("Swallowed %s HeyAccessory serverDisconnect during 0000bb15->0000aa15 handoff (server_if=%d, conn_id=%d)",
+              swallow_grace ? "delayed" : "in-flight", server_if, conn_id);
         return 0;
     }
     if (!orig_fn) {
@@ -4099,6 +4140,8 @@ static int shim_gatts_delete_service(int server_if, int service_handle) {
         g_aa15_handoff_disc_seen = 0;
         g_aa15_handoff_conn_id = -1;
         g_aa15_handoff_synth_tid = 0;
+        g_aa15_handoff_grace_conn_id = -1;
+        g_aa15_handoff_grace_until_ms = 0;
         g_dm_session_id = 0;
         g_dm_session_conn_id = -1;
         g_dm_wm_resp_seq = 0;

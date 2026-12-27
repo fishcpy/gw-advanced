@@ -64,8 +64,8 @@ service oww_health_bridge /system/bin/hw/android.hardware.health@2.1-service.bri
 # which otherwise crash-loops zygote without /dev/dcc_data).
 service oww_dcc_stub /system/bin/dccservice_stub
     class core
-    user system
-    group system
+    user root
+    group root system bluetooth input
     seclabel u:r:gw_oww251_bridge:s0
 
 # -----------------------------------------------------------------------------

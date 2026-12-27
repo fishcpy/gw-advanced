@@ -171,6 +171,7 @@ BACK_LOCK_DIR="/dev/.oww251_watchback_lock"
 BEZEL_APP_DONE_FLAG="/dev/.oww251_watchbezel_checked"
 BEZEL_APP_LOCK_DIR="/dev/.oww251_watchbezel_lock"
 RTOS_PS_DONE_FLAG="/dev/.oww251_rtos_ps_disabled"
+BT_KEEPALIVE_DONE_FLAG="/dev/.oww251_bt_keepalive_done"
 BEZEL_DONE_FLAG="/dev/.oww251_bezel_enabled"
 HWLOG_STARTED_FLAG="/dev/.oww251_hwlog_started"
 HWLOG_PID=""
@@ -361,6 +362,24 @@ disable_rtos_powersaver() {
     return 1
 }
 
+ensure_bt_doze_keepalive() {
+    [ -f "$BT_KEEPALIVE_DONE_FLAG" ] && return 0
+    [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || return 1
+    # Prevent Wear Doze / App Standby from deferring HeyAccessory HeartBeat alarms
+    # when the screen turns off (otherwise HeartBeat timeout triggers disconnectDevice).
+    for pkg in com.heytap.accessory com.heytap.wearable.devicemanager com.heytap.wearable.health \
+               com.heytap.wearable.launcher com.heytap.wearable.systemui com.android.bluetooth; do
+        /system/bin/cmd deviceidle whitelist "+${pkg}" >/dev/null 2>&1 || true
+        /system/bin/cmd appops set "$pkg" RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true
+        /system/bin/cmd appops set "$pkg" RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true
+    done
+    # Keep BMManager in SMART mode (0), never dormant BALANCE mode (1).
+    /system/bin/cmd settings put system smart_mode_switch 0 >/dev/null 2>&1 || true
+    echo "--- [BT KeepAlive] Whitelisted HeyTap OAF/BT packages from Doze & set smart_mode_switch=0 ---" >> "$LOG"
+    touch "$BT_KEEPALIVE_DONE_FLAG" 2>/dev/null || true
+    return 0
+}
+
 ensure_watch_bezel_app() {
     [ -f "$BEZEL_APP_DONE_FLAG" ] && return 0
     [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || return 1
@@ -368,7 +387,9 @@ ensure_watch_bezel_app() {
     [ -f "$BEZEL_APK" ] || { touch "$BEZEL_APP_DONE_FLAG" 2>/dev/null || true; return 0; }
     mkdir "$BEZEL_APP_LOCK_DIR" 2>/dev/null || return 0
     rc=1
-    if ! /system/bin/cmd package path com.gwadvanced.bezeltune 2>/dev/null | grep -q "^package:"; then
+    want_ver="2"
+    cur_ver="$(/system/bin/dumpsys package com.gwadvanced.bezeltune 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/' || true)"
+    if [ "$cur_ver" != "$want_ver" ]; then
         apk_sz="$(wc -c < "$BEZEL_APK" 2>/dev/null | tr -d ' ' || echo 0)"
         inst_out=""
         if [ "${apk_sz:-0}" -gt 0 ]; then
@@ -377,7 +398,7 @@ ensure_watch_bezel_app() {
         if ! echo "$inst_out" | grep -qi "Success"; then
             inst_out="$(/system/bin/pm install -r "$BEZEL_APK" 2>&1 || true)"
         fi
-        echo "--- [Tools] WatchBezelTune install (${apk_sz} B): ${inst_out} ---" >> "$LOG"
+        echo "--- [Tools] WatchBezelTune install v${want_ver} (${apk_sz} B, prev=${cur_ver:-none}): ${inst_out} ---" >> "$LOG"
     fi
     if /system/bin/cmd package path com.gwadvanced.bezeltune 2>/dev/null | grep -q "^package:"; then
         echo "--- [Tools] WatchBezelTune ready (com.gwadvanced.bezeltune) ---" >> "$LOG"
@@ -412,13 +433,19 @@ enable_oobe_skip_mcu() {
     mkdir "$OOBE_LOCK_DIR" 2>/dev/null || return 0
     rc=1
     silence_nfc_erpc_crash || true
-    # Restore stock 15s screen timeout once OOBE is complete (never override user-selected values)
+    # Restore stock 15s screen timeout & unlock upper-key Home (guide_notify_fw_current_step=10)
+    # once OOBE is complete (HeyLauncher dynamically resets step=8 on cold start).
     setup_done="$(/system/bin/cmd settings get secure user_setup_complete 2>/dev/null | tr -d '\r\n' || echo 0)"
     if [ "$setup_done" = "1" ]; then
         cur_to="$(/system/bin/cmd settings get system screen_off_timeout 2>/dev/null | tr -d '\r\n' || true)"
         if [ "$cur_to" = "120000" ]; then
             /system/bin/cmd settings put system screen_off_timeout 15000 >/dev/null 2>&1 || true
             echo "--- [Power] Restored post-OOBE screen_off_timeout 120000 -> 15000 ---" >> "$LOG"
+        fi
+        cur_guide="$(/system/bin/cmd settings get global guide_notify_fw_current_step 2>/dev/null | tr -d '\r\n' || true)"
+        if [ "$cur_guide" != "10" ] && [ "$cur_guide" != "9" ] && [ "$cur_guide" != "-1" ]; then
+            /system/bin/cmd settings put global guide_notify_fw_current_step 10 >/dev/null 2>&1 || true
+            echo "--- [HomeKey] Unlocked upper-key Home (guide_notify_fw_current_step ${cur_guide:-null} -> 10) ---" >> "$LOG"
         fi
     fi
     cur="$(/system/bin/cmd settings get global oobe_skip_update_mcu 2>/dev/null | tr -d '\r\n' || true)"
@@ -455,21 +482,23 @@ ensure_virtual_bezel || true
 snapshot "T+0s (early core)"
 
 # Fast watcher: set oobe_skip_update_mcu=1, enable virtual bezel (bezel_enable,1),
-# silence NfcNci BES-eRPC storm, disable BES2700 RTOS EnterPowerSaverModeService,
-# install BakaSU-Wear.apk, MTManager.apk, WatchBackKey.apk & WatchBezelTune.apk,
-# and mirror /system/bin/grab_hw_touch_logs.sh -> /sdcard/grab_hw_touch_logs.sh on boot_completed.
+# whitelist HeyTap BT/OAF packages from Doze, unlock upper-key Home, silence NfcNci
+# BES-eRPC storm, disable BES2700 RTOS EnterPowerSaverModeService, install
+# BakaSU-Wear.apk, MTManager.apk, WatchBackKey.apk & WatchBezelTune.apk, and mirror
+# /system/bin/grab_hw_touch_logs.sh -> /sdcard/grab_hw_touch_logs.sh on boot_completed.
 (
     i=0
     while [ "$i" -lt 120 ]; do
         enable_oobe_skip_mcu || true
         disable_rtos_powersaver || true
+        ensure_bt_doze_keepalive || true
         ensure_virtual_bezel || true
         ensure_bakasu_manager || true
         ensure_mt_manager_and_script || true
         ensure_watch_back_app || true
         ensure_watch_bezel_app || true
-        if [ -f "$NFC_DONE_FLAG" ] && [ -f "$RTOS_PS_DONE_FLAG" ] && [ -f "$BEZEL_DONE_FLAG" ] && \
-           [ -f "$BAKASU_DONE_FLAG" ] && [ -f "$MT_DONE_FLAG" ] && \
+        if [ -f "$NFC_DONE_FLAG" ] && [ -f "$RTOS_PS_DONE_FLAG" ] && [ -f "$BT_KEEPALIVE_DONE_FLAG" ] && \
+           [ -f "$BEZEL_DONE_FLAG" ] && [ -f "$BAKASU_DONE_FLAG" ] && [ -f "$MT_DONE_FLAG" ] && \
            [ -f "$BACK_DONE_FLAG" ] && [ -f "$BEZEL_APP_DONE_FLAG" ] && \
            [ "$(/system/bin/cmd settings get global oobe_skip_update_mcu 2>/dev/null | tr -d '\r\n' || true)" = "1" ]; then
             break
@@ -486,6 +515,7 @@ for delay in 5 10 15 30 60; do
     ensure_virtual_bezel || true
     enable_oobe_skip_mcu || true
     disable_rtos_powersaver || true
+    ensure_bt_doze_keepalive || true
     ensure_bakasu_manager || true
     ensure_mt_manager_and_script || true
     ensure_watch_back_app || true
