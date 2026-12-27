@@ -38,6 +38,7 @@ BAKASU_KSUD_SHA256="0e1916d83d6aca3f464888ac035e765fdbe3d07eb26469d6b1b96f5fcba9
 MT_APK="${MT_MANAGER_APK:-}"
 MT_APK_URL="https://pan.mt2.cn/apk/26122081"
 MT_APK_SHA256="44eb58584727b27161c502b9ced19166121877225ef3e8718904271ffa271058"
+WATCH_BACK_APK="${WATCH_BACK_KEY_APK:-}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -52,6 +53,7 @@ while [ $# -gt 0 ]; do
         --aosp-bt-lib)    AOSP_BT_LIB="$2"; shift 2 ;;
         --bakasu-apk)     BAKASU_APK="$2"; shift 2 ;;
         --mt-manager-apk) MT_APK="$2"; shift 2 ;;
+        --watch-back-apk) WATCH_BACK_APK="$2"; shift 2 ;;
         --run-full-qemu)  RUN_FULL_QEMU=1; shift ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
@@ -181,8 +183,32 @@ if [ "$(readlink -f "$MT_APK")" != "$(readlink -f "${TOOLS_STAGE_DIR}/MTManager.
 fi
 echo "[PASS] Staged MTManager.apk (sha256=${GOT_MT_SHA:0:16}...)"
 
+# Stage standalone WatchBackKey.apk ("返回" app for lower hardware button; built from pure source)
+if [ -z "$WATCH_BACK_APK" ]; then
+    for cand in \
+        "${TOOLS_STAGE_DIR}/WatchBackKey.apk" \
+        "${WORK_DIR}/../tools_apks/WatchBackKey.apk" \
+        "${WORK_DIR}/../../tools_apks/WatchBackKey.apk"; do
+        if [ -f "$cand" ]; then
+            WATCH_BACK_APK="$cand"
+            break
+        fi
+    done
+fi
+if [ -z "$WATCH_BACK_APK" ] || [ ! -f "$WATCH_BACK_APK" ]; then
+    WATCH_BACK_APK="${TOOLS_STAGE_DIR}/WatchBackKey.apk"
+    echo "[INFO] Building WatchBackKey.apk from pure source..."
+    bash "${SCRIPT_DIR}/apps/watch_back_key/build_apk.sh" \
+        --out "$WATCH_BACK_APK" \
+        --keystore "${WORK_DIR}/watchback.jks"
+elif [ "$(readlink -f "$WATCH_BACK_APK")" != "$(readlink -f "${TOOLS_STAGE_DIR}/WatchBackKey.apk")" ]; then
+    cp -f "$WATCH_BACK_APK" "${TOOLS_STAGE_DIR}/WatchBackKey.apk"
+fi
+GOT_BACK_SHA="$(sha256sum "${TOOLS_STAGE_DIR}/WatchBackKey.apk" | awk '{print $1}')"
+echo "[PASS] Staged WatchBackKey.apk (sha256=${GOT_BACK_SHA:0:16}...)"
+
 echo "========================================================================"
-echo "STEP 2/6: Focused checks (xmllint + dccservice_stub QEMU --self-test)"
+echo "STEP 2/6: Focused checks (xmllint + composer/dcc QEMU --self-test)"
 echo "========================================================================"
 if command -v xmllint >/dev/null 2>&1; then
     xmllint --noout "${SCRIPT_DIR}/overlay_files/oww251_bridges.xml"
@@ -252,9 +278,11 @@ EOF
         "$CRT_SO_BEG" "$OBJ/qemu_mock_dcc_ps.o" \
         -L"$SYSROOT/lib" -lutils -lc++ -lc -ldl -lm "$RT_BUILTINS" "$CRT_SO_END" \
         -o "$QROOT/system/lib/libqemu_mock_dcc_ps.so"
+    unshare -Urpf env LD_LIBRARY_PATH=/system/lib \
+        qemu-arm-static -L "$QROOT" "$BRIDGES_DIR/bin/android.hardware.graphics.composer@2.1-service.bridge" --self-test
     unshare -Urpf env LD_LIBRARY_PATH=/system/lib LD_PRELOAD=/system/lib/libqemu_mock_dcc_ps.so \
         qemu-arm-static -L "$QROOT" "$BRIDGES_DIR/bin/dccservice_stub" --self-test
-    echo "[PASS] Focused ARM32 QEMU dccservice_stub --self-test OK"
+    echo "[PASS] Focused ARM32 QEMU composer + dccservice_stub --self-test OK"
 fi
 
 echo "========================================================================"
@@ -434,9 +462,9 @@ fi
     cat > MANIFEST.env <<EOF
 DONOR=oppo-watch-x2-cn-oww251-11-a.319
 TARGET=sm-l705f-l705fxxs3bzf4
-VERSION=oww251-a319-stage2-v0.3.4
-MILESTONE=STAGE2_COLOROS17_A319_FULL_HARDWARE_BEZEL_OTA_BAKASU_MTMANAGER_AUTOHWLOG_SENSORHUB_FUSIONLIGHT_WIFIP2P_MULTILINK_DM_BB15_ADV_OOBE_ANCS_HEALTHSYNC
-STATUS=STAGE2_A319_V034_VERIFIED
+VERSION=oww251-a319-stage2-v0.3.5
+MILESTONE=STAGE2_COLOROS17_A319_FULL_HARDWARE_BEZEL_OTA_BAKASU_MTMANAGER_WATCHBACK_DRM_POWEROFF_NAVIF1_ANCS_OOBE_HEALTHSYNC
+STATUS=STAGE2_A319_V035_VERIFIED
 FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-fec2-rsa4096
 SYSTEM_BYTES=$(stat -c%s system.img)
 SYSTEM_EXT_BYTES=$(stat -c%s system_ext.img)

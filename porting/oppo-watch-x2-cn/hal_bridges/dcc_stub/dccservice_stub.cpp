@@ -1176,43 +1176,114 @@ public:
         return encodeAncsStatusProto(connected, btAddr, bleAddr);
     }
 
+    struct ResolvedIosAddresses {
+        std::string ble;
+        std::string bt;
+        bool writeSecureBle = false;
+        bool writeSecureBt = false;
+    };
+
+    static ResolvedIosAddresses resolvePrimaryIosAddresses(const std::string& curSecureBle,
+                                                           const std::string& curSecureBt,
+                                                           const std::string& hintBle,
+                                                           const std::string& hintBt,
+                                                           const std::string& fallbackGlobalBle,
+                                                           const std::string& btConfigIdentity) {
+        ResolvedIosAddresses res;
+        const std::string cBle = normalizeMacUpper(curSecureBle);
+        const std::string cBt = normalizeMacUpper(curSecureBt);
+        const std::string hBle = normalizeMacUpper(hintBle);
+        const std::string hBt = normalizeMacUpper(hintBt);
+        const std::string fBle = normalizeMacUpper(fallbackGlobalBle);
+        const std::string cfgId = normalizeMacUpper(btConfigIdentity);
+
+        // Always prefer existing non-empty Settings.Secure primary addresses over incoming
+        // rotating BLE RPAs so A.319 HeyDeviceCompanion.saveAncsStatus() TextUtils.equals()
+        // continues to match after iPhone RPA rotation.
+        res.ble = !cBle.empty() ? cBle : (!hBle.empty() ? hBle : fBle);
+        res.bt = !cBt.empty() ? cBt : (!hBt.empty() ? hBt : (!cfgId.empty() ? cfgId : res.ble));
+        res.writeSecureBle = cBle.empty() && !res.ble.empty();
+        res.writeSecureBt = cBt.empty() && !res.bt.empty();
+        return res;
+    }
+
+    static bool isGuideStepBlocking(const std::string& stepVal) {
+        return stepVal.empty() || (stepVal != "-1" && stepVal != "9" && stepVal != "10");
+    }
+
+    // Directly synchronizes BOTH iOS (Settings.Global.ancs_connect) and pre-OOBE/boot-race
+    // (Settings.System.link_service_device_connection_state) connection keys so HeySystemUI
+    // and HeyLauncher reflect live 0000aa15 OAF/ANCS link state immediately.
+    void syncConnectionStateSettings(bool connected) {
+        if (!mRuntimeHelpersEnabled.load(std::memory_order_acquire)) {
+            return;
+        }
+        const std::string val = connected ? "1" : "0";
+        (void)writeAndroidSetting("global", "ancs_connect", val);
+        (void)writeAndroidSetting("system", "link_service_device_connection_state", val);
+    }
+
+    // Unlocks post-OOBE watch UX:
+    //   1. Sets guide_notify_fw_current_step=10 (finished) if currently unset or stuck in
+    //      novice-guide blocking steps (0..8, 11) so NaviKeyCtrl allows single-press upper
+    //      button (KEYCODE_F1) inside any app to exit back to the watchface.
+    //   2. Restores screen_off_timeout from our 120000ms OOBE keep-awake value back to stock
+    //      15000ms (preserving any user-chosen timeout).
+    void ensurePostOobeUxUnlocked(const char* reason) {
+        if (!mRuntimeHelpersEnabled.load(std::memory_order_acquire)) {
+            return;
+        }
+        std::string curGuide = readAndroidSetting("global", "guide_notify_fw_current_step");
+        if (isGuideStepBlocking(curGuide)) {
+            if (writeAndroidSetting("global", "guide_notify_fw_current_step", "10")) {
+                ALOGI("Post-OOBE UX (%s): unlocked upper-key home (guide_notify_fw_current_step %s -> 10)",
+                      reason, curGuide.empty() ? "<unset>" : curGuide.c_str());
+            }
+        }
+        std::string curTimeout = readAndroidSetting("system", "screen_off_timeout");
+        if (curTimeout == "120000") {
+            if (writeAndroidSetting("system", "screen_off_timeout", "15000")) {
+                ALOGI("Post-OOBE UX (%s): restored screen_off_timeout 120000 -> 15000", reason);
+            }
+        }
+    }
+
     // Populates missing A.319 Settings.Secure primary iOS device address keys
-    // (multiple_link_primary_address & primary_device_ios_bt_address) so A.319
-    // HeyDeviceCompanion McuDataServiceClient.saveAncsStatus, Bluetooth HeadsetClientService,
-    // and HeyAccessory DataTransUtil match the connected iPhone cleanly.
+    // (multiple_link_primary_address & primary_device_ios_bt_address) while ALWAYS
+    // preferring existing non-empty stored primary addresses for 7216 broadcasts so A.319
+    // HeyDeviceCompanion McuDataServiceClient.saveAncsStatus matches cleanly.
     // Must only be called on background worker threads (never on Binder threads).
     void syncPrimaryIosAddressesFromSettings(const std::string& hintBle, const std::string& hintBt) {
-        std::string curBle = normalizeMacUpper(readAndroidSetting("secure", "multiple_link_primary_address"));
-        std::string curBt = normalizeMacUpper(readAndroidSetting("secure", "primary_device_ios_bt_address"));
-
-        std::string ble = normalizeMacUpper(hintBle);
-        if (ble.empty()) ble = curBle;
-        if (ble.empty()) ble = normalizeMacUpper(readAndroidSetting("global", "ios_device_mac"));
-        if (ble.empty()) ble = normalizeMacUpper(readAndroidSetting("global", "oobe_mac"));
-
-        std::string bt = normalizeMacUpper(hintBt);
-        if (bt.empty()) bt = curBt;
-        if (bt.empty() && !ble.empty()) {
-            std::string cfgId = lookupBtIdentityFromConfig(ble);
-            bt = !cfgId.empty() ? cfgId : ble;
+        std::string curBle = readAndroidSetting("secure", "multiple_link_primary_address");
+        std::string curBt = readAndroidSetting("secure", "primary_device_ios_bt_address");
+        std::string fallbackBle = readAndroidSetting("global", "ios_device_mac");
+        if (normalizeMacUpper(fallbackBle).empty()) {
+            fallbackBle = readAndroidSetting("global", "oobe_mac");
         }
+        std::string probeBle = !normalizeMacUpper(curBle).empty() ? normalizeMacUpper(curBle)
+                                                                  : normalizeMacUpper(hintBle);
+        if (probeBle.empty()) probeBle = normalizeMacUpper(fallbackBle);
+        std::string cfgId = !probeBle.empty() ? lookupBtIdentityFromConfig(probeBle) : std::string();
 
-        if (curBle.empty() && !ble.empty()) {
-            if (writeAndroidSetting("secure", "multiple_link_primary_address", ble)) {
-                ALOGI("Populated Settings.Secure multiple_link_primary_address=%s", ble.c_str());
+        ResolvedIosAddresses resolved =
+            resolvePrimaryIosAddresses(curBle, curBt, hintBle, hintBt, fallbackBle, cfgId);
+
+        if (resolved.writeSecureBle) {
+            if (writeAndroidSetting("secure", "multiple_link_primary_address", resolved.ble)) {
+                ALOGI("Populated Settings.Secure multiple_link_primary_address=%s", resolved.ble.c_str());
             }
         }
-        if (curBt.empty() && !bt.empty()) {
-            if (writeAndroidSetting("secure", "primary_device_ios_bt_address", bt)) {
-                ALOGI("Populated Settings.Secure primary_device_ios_bt_address=%s", bt.c_str());
+        if (resolved.writeSecureBt) {
+            if (writeAndroidSetting("secure", "primary_device_ios_bt_address", resolved.bt)) {
+                ALOGI("Populated Settings.Secure primary_device_ios_bt_address=%s", resolved.bt.c_str());
             }
         }
 
-        if (!ble.empty() || !bt.empty()) {
+        if (!resolved.ble.empty() || !resolved.bt.empty()) {
             std::lock_guard<std::mutex> lk(mAncsAddrLock);
-            if (!ble.empty()) mAncsBleAddr = ble;
-            if (!bt.empty()) mAncsBtAddr = bt;
-            else if (!ble.empty() && mAncsBtAddr.empty()) mAncsBtAddr = ble;
+            if (!resolved.ble.empty()) mAncsBleAddr = resolved.ble;
+            if (!resolved.bt.empty()) mAncsBtAddr = resolved.bt;
+            else if (!resolved.ble.empty() && mAncsBtAddr.empty()) mAncsBtAddr = resolved.ble;
         }
     }
 
@@ -1236,6 +1307,7 @@ public:
             if (!self->isAncsConnected()) {
                 return;
             }
+            self->syncConnectionStateSettings(true);
             std::vector<uint8_t> buf = self->buildCurrentAncsProto(true);
             ALOGI("ANCS 7216 identity re-sync (%s): %zu B", why.c_str(), buf.size());
             self->scheduleDynamicResponseAsync(7215, 7216, std::move(buf), 0);
@@ -1272,8 +1344,11 @@ public:
                   connected ? 1 : 0);
             return;
         }
-        if (connected && syncSettings && mRuntimeHelpersEnabled.load(std::memory_order_acquire)) {
-            syncPrimaryIosAddressesFromSettings(normBle, normBt);
+        if (syncSettings && mRuntimeHelpersEnabled.load(std::memory_order_acquire)) {
+            if (connected) {
+                syncPrimaryIosAddressesFromSettings(normBle, normBt);
+            }
+            syncConnectionStateSettings(connected);
         }
         std::vector<uint8_t> buf = buildCurrentAncsProto(connected);
         std::string logBt, logBle;
@@ -1810,12 +1885,39 @@ public:
         android::sp<DccStubService> self(this);
         std::thread([self]() {
             ALOGI("Started A.319 OOBE completion watchdog");
+            auto syncLiveOafIfConnected = [&]() {
+                if (self->isAncsConnected()) {
+                    self->scheduleAncsIdentityResyncAsync("PostOobeSync", 500u);
+                    return;
+                }
+                // If HeyAccessory already established OAF before dccservice_stub bound
+                // @gw_oww251_dcc_events, device_accessory_link_status contains "<MAC>_1".
+                std::string linkStatus = readAndroidSetting("secure", "device_accessory_link_status");
+                if (linkStatus.find("_1") != std::string::npos) {
+                    ALOGI("OOBE watchdog: live OAF link detected (%s); converging ANCS + connection settings",
+                          linkStatus.c_str());
+                    self->syncPrimaryIosAddressesFromSettings(std::string(), std::string());
+                    self->syncConnectionStateSettings(true);
+                    std::vector<uint8_t> buf = self->buildCurrentAncsProto(true);
+                    self->scheduleDynamicResponseAsync(7215, 7216, std::move(buf), 0);
+                }
+            };
+
             int stuckSeconds = 0;
             for (;;) {
                 std::this_thread::sleep_for(std::chrono::seconds(1));
                 std::string setupComplete = readAndroidSetting("secure", "user_setup_complete");
                 if (setupComplete == "1") {
-                    ALOGI("OOBE watchdog: user_setup_complete=1; exiting cleanly");
+                    self->ensurePostOobeUxUnlocked("boot");
+                    syncLiveOafIfConnected();
+                    // Re-check briefly while HeyLauncher finishes cold start in case OobeService
+                    // writes a blocking novice-guide step (0..8) right after boot.
+                    for (int delaySec : {5, 10, 15}) {
+                        std::this_thread::sleep_for(std::chrono::seconds(delaySec));
+                        self->ensurePostOobeUxUnlocked("post-boot");
+                    }
+                    syncLiveOafIfConnected();
+                    ALOGI("OOBE watchdog: user_setup_complete=1; post-boot UX checks done");
                     return;
                 }
                 std::string devProv = readAndroidSetting("global", "device_provisioned");
@@ -1844,6 +1946,7 @@ public:
                         (void)writeAndroidSetting("secure", "user_setup_complete", "1");
                         (void)writeAndroidSetting("secure", "tv_user_setup_complete", "1");
                         (void)writeAndroidSetting("secure", "setup_wizard_skip_state", "0");
+                        self->ensurePostOobeUxUnlocked("oobe-exit");
 
                         // 3. Disable SplashActivity + OOBE app (matching h() setComponentEnabledSetting
                         //    + setApplicationEnabledSetting) and launch HeyLauncher with extra_show_watch=true.
@@ -1857,11 +1960,14 @@ public:
                         ALOGI("OOBE watchdog: completed native exit to HeyLauncher (oobe_complete_time=%lld)",
                               static_cast<long long>(nowMs));
 
-                        // 4. Re-sync primary iOS addresses + 3-field MCU 7216 so Launcher/SystemUI
-                        //    immediately observe ancs_connect=1 & WatchFaceView handles sync.
-                        if (self->isAncsConnected()) {
-                            self->scheduleAncsIdentityResyncAsync("OobeComplete", 1500u);
+                        // 4. Re-sync primary iOS addresses + 3-field MCU 7216 + connection settings
+                        //    and keep upper-key home unlocked after HeyLauncher's first launch.
+                        syncLiveOafIfConnected();
+                        for (int delaySec : {4, 6}) {
+                            std::this_thread::sleep_for(std::chrono::seconds(delaySec));
+                            self->ensurePostOobeUxUnlocked("oobe-post-launcher");
                         }
+                        syncLiveOafIfConnected();
                         return;
                     }
                 } else {
@@ -2850,7 +2956,38 @@ int runSelfTest() {
         svc->removeListener(listener, "self-test detail fetcher cleanup");
     }
 
-    std::printf("[PASS] oww251 dccservice_stub self-test: KSC(389/391), ANCS(7215/7216 3-field), OAF(DM/health/sports/oobe), DetailFetchers(17/17), SensorHubBridge(Offbody 405/407, Wrist 410/412, HR 2317/2318/2311/2312, Baro/Alt 15105/15106/15109, Steps 1795/1796, SkinTemp 15877/15878, CombinedStats 7943/7944) OK\n");
+    // 11. Verify primary iOS address preservation (existing Settings.Secure MACs must beat
+    //     rotating BLE RPAs) and novice guide step blocking predicate.
+    {
+        auto r1 = DccStubService::resolvePrimaryIosAddresses(
+            "6E:C4:12:87:F5:5F", "D4:68:AA:14:ED:11",
+            "5A:11:22:33:44:55", "", "", "");
+        if (r1.ble != "6E:C4:12:87:F5:5F" || r1.bt != "D4:68:AA:14:ED:11" ||
+            r1.writeSecureBle || r1.writeSecureBt) {
+            std::fprintf(stderr, "[FAIL] resolvePrimaryIosAddresses overwrote existing Settings.Secure MACs\n");
+            return 1;
+        }
+        auto r2 = DccStubService::resolvePrimaryIosAddresses(
+            "", "", "6e:c4:12:87:f5:5f", "", "", "d4:68:aa:14:ed:11");
+        if (r2.ble != "6E:C4:12:87:F5:5F" || r2.bt != "D4:68:AA:14:ED:11" ||
+            !r2.writeSecureBle || !r2.writeSecureBt) {
+            std::fprintf(stderr, "[FAIL] resolvePrimaryIosAddresses failed initial population\n");
+            return 1;
+        }
+        if (!DccStubService::isGuideStepBlocking("") ||
+            !DccStubService::isGuideStepBlocking("0") ||
+            !DccStubService::isGuideStepBlocking("6") ||
+            !DccStubService::isGuideStepBlocking("7") ||
+            !DccStubService::isGuideStepBlocking("11") ||
+            DccStubService::isGuideStepBlocking("-1") ||
+            DccStubService::isGuideStepBlocking("9") ||
+            DccStubService::isGuideStepBlocking("10")) {
+            std::fprintf(stderr, "[FAIL] isGuideStepBlocking predicate mismatch\n");
+            return 1;
+        }
+    }
+
+    std::printf("[PASS] oww251 dccservice_stub self-test: KSC(389/391), ANCS(7215/7216 3-field+MAC-preserve), GuideUnlock, OAF(DM/health/sports/oobe), DetailFetchers(17/17), SensorHubBridge(Offbody 405/407, Wrist 410/412, HR 2317/2318/2311/2312, Baro/Alt 15105/15106/15109, Steps 1795/1796, SkinTemp 15877/15878, CombinedStats 7943/7944) OK\n");
     return 0;
 }
 

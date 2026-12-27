@@ -1485,13 +1485,13 @@ def test_a319_v031_config_and_bundle():
         assert sk["persist.sys.oaf.support"] == "true"
         assert sk["ro.gw_port.donor"] == "oppo-watch-x2-cn-oww251-11-a.319"
         assert sk["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
-        assert sk["ro.gw_port.patch"] == "v0.3.4"
+        assert sk["ro.gw_port.patch"] == "v0.3.5"
 
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
     assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
     assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
 
-    # Retain all v0.2.25 + v0.2.26 + v0.3.1 + v0.3.2 + v0.3.3 + v0.3.4 files/dirs
+    # Retain all v0.2.25..v0.3.5 files/dirs
     added_dirs = {d["path"] for d in sys_part["add_dirs"]}
     for req_dir in ("second_stage_resources", "system/etc/bakasu", "system/etc/tools"):
         assert req_dir in added_dirs
@@ -1506,6 +1506,7 @@ def test_a319_v031_config_and_bundle():
         "system/etc/bakasu/BakaSU-Wear.apk",
         "system/etc/bakasu/ksud",
         "system/etc/tools/MTManager.apk",
+        "system/etc/tools/WatchBackKey.apk",
         "system/bin/grab_hw_touch_logs.sh",
         "system/lib/libstagefright.so",
         "system/lib/libsensorservice.so",
@@ -1528,20 +1529,22 @@ def test_a319_v031_config_and_bundle():
     assert "preadapt_config_a319.json" in bundle_a319
     assert "gw_oww251_port_a319.rc" in bundle_a319
     assert "DONOR=oppo-watch-x2-cn-oww251-11-a.319" in bundle_a319
-    assert "VERSION=oww251-a319-stage2-v0.3.4" in bundle_a319
-    assert "SENSORHUB_FUSIONLIGHT" in bundle_a319
-    assert "WIFIP2P_MULTILINK_DM_BB15_ADV_OOBE_ANCS_HEALTHSYNC" in bundle_a319
+    assert "VERSION=oww251-a319-stage2-v0.3.5" in bundle_a319
+    assert "WATCHBACK_DRM_POWEROFF_NAVIF1_ANCS_OOBE_HEALTHSYNC" in bundle_a319
+    assert "--watch-back-apk" in bundle_a319
+    assert "WatchBackKey.apk" in bundle_a319
     assert "898cb340d3ed54637f7c49a79bca2e1d902a46229fd4cc6e2b874576674c6ff7" in bundle_a319
     assert "0e1916d83d6aca3f464888ac035e765fdbe3d07eb26469d6b1b96f5fcba98a77" in bundle_a319
     assert "44eb58584727b27161c502b9ced19166121877225ef3e8718904271ffa271058" in bundle_a319
     assert (PORT_DIR / "install.sh").is_file()
     install_txt = (PORT_DIR / "install.sh").read_text(encoding="utf-8")
-    assert "/sdcard/oww251_a319_stage2_v0.3.4" in install_txt
+    assert "/sdcard/oww251_a319_stage2_v0.3.5" in install_txt
+    assert install_txt.index("oww251_a319_stage2_v0.3.5") < install_txt.index("oww251_a319_stage2_v0.3.4")
     assert install_txt.index("oww251_a319_stage2_v0.3.4") < install_txt.index("oww251_a319_stage2_v0.3.3")
     assert install_txt.index("oww251_a319_stage2_v0.3.3") < install_txt.index("oww251_a319_stage2_v0.3.2")
     assert install_txt.index("oww251_a319_stage2_v0.3.2") < install_txt.index("oww251_a319_stage2_v0.3.1")
 
-    # v0.3.2 + v0.3.3 + v0.3.4 A.319 fixes
+    # v0.3.2 + v0.3.3 + v0.3.4 + v0.3.5 A.319 fixes
     wifi_p2p_xml = (OVERLAY_DIR / "android.hardware.wifi.direct.xml").read_text(encoding="utf-8")
     assert 'name="android.hardware.wifi.direct"' in wifi_p2p_xml
     bt_shim = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
@@ -1560,18 +1563,56 @@ def test_a319_v031_config_and_bundle():
     assert "GW_OAF_BRIDGE_CHAN_OOBE" in bt_shim
     assert "g_aa15_ancs_ble_bda" in bt_shim
     assert "aa15_live_conn_get_bda_locked" in bt_shim
+
+    composer_cpp = (BRIDGES_DIR / "composer_drm_bridge" / "composer_drm_bridge.cpp").read_text(encoding="utf-8")
+    for sym in (
+        "setPowerOff()",
+        "setPowerOn(",
+        "isDisplayOff()",
+        "setBlPower(",
+        "DRM_MODE_ATOMIC_ALLOW_MODESET",
+        "mPropCrtcActive",
+        "mDisplayOff",
+    ):
+        assert sym in composer_cpp, f"Missing {sym} in composer_drm_bridge.cpp"
+
     dcc_cpp = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
     assert "stripA319DmChannelPrefix" in dcc_cpp
     assert "case 1105:" in dcc_cpp
     assert "case 1118:" in dcc_cpp
     assert "*outCmd = 166u;" in dcc_cpp
     assert "encodeAncsStatusProto" in dcc_cpp
+    assert "resolvePrimaryIosAddresses" in dcc_cpp
     assert "syncPrimaryIosAddressesFromSettings" in dcc_cpp
+    assert "syncConnectionStateSettings" in dcc_cpp
+    assert "link_service_device_connection_state" in dcc_cpp
+    assert "ensurePostOobeUxUnlocked" in dcc_cpp
+    assert "guide_notify_fw_current_step" in dcc_cpp
+    assert "isGuideStepBlocking" in dcc_cpp
     assert "startOobeCompletionWatchdog" in dcc_cpp
     assert "kOobeFinishCapSyncProto" in dcc_cpp
     assert "setup_wizard_skip_state" in dcc_cpp
     for req_id in (1281, 1283, 1293, 1537, 1541, 1793, 1835, 2305, 2307, 2309, 2329, 2561, 2563, 2567, 15875, 29697, 29699):
         assert f"{{{req_id}, {req_id + 1}," in dcc_cpp
+
+    diag_sh = (OVERLAY_DIR / "gw_oww251_diag.sh").read_text(encoding="utf-8")
+    assert "ensure_watch_back_app()" in diag_sh
+    assert "com.gwadvanced.watchback/com.gwadvanced.watchback.BackAccessibilityService" in diag_sh
+    assert "screen_off_timeout 15000" in diag_sh
+
+    wb_dir = PORT_DIR / "apps" / "watch_back_key"
+    for rel in (
+        "AndroidManifest.xml",
+        "build_apk.sh",
+        "res/values/strings.xml",
+        "res/values/styles.xml",
+        "res/xml/back_accessibility_config.xml",
+        "src/com/gwadvanced/watchback/BackTriggerActivity.java",
+        "src/com/gwadvanced/watchback/BackDispatcher.java",
+        "src/com/gwadvanced/watchback/BackAccessibilityService.java",
+    ):
+        assert (wb_dir / rel).is_file(), f"Missing WatchBackKey source: {rel}"
+
     apply_v32 = (PORT_DIR / "apply_patch_a319_v032.sh").read_text(encoding="utf-8")
     assert "system_a319_v031_to_v032.bdp" in apply_v32
     assert "355a901ed8e59072df2420e398b0b2d837328e41b7f8d1de2cb98a22b24014b6" in apply_v32
@@ -1594,6 +1635,16 @@ def test_a319_v031_config_and_bundle():
     assert "SYSTEM_BYTES=1696145408" in apply_v34
     assert "adb shell" not in apply_v34
     assert apply_v34.index("\nCUR_SHA=") < apply_v34.index("\ngsi_tool wipe")
+
+    apply_v35 = (PORT_DIR / "apply_patch_a319_v035.sh").read_text(encoding="utf-8")
+    assert "system_a319_v031_to_v035.bdp" in apply_v35
+    assert "system_a319_v032_to_v035.bdp" in apply_v35
+    assert "system_a319_v033_to_v035.bdp" in apply_v35
+    assert "system_a319_v034_to_v035.bdp" in apply_v35
+    assert "7625e4ce1a2eeeba4ca8f549c71e6d843d312d729e81a7703c51a869111f5322" in apply_v35
+    assert "SYSTEM_BYTES=1696178176" in apply_v35
+    assert "adb shell" not in apply_v35
+    assert apply_v35.index("\nCUR_SHA=") < apply_v35.index("\ngsi_tool wipe")
 
 
 def test_v031_sensorhub_bridge_and_fusionlight_patch(tmp_path):

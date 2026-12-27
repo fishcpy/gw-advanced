@@ -166,6 +166,8 @@ BAKASU_DONE_FLAG="/dev/.oww251_bakasu_checked"
 BAKASU_LOCK_DIR="/dev/.oww251_bakasu_lock"
 MT_DONE_FLAG="/dev/.oww251_mt_checked"
 MT_LOCK_DIR="/dev/.oww251_mt_lock"
+BACK_DONE_FLAG="/dev/.oww251_watchback_checked"
+BACK_LOCK_DIR="/dev/.oww251_watchback_lock"
 BEZEL_DONE_FLAG="/dev/.oww251_bezel_enabled"
 HWLOG_STARTED_FLAG="/dev/.oww251_hwlog_started"
 HWLOG_PID=""
@@ -301,6 +303,46 @@ ensure_mt_manager_and_script() {
     return "$rc"
 }
 
+ensure_watch_back_app() {
+    [ -f "$BACK_DONE_FLAG" ] && return 0
+    [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || return 1
+    BACK_APK="/system/etc/tools/WatchBackKey.apk"
+    [ -f "$BACK_APK" ] || { touch "$BACK_DONE_FLAG" 2>/dev/null || true; return 0; }
+    mkdir "$BACK_LOCK_DIR" 2>/dev/null || return 0
+    rc=1
+    if ! /system/bin/cmd package path com.gwadvanced.watchback 2>/dev/null | grep -q "^package:"; then
+        apk_sz="$(wc -c < "$BACK_APK" 2>/dev/null | tr -d ' ' || echo 0)"
+        inst_out=""
+        if [ "${apk_sz:-0}" -gt 0 ]; then
+            inst_out="$(/system/bin/cmd package install -r -S "$apk_sz" < "$BACK_APK" 2>&1 || true)"
+        fi
+        if ! echo "$inst_out" | grep -qi "Success"; then
+            inst_out="$(/system/bin/pm install -r "$BACK_APK" 2>&1 || true)"
+        fi
+        echo "--- [Tools] WatchBackKey install (${apk_sz} B): ${inst_out} ---" >> "$LOG"
+    fi
+    if /system/bin/cmd package path com.gwadvanced.watchback 2>/dev/null | grep -q "^package:"; then
+        SVC="com.gwadvanced.watchback/com.gwadvanced.watchback.BackAccessibilityService"
+        CUR_A11Y="$(/system/bin/cmd settings get secure enabled_accessibility_services 2>/dev/null | tr -d '\r\n' || true)"
+        case "$CUR_A11Y" in
+            *"$SVC"*)
+                ;;
+            ""|"null")
+                /system/bin/cmd settings put secure enabled_accessibility_services "$SVC" >/dev/null 2>&1 || true
+                ;;
+            *)
+                /system/bin/cmd settings put secure enabled_accessibility_services "${CUR_A11Y}:${SVC}" >/dev/null 2>&1 || true
+                ;;
+        esac
+        /system/bin/cmd settings put secure accessibility_enabled 1 >/dev/null 2>&1 || true
+        echo "--- [Tools] WatchBackKey ready + BackAccessibilityService enabled ---" >> "$LOG"
+        touch "$BACK_DONE_FLAG" 2>/dev/null || true
+        rc=0
+    fi
+    rmdir "$BACK_LOCK_DIR" 2>/dev/null || true
+    return "$rc"
+}
+
 start_auto_hw_touch_collector() {
     [ -f "$HWLOG_STARTED_FLAG" ] && return 0
     [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || return 1
@@ -325,6 +367,15 @@ enable_oobe_skip_mcu() {
     mkdir "$OOBE_LOCK_DIR" 2>/dev/null || return 0
     rc=1
     silence_nfc_erpc_crash || true
+    # Restore stock 15s screen timeout once OOBE is complete (never override user-selected values)
+    setup_done="$(/system/bin/cmd settings get secure user_setup_complete 2>/dev/null | tr -d '\r\n' || echo 0)"
+    if [ "$setup_done" = "1" ]; then
+        cur_to="$(/system/bin/cmd settings get system screen_off_timeout 2>/dev/null | tr -d '\r\n' || true)"
+        if [ "$cur_to" = "120000" ]; then
+            /system/bin/cmd settings put system screen_off_timeout 15000 >/dev/null 2>&1 || true
+            echo "--- [Power] Restored post-OOBE screen_off_timeout 120000 -> 15000 ---" >> "$LOG"
+        fi
+    fi
     cur="$(/system/bin/cmd settings get global oobe_skip_update_mcu 2>/dev/null | tr -d '\r\n' || true)"
     if [ "$cur" = "1" ]; then
         rmdir "$OOBE_LOCK_DIR" 2>/dev/null || true
@@ -336,8 +387,8 @@ enable_oobe_skip_mcu() {
             {
                 echo ""
                 echo "--- [OOBE MCU Skip] Set global oobe_skip_update_mcu=1 (preserves full HeyTap phone pairing!) ---"
-                /system/bin/cmd settings put system screen_off_timeout 120000 2>&1 || true
                 if [ "$(/system/bin/cmd settings get global device_provisioned 2>/dev/null | tr -d '\r\n' || echo 0)" != "1" ]; then
+                    /system/bin/cmd settings put system screen_off_timeout 120000 2>&1 || true
                     /system/bin/cmd activity force-stop com.heytap.wearable.oobe 2>&1 || true
                     /system/bin/cmd activity start-activity --activity-new-task --activity-clear-top \
                         -n com.heytap.wearable.oobe/com.heytap.wearable.oobe.activity.SplashActivity 2>&1 || true
@@ -359,8 +410,8 @@ ensure_virtual_bezel || true
 snapshot "T+0s (early core)"
 
 # Fast watcher: set oobe_skip_update_mcu=1, enable virtual bezel (bezel_enable,1),
-# silence NfcNci BES-eRPC storm, install BakaSU-Wear.apk & MTManager.apk, and mirror
-# /system/bin/grab_hw_touch_logs.sh -> /sdcard/grab_hw_touch_logs.sh on boot_completed.
+# silence NfcNci BES-eRPC storm, install BakaSU-Wear.apk, MTManager.apk & WatchBackKey.apk,
+# and mirror /system/bin/grab_hw_touch_logs.sh -> /sdcard/grab_hw_touch_logs.sh on boot_completed.
 (
     i=0
     while [ "$i" -lt 120 ]; do
@@ -368,8 +419,10 @@ snapshot "T+0s (early core)"
         ensure_virtual_bezel || true
         ensure_bakasu_manager || true
         ensure_mt_manager_and_script || true
+        ensure_watch_back_app || true
         if [ -f "$NFC_DONE_FLAG" ] && [ -f "$BEZEL_DONE_FLAG" ] && \
            [ -f "$BAKASU_DONE_FLAG" ] && [ -f "$MT_DONE_FLAG" ] && \
+           [ -f "$BACK_DONE_FLAG" ] && \
            [ "$(/system/bin/cmd settings get global oobe_skip_update_mcu 2>/dev/null | tr -d '\r\n' || true)" = "1" ]; then
             break
         fi
@@ -386,6 +439,7 @@ for delay in 5 10 15 30 60; do
     enable_oobe_skip_mcu || true
     ensure_bakasu_manager || true
     ensure_mt_manager_and_script || true
+    ensure_watch_back_app || true
     start_auto_hw_touch_collector || true
     snapshot "T+${delay}s step"
 done

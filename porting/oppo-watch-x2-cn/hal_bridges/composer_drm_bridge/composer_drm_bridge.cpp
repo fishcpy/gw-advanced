@@ -362,6 +362,22 @@ public:
     uint32_t width() const { return mWidth; }
     uint32_t height() const { return mHeight; }
     int32_t vsyncPeriodNs() const { return mVsyncPeriodNs; }
+    bool isDisplayOff() const { return mDisplayOff.load(std::memory_order_acquire); }
+
+    int readBacklight() const {
+        static const char* kPaths[] = {
+            "/sys/class/backlight/panel/brightness",
+            "/sys/class/backlight/panel0-backlight/brightness",
+        };
+        for (const char* p : kPaths) {
+            std::ifstream ifs(p);
+            if (ifs) {
+                int val = -1;
+                if (ifs >> val) return val;
+            }
+        }
+        return -1;
+    }
 
     void setBacklight(int level) {
         static const char* kPaths[] = {
@@ -377,9 +393,130 @@ public:
         }
     }
 
+    void setBlPower(int blank) {
+        static const char* kPaths[] = {
+            "/sys/class/backlight/panel/bl_power",
+            "/sys/class/backlight/panel0-backlight/bl_power",
+        };
+        for (const char* p : kPaths) {
+            std::ofstream ofs(p);
+            if (ofs) {
+                ofs << blank;
+                return;
+            }
+        }
+    }
+
+    /* Power off Samsung Exynos AMOLED panel via DRM atomic modeset (matches SM-L705F
+     * ExynosDisplayDrmInterface::setPowerMode(OFF): disable primary plane + CRTC ACTIVE=0).
+     * On SDC_408034, brightness=0 only dims to 5 nits (minimum nit floor in brightness_table)
+     * and leaves the OLED scanning the last frame like AOD unless CRTC is powered down. */
+    bool setPowerOff() {
+        std::lock_guard<std::mutex> lock(mLock);
+        if (mDisplayOff.load(std::memory_order_acquire)) {
+            return true;
+        }
+        int curBl = readBacklight();
+        if (curBl > 0) {
+            mSavedBacklight = curBl;
+        }
+        mDisplayOff.store(true, std::memory_order_release);
+        mModesetDone = false;
+        mRestoreBacklightAfterModeset = true;
+
+        bool atomicOff = false;
+        bool crtcOff = false;
+        if (mFd >= 0) {
+            if (mAtomicSupported && mCrtcId && mPropCrtcActive) {
+                /* Attempt 1: exact ExynosDisplayDrmInterface sequence (plane off + CRTC ACTIVE=0) */
+                drmModeAtomicReq* req = drmModeAtomicAlloc();
+                if (req) {
+                    if (mPrimaryPlaneId && mPropPlaneFbId && mPropPlaneCrtcId) {
+                        drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneFbId, 0);
+                        drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneCrtcId, 0);
+                    }
+                    drmModeAtomicAddProperty(req, mCrtcId, mPropCrtcActive, 0);
+                    int ret = drmModeAtomicCommit(mFd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
+                    drmModeAtomicFree(req);
+                    atomicOff = (ret == 0);
+                }
+                /* Attempt 2: full atomic detach if panel driver requires clearing CRTC_ID/MODE_ID */
+                if (!atomicOff) {
+                    req = drmModeAtomicAlloc();
+                    if (req) {
+                        if (mPrimaryPlaneId && mPropPlaneFbId && mPropPlaneCrtcId) {
+                            drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneFbId, 0);
+                            drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneCrtcId, 0);
+                        }
+                        if (mConnectorId && mPropConnCrtcId) {
+                            drmModeAtomicAddProperty(req, mConnectorId, mPropConnCrtcId, 0);
+                        }
+                        if (mPropCrtcModeId) {
+                            drmModeAtomicAddProperty(req, mCrtcId, mPropCrtcModeId, 0);
+                        }
+                        drmModeAtomicAddProperty(req, mCrtcId, mPropCrtcActive, 0);
+                        int ret = drmModeAtomicCommit(mFd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
+                        drmModeAtomicFree(req);
+                        atomicOff = (ret == 0);
+                    }
+                }
+            }
+            if (!atomicOff && mCrtcId) {
+                int ret = drmModeSetCrtc(mFd, mCrtcId, 0, 0, 0, nullptr, 0, nullptr);
+                crtcOff = (ret == 0);
+            }
+            if (!atomicOff && !crtcOff) {
+                ALOGW("DRM CRTC power-off failed (%s); blanking OLED via pure black FB + bl_power=4",
+                      strerror(errno));
+                if (mDumb[0].map && mDumb[0].fb_id) {
+                    uint32_t* px = reinterpret_cast<uint32_t*>(mDumb[0].map);
+                    size_t words = static_cast<size_t>(mDumb[0].size) / sizeof(uint32_t);
+                    std::fill(px, px + words, 0xFF000000u);
+                    (void)commitFbLocked(mDumb[0].fb_id, mWidth, mHeight);
+                    mModesetDone = false;
+                }
+                setBlPower(4); /* FB_BLANK_POWERDOWN */
+            }
+        }
+        setBacklight(0);
+        ALOGI("Display powered OFF (fd=%d atomicOff=%d crtcOff=%d savedBl=%d)",
+              mFd, atomicOff ? 1 : 0, crtcOff ? 1 : 0, mSavedBacklight);
+        return true;
+    }
+
+    bool setPowerOn(bool isDoze) {
+        std::lock_guard<std::mutex> lock(mLock);
+        const bool wasOff = mDisplayOff.exchange(false, std::memory_order_acq_rel);
+        mModesetDone = false;
+        mRestoreBacklightAfterModeset = true;
+        setBlPower(0); /* FB_BLANK_UNBLANK */
+        int targetBl = isDoze ? 40 : (mSavedBacklight > 0 ? mSavedBacklight : 180);
+        if (mFd >= 0 && mAtomicSupported && mCrtcId && mPropCrtcActive) {
+            /* Kick panel wake synchronously if DPU allows plane-less CRTC enable;
+             * mModesetDone stays false so next presentDisplay commits full modeset+FB. */
+            drmModeAtomicReq* req = drmModeAtomicAlloc();
+            if (req) {
+                if (mConnectorId && mPropConnCrtcId) {
+                    drmModeAtomicAddProperty(req, mConnectorId, mPropConnCrtcId, mCrtcId);
+                }
+                if (mPropCrtcModeId && mModeBlobId) {
+                    drmModeAtomicAddProperty(req, mCrtcId, mPropCrtcModeId, mModeBlobId);
+                }
+                drmModeAtomicAddProperty(req, mCrtcId, mPropCrtcActive, 1);
+                (void)drmModeAtomicCommit(mFd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
+                drmModeAtomicFree(req);
+            }
+        }
+        setBacklight(targetBl);
+        ALOGI("Display powered ON (wasOff=%d doze=%d targetBl=%d)",
+              wasOff ? 1 : 0, isDoze ? 1 : 0, targetBl);
+        return true;
+    }
+
     /* Try direct zero-copy scanout of clientTarget dma-buf FD */
     bool presentDmaBuf(int dmabuf_fd, uint32_t width, uint32_t height, uint32_t stride_bytes) {
         std::lock_guard<std::mutex> lock(mLock);
+        if (mDisplayOff.load(std::memory_order_acquire)) return true;
         if (mFd < 0 || dmabuf_fd < 0) return false;
         /* If primary plane does not support RGBA/XBGR natively (e.g. XRGB-only vkms),
          * skip zero-copy so CPU path can convert R/B channels cleanly. */
@@ -432,6 +569,7 @@ public:
     /* Fallback: copy CPU-accessible RGBA_8888 pixels into linear dumb buffer & commit */
     bool presentCpuBuffer(const uint8_t* src, uint32_t width, uint32_t height, uint32_t src_stride_bytes) {
         std::lock_guard<std::mutex> lock(mLock);
+        if (mDisplayOff.load(std::memory_order_acquire)) return true;
         if (mFd < 0 || !src) return false;
         DumbBuffer& db = mDumb[mDumbIdx];
         if (!db.map || db.fb_id == 0) return false;
@@ -691,32 +829,47 @@ private:
     }
 
     bool commitFbLocked(uint32_t fb_id, uint32_t w, uint32_t h) {
+        const bool wasModesetDone = mModesetDone;
+        bool ok = false;
         if (mAtomicSupported && mPrimaryPlaneId && mPropPlaneFbId) {
             if (atomicCommitOnceLocked(fb_id, w, h, !mModesetDone)) {
-                return true;
-            }
-            if (mModesetDone) {
+                ok = true;
+            } else if (mModesetDone) {
                 /* Retry once with full modeset properties if CRTC state drifted (e.g. DPMS) */
                 if (atomicCommitOnceLocked(fb_id, w, h, true)) {
-                    return true;
+                    ok = true;
                 }
             }
-            ALOGW("drmModeAtomicCommit failed (%s), falling back to drmModeSetCrtc", strerror(errno));
+            if (!ok) {
+                ALOGW("drmModeAtomicCommit failed (%s), falling back to drmModeSetCrtc", strerror(errno));
+            }
         }
-        /* Legacy CRTC commit fallback */
-        int ret = drmModeSetCrtc(mFd, mCrtcId, fb_id, 0, 0, &mConnectorId, 1, &mMode);
-        if (ret == 0) {
-            mModesetDone = true;
-            return true;
+        if (!ok) {
+            /* Legacy CRTC commit fallback */
+            int ret = drmModeSetCrtc(mFd, mCrtcId, fb_id, 0, 0, &mConnectorId, 1, &mMode);
+            if (ret == 0) {
+                mModesetDone = true;
+                ok = true;
+            } else {
+                ALOGE("drmModeSetCrtc failed: %d (%s)", ret, strerror(errno));
+            }
         }
-        ALOGE("drmModeSetCrtc failed: %d (%s)", ret, strerror(errno));
-        return false;
+        if (ok && !wasModesetDone && mRestoreBacklightAfterModeset) {
+            mRestoreBacklightAfterModeset = false;
+            if (readBacklight() <= 0) {
+                setBacklight(mSavedBacklight > 0 ? mSavedBacklight : 180);
+            }
+        }
+        return ok;
     }
 
     mutable std::mutex mLock;
     int mFd = -1;
     bool mAtomicSupported = false;
     bool mModesetDone = false;
+    std::atomic<bool> mDisplayOff{false};
+    int mSavedBacklight = 180;
+    bool mRestoreBacklightAfterModeset = false;
     uint32_t mPlaneFormat = DRM_FORMAT_XBGR8888;
     bool mSwapRB = false;
     uint32_t mConnectorId = 0;
@@ -971,11 +1124,11 @@ public:
     Return<Error> setPowerMode(Display display, PowerMode mode) override {
         if (display != kPrimaryDisplay) return Error::BAD_DISPLAY;
         if (mode == PowerMode::OFF) {
-            mDrm->setBacklight(0);
+            mDrm->setPowerOff();
         } else if (mode == PowerMode::DOZE || mode == PowerMode::DOZE_SUSPEND) {
-            mDrm->setBacklight(60);
+            mDrm->setPowerOn(true);
         } else {
-            mDrm->setBacklight(180);
+            mDrm->setPowerOn(false);
         }
         return Error::NONE;
     }
@@ -1176,6 +1329,9 @@ private:
     bool presentClientTarget(int32_t slot_idx, const native_handle_t* h, int acquire_fence_fd) {
         if (acquire_fence_fd >= 0) {
             sync_wait(acquire_fence_fd, 3000);
+        }
+        if (mDrm->isDisplayOff()) {
+            return true;
         }
         if (mDrm->fd() < 0) {
             mDrm->init();
@@ -1441,6 +1597,10 @@ private:
         mVsyncThread = std::thread([this]() {
             const int64_t period = mDrm->vsyncPeriodNs();
             while (mVsyncThreadRunning) {
+                if (mDrm->isDisplayOff()) {
+                    usleep(50000);
+                    continue;
+                }
                 struct timespec ts{};
                 clock_gettime(CLOCK_MONOTONIC, &ts);
                 int64_t now = static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
@@ -1524,11 +1684,12 @@ public:
                 cpu_fb = c->usingCpuFallback();
             }
         }
-        char buf[320];
+        char buf[352];
         std::snprintf(buf, sizeof(buf),
                       "oww251-composer-drm: %ux%u @ %d ns (Exynos W1000 /dev/dri/card0, fd=%d, "
-                      "frames=%llu, failed=%llu, stride=%u, path=%s)\n",
+                      "power=%s, frames=%llu, failed=%llu, stride=%u, path=%s)\n",
                       mDrm->width(), mDrm->height(), mDrm->vsyncPeriodNs(), mDrm->fd(),
+                      mDrm->isDisplayOff() ? "off" : "on",
                       static_cast<unsigned long long>(ok_frames),
                       static_cast<unsigned long long>(fail_frames),
                       stride, cpu_fb ? "cpu-dumb" : "prime-zc");
@@ -1770,6 +1931,29 @@ static int runFmqProtocolSelfTest(const std::shared_ptr<DrmDisplay>& drm) {
                      resp3_pov ? 1 : 0, resp3_changed ? 1 : 0);
         return 1;
     }
+
+    /* Step 3: Verify setPowerMode(OFF -> DOZE -> ON) transitions update drm->isDisplayOff() */
+    if (drm->isDisplayOff()) {
+        std::fprintf(stderr, "[FAIL] initial isDisplayOff() expected false\n");
+        return 1;
+    }
+    if (client->setPowerMode(kPrimaryDisplay, IComposerClient::PowerMode::OFF) != Error::NONE ||
+        !drm->isDisplayOff()) {
+        std::fprintf(stderr, "[FAIL] setPowerMode(OFF) did not set isDisplayOff=true\n");
+        return 1;
+    }
+    if (client->setPowerMode(kPrimaryDisplay, IComposerClient::PowerMode::DOZE) != Error::NONE ||
+        drm->isDisplayOff()) {
+        std::fprintf(stderr, "[FAIL] setPowerMode(DOZE) did not clear isDisplayOff\n");
+        return 1;
+    }
+    if (client->setPowerMode(kPrimaryDisplay, IComposerClient::PowerMode::OFF) != Error::NONE ||
+        !drm->isDisplayOff() ||
+        client->setPowerMode(kPrimaryDisplay, IComposerClient::PowerMode::ON) != Error::NONE ||
+        drm->isDisplayOff()) {
+        std::fprintf(stderr, "[FAIL] setPowerMode(OFF->ON) round-trip failed\n");
+        return 1;
+    }
     return 0;
 }
 
@@ -1787,7 +1971,7 @@ int main(int argc, char** argv) {
         }
         sp<IComposer> svc = new ComposerDrmService(drm);
         std::printf("[PASS] oww251 composer@2.1 DRM/KMS bridge instantiated (%p, %ux%u @ %d ns, "
-                    "Gralloc4 PLANE_LAYOUTS stride=2048 + FMQ outQueueChanged/PRESENT_OR_VALIDATE_DISPLAY OK)\n",
+                    "Gralloc4 PLANE_LAYOUTS stride=2048 + FMQ + DRM PowerMode OFF/DOZE/ON OK)\n",
                     svc.get(), drm->width(), drm->height(), drm->vsyncPeriodNs());
         return 0;
     }
