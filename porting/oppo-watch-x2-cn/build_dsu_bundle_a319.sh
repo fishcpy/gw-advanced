@@ -212,9 +212,9 @@ echo "[PASS] Staged WatchBackKey.apk (sha256=${GOT_BACK_SHA:0:16}...)"
 # Stage standalone WatchBezelTune.apk ("表圈调节" Wear companion app; built from pure source)
 if [ -z "$WATCH_BEZEL_APK" ]; then
     for cand in \
-        "${TOOLS_STAGE_DIR}/WatchBezelTune.apk" \
         "${WORK_DIR}/../tools_apks/WatchBezelTune.apk" \
-        "${WORK_DIR}/../../tools_apks/WatchBezelTune.apk"; do
+        "${WORK_DIR}/../../tools_apks/WatchBezelTune.apk" \
+        "${TOOLS_STAGE_DIR}/WatchBezelTune.apk"; do
         if [ -f "$cand" ]; then
             WATCH_BEZEL_APK="$cand"
             break
@@ -232,6 +232,39 @@ elif [ "$(readlink -f "$WATCH_BEZEL_APK")" != "$(readlink -f "${TOOLS_STAGE_DIR}
 fi
 GOT_BEZEL_SHA="$(sha256sum "${TOOLS_STAGE_DIR}/WatchBezelTune.apk" | awk '{print $1}')"
 echo "[PASS] Staged WatchBezelTune.apk (sha256=${GOT_BEZEL_SHA:0:16}...)"
+
+# Pre-extract ARM32 JNI .so libs from reserve health APKs (HeyEcg, HeyHealthAssessment,
+# HeyResearch, HeyStress) into /system/reserve/<App>/lib/arm/ so gw_seed_reserve.sh
+# mirrors them into /data/app/<App>/lib/arm/ (prevents UnsatisfiedLinkError crash on open).
+RESERVE_LIBS_DIR="${BRIDGES_DIR}/reserve_libs"
+mkdir -p "$RESERVE_LIBS_DIR"
+python3 - "$SYS_SRC" "$RESERVE_LIBS_DIR" <<'PY'
+import os, subprocess, sys, tempfile, zipfile
+sys_img, out_root = sys.argv[1:3]
+targets = {
+    "HeyEcg": ["libecglib.so", "libecgprocess.so"],
+    "HeyHealthAssessment": ["libopluslog.so"],
+    "HeyResearch": ["libbpLib.so", "libecglib.so", "libpwvLib.so", "libpwvOfflineLib.so", "libsqlcipher.so"],
+    "HeyStress": ["libgdx.so", "libgdx-box2d.so"],
+}
+with tempfile.TemporaryDirectory() as td:
+    total = 0
+    for app, want in targets.items():
+        apk_tmp = os.path.join(td, f"{app}.apk")
+        subprocess.run(["debugfs", "-R", f"dump system/reserve/{app}/{app}.apk {apk_tmp}", sys_img],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        out_dir = os.path.join(out_root, app, "lib", "arm")
+        os.makedirs(out_dir, exist_ok=True)
+        with zipfile.ZipFile(apk_tmp, "r") as zf:
+            for so in want:
+                data = zf.read(f"lib/armeabi-v7a/{so}")
+                dst = os.path.join(out_dir, so)
+                with open(dst, "wb") as fp:
+                    fp.write(data)
+                os.chmod(dst, 0o755)
+                total += 1
+    print(f"[PASS] Extracted {total} reserve ARM32 JNI .so libs for {list(targets.keys())}")
+PY
 
 echo "========================================================================"
 echo "STEP 2/6: Focused checks (xmllint + composer/sensors/dcc/bezel QEMU --self-test)"
@@ -521,9 +554,9 @@ fi
     cat > MANIFEST.env <<EOF
 DONOR=oppo-watch-x2-cn-oww251-11-a.319
 TARGET=sm-l705f-l705fxxs3bzf4
-VERSION=oww251-a319-stage2-v0.3.7
-MILESTONE=STAGE2_COLOROS17_A319_BTSTABILITY_DOZEKEEPALIVE_CONNSYNC_HOMEKEY_SAMSUNG_BEZEL_V2_SPO2_ECG_HRV_60SCHECKUP_ZEROWIPE
-STATUS=STAGE2_A319_V037_VERIFIED
+VERSION=oww251-a319-stage2-v0.3.8
+MILESTONE=STAGE2_COLOROS17_A319_TRUESCREENOFF_UEVENTCHARGE_BZF4CURRENT_TOUCH_ARBITER_HR_ECG_60S_HEALTHSYNC_ESIM_ZEROWIPE
+STATUS=STAGE2_A319_V038_VERIFIED
 FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-fec2-rsa4096
 SYSTEM_BYTES=$(stat -c%s system.img)
 SYSTEM_EXT_BYTES=$(stat -c%s system_ext.img)

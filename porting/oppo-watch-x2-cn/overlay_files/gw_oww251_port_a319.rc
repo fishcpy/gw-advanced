@@ -151,9 +151,9 @@ on early-init
     setprop sys.use_memfd true
     # Restore donor OWW251 vendor/build.prop OAF flag (HeySetupWizard / HeyAccessory pairing)
     setprop persist.sys.oaf.support true
-    setprop persist.sys.oaflog.enable true
-    setprop persist.sys.assert.panic true
-    setprop persist.sys.assert.enable true
+    setprop persist.sys.oaflog.enable false
+    setprop persist.sys.assert.panic false
+    setprop persist.sys.assert.enable false
 
 on fs
     chmod 0666 /dev/dri/card0
@@ -170,9 +170,9 @@ on post-fs-data
     setprop persist.debug.wfd.enable 0
     # Restore donor OWW251 vendor/build.prop OAF flag (prevents 10s OLinkConnectService FGS crash loop)
     setprop persist.sys.oaf.support true
-    setprop persist.sys.oaflog.enable true
-    setprop persist.sys.assert.panic true
-    setprop persist.sys.assert.enable true
+    setprop persist.sys.oaflog.enable false
+    setprop persist.sys.assert.panic false
+    setprop persist.sys.assert.enable false
     setprop sys.build.display.id OWW251_11_A.319
 
     # Ensure vendor Wi-Fi supplicant & gatekeeper runtime dirs exist cleanly
@@ -215,9 +215,9 @@ on boot
     setprop persist.bluetooth.bluetooth_audio_hal.disabled true
     setprop persist.debug.wfd.enable 0
     setprop persist.sys.oaf.support true
-    setprop persist.sys.oaflog.enable true
-    setprop persist.sys.assert.panic true
-    setprop persist.sys.assert.enable true
+    setprop persist.sys.oaflog.enable false
+    setprop persist.sys.assert.panic false
+    setprop persist.sys.assert.enable false
     setprop sys.build.display.id OWW251_11_A.319
 
     # Ensure TCP 5555 ADB is active during boot

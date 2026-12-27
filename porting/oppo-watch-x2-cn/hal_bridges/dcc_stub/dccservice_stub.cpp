@@ -1157,12 +1157,21 @@ bool mapMcuMsgToOafBridge(int32_t msgId, size_t payloadLen, uint8_t* outChannel,
     }
 }
 
+// BEGIN GW_A319_HOST_TESTABLE_TRANSPORT
+static bool validOafPayload(const uint8_t* payload, size_t payloadLen, size_t cap) {
+    // A nonzero length without backing bytes must not be transmitted as
+    // zero-filled data; the wire length is an unsigned 16-bit field.
+    return payloadLen <= cap && payloadLen <= 0xffffu &&
+           (payloadLen == 0u || payload != nullptr);
+}
+// END GW_A319_HOST_TESTABLE_TRANSPORT
+
 ssize_t forwardDmPayloadToOafBridge(int32_t msgId, uint8_t cmdId,
                                     const uint8_t* payload, size_t payloadLen,
                                     const char* sockNameOverride = nullptr,
                                     uint8_t channel = kOafBridgeChanDm) {
-    if (payloadLen > kOafDmBridgeMaxPayload) {
-        ALOGW("MCU OAF bridge msgId=%d ch=%u cmd=%u payload=%zu exceeds bridge cap (%zu); dropping",
+    if (!validOafPayload(payload, payloadLen, kOafDmBridgeMaxPayload)) {
+        ALOGW("MCU OAF bridge msgId=%d ch=%u cmd=%u payload=%zu invalid (cap %zu); dropping",
               msgId, static_cast<unsigned>(channel), static_cast<unsigned>(cmdId),
               payloadLen, kOafDmBridgeMaxPayload);
         return -1;
@@ -1205,6 +1214,9 @@ ssize_t forwardDmPayloadToOafBridge(int32_t msgId, uint8_t cmdId,
         ALOGW("MCU OAF bridge sendto(@%s, msgId=%d, ch=%s, cmd=%u, len=%zu) failed errno=%d",
               sockName, msgId, oafBridgeChannelName(channel),
               static_cast<unsigned>(cmdId), payloadLen, savedErr);
+    } else if (static_cast<size_t>(rc) != pkt.size()) {
+        ALOGW("MCU OAF datagram incomplete; delivery not confirmed");
+        return -1;
     } else {
         ALOGI("Forwarded MCU msgId=%d -> OAF %s cmd=%u (len=%zu, sent=%zd)",
               msgId, oafBridgeChannelName(channel), static_cast<unsigned>(cmdId), payloadLen, rc);
@@ -1744,6 +1756,12 @@ public:
                                 scheduleDynamicResponseAsync(msgId, resp->respMsgId, std::move(buf),
                                                              kDefaultResponseDelayMs);
                             } else {
+                                if (resp->payload == kHealthEmptyDoneProto) {
+                                    static std::atomic<bool> historyWarned{false};
+                                    if (!historyWarned.exchange(true)) {
+                                        ALOGW("Health history source unavailable; empty completion is not successful data sync");
+                                    }
+                                }
                                 scheduleResponseAsync(msgId, resp->respMsgId, resp->payload, resp->payloadLen,
                                                       kDefaultResponseDelayMs);
                             }
@@ -2045,6 +2063,35 @@ public:
         switch (sensorType) {
             case kSensorTypeLowLatencyOffbody: {
                 const uint32_t newState = (v0 >= 0.5f) ? 1u : 0u;  // 1=ON-WRIST, 0=OFF-WRIST
+                if (newState == 0u && mRuntimeHelpersEnabled.load(std::memory_order_acquire)) {
+                    // Samsung CHUB Offbody sensor emits a <1ms transient 0->1 glitch on activation.
+                    // Debounce OFF-WRIST by 1800ms before notifying framework/HeartRate UI.
+                    const uint32_t epoch = mOffbodyDebounceEpoch.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+                    android::wp<DccStubService> weakSelf(this);
+                    std::thread([weakSelf, epoch]() {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1800));
+                        android::sp<DccStubService> self = weakSelf.promote();
+                        if (!self) return;
+                        if (self->mOffbodyDebounceEpoch.load(std::memory_order_acquire) != epoch) return;
+                        bool pushOff = false;
+                        {
+                            std::lock_guard<std::mutex> lk(self->mSensorLock);
+                            if (!self->mHasOffbody || self->mOnWristState != 0u) {
+                                self->mHasOffbody = true;
+                                self->mOnWristState = 0u;
+                                pushOff = true;
+                            }
+                        }
+                        if (pushOff) {
+                            ALOGI("SensorHubBridge: Offbody confirmed OFF-WRIST after 1800ms debounce; pushing MCU %d",
+                                  kMcuMsgOwStatusResp);
+                            self->scheduleDynamicResponseAsync(kMcuMsgOwStatusReq, kMcuMsgOwStatusResp,
+                                                               encodeSimpleStatusProto(0u), 0);
+                        }
+                    }).detach();
+                    break;
+                }
+                mOffbodyDebounceEpoch.fetch_add(1u, std::memory_order_acq_rel);
                 bool changed = false;
                 {
                     std::lock_guard<std::mutex> lk(mSensorLock);
@@ -2124,6 +2171,11 @@ public:
                         rtHr = ubpm;
                         rtAcc = (accuracy > 0) ? static_cast<uint32_t>(accuracy) : 3u;
                         rtState = 0u;  // 0 = normal valid HR (MeasureViewModel checks 40..220)
+                        if (nowSec > 1000000000u &&
+                            (mHrHistory.empty() || nowSec >= mHrHistory.back().tsSec + 60u)) {
+                            if (mHrHistory.size() >= kMaxHealthHistory) mHrHistory.pop_front();
+                            mHrHistory.push_back(HrHistoryItem{nowSec, ubpm, rtAcc});
+                        }
                         if (mHrOneShotPending) {
                             mHrOneShotPending = false;
                             mSensorConfigDirty = true;
@@ -2135,7 +2187,10 @@ public:
                     } else if (noContact) {
                         rtHr = 0u;
                         rtAcc = 0u;
-                        rtState = 1u;  // 1 = off-wrist / no contact
+                        // During initial 4s PPG green-LED warmup while worn, treat transient NO_CONTACT as measuring (2).
+                        const bool inWarmup =
+                            (mOnWristState == 1u && mHrMeasureStartMs > 0 && (nowMs - mHrMeasureStartMs) < 4000LL);
+                        rtState = inWarmup ? 2u : 1u;
                     } else {
                         rtHr = 0u;
                         rtAcc = 0u;
@@ -2240,7 +2295,17 @@ public:
                     const uint32_t dailySteps = static_cast<uint32_t>(
                         std::min<uint64_t>(totalSteps - mStepBaseCount, 999999ULL));
                     if (dailySteps != mDailySteps) {
+                        const uint32_t deltaSteps = (dailySteps > mDailySteps) ? (dailySteps - mDailySteps) : 0u;
                         mDailySteps = dailySteps;
+                        if (deltaSteps > 0u && nowSec > 1000000000u) {
+                            const uint32_t minBucket = (nowSec / 60u) * 60u;
+                            if (!mStepHistory.empty() && mStepHistory.back().tsSec == minBucket) {
+                                mStepHistory.back().steps += deltaSteps;
+                            } else {
+                                if (mStepHistory.size() >= kMaxHealthHistory) mStepHistory.pop_front();
+                                mStepHistory.push_back(StepHistoryItem{minBucket, deltaSteps});
+                            }
+                        }
                         if (nowMs - mLastStepPushMs >= kStepPushMinIntervalMs) {
                             mLastStepPushMs = nowMs;
                             shouldPush = true;
@@ -2350,6 +2415,11 @@ public:
                         mMaxSpo2Pct = p.spo2Pct;
                         mMaxSpo2Ts = nowSec;
                     }
+                    if (nowSec > 1000000000u &&
+                        (mSpo2History.empty() || nowSec >= mSpo2History.back().tsSec + 60u)) {
+                        if (mSpo2History.size() >= kMaxHealthHistory) mSpo2History.pop_front();
+                        mSpo2History.push_back(Spo2HistoryItem{nowSec, p.spo2Pct});
+                    }
                     mSpo2GotResult = true;
                 }
             }
@@ -2389,6 +2459,11 @@ public:
                 }
                 stress = mLatestStressScore;
                 level = stressScoreToOppoLevel(stress);
+                if (nowSec > 1000000000u && hrvMs > 0u &&
+                    (mHrvHistory.empty() || nowSec >= mHrvHistory.back().tsSec + 60u)) {
+                    if (mHrvHistory.size() >= kMaxHealthHistory) mHrvHistory.pop_front();
+                    mHrvHistory.push_back(HrvHistoryItem{nowSec, hrvMs, stress, level});
+                }
                 mHrvGotResult = true;
             }
             ALOGI("SensorHubBridge: real HRV sdnn=%u rmssd=%u pnn50=%u -> hrv=%ums stress=%u lvl=%u hr=%u",
@@ -2415,6 +2490,11 @@ public:
                 mLatestStressMonoMs = nowMs;
                 hrvMs = mLatestHrvMs;
                 hrBpm = mLatestHrBpm;
+                if (nowSec > 1000000000u &&
+                    (mHrvHistory.empty() || nowSec >= mHrvHistory.back().tsSec + 60u)) {
+                    if (mHrvHistory.size() >= kMaxHealthHistory) mHrvHistory.pop_front();
+                    mHrvHistory.push_back(HrvHistoryItem{nowSec, hrvMs, score, level});
+                }
                 mHrvGotResult = true;
             }
             ALOGI("SensorHubBridge: real StressSensor score=%u lvl=%u (hrv=%ums hr=%u)",
@@ -2433,6 +2513,124 @@ public:
         const uint32_t nowSec = wallClockSec();
 
         switch (msgId) {
+            case 2305: {  // 9:1->2 HeartRateDetailFetcher -> HeartRate$HeartRatePacket
+                uint64_t reqStart = 0u;
+                (void)pbFindVarintField(payload.data(), payload.size(), 1u, &reqStart);
+                std::vector<uint8_t> pkt;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    std::vector<HrHistoryItem> items;
+                    for (const auto& h : mHrHistory) {
+                        if (h.tsSec >= reqStart) items.push_back(h);
+                    }
+                    pbAppendUInt32(&pkt, 1u, 0u, true);  // hasMore = false
+                    if (!items.empty()) {
+                        const uint32_t baseMin = (items.front().tsSec / 60u) * 60u;
+                        pbAppendUInt32(&pkt, 2u, baseMin, true);              // startTime
+                        pbAppendUInt32(&pkt, 3u, items.back().tsSec, true);   // endTime
+                        for (const auto& it : items) {
+                            std::vector<uint8_t> sub;
+                            const uint32_t offMin = (it.tsSec >= baseMin) ? ((it.tsSec - baseMin) / 60u) : 0u;
+                            pbAppendUInt32(&sub, 1u, offMin, true);   // offset
+                            pbAppendUInt32(&sub, 2u, it.bpm, true);   // value
+                            pbAppendUInt32(&sub, 3u, it.conf, true);  // confidence
+                            pbAppendUInt32(&sub, 4u, 0u, true);       // type
+                            pbAppendBytes(&pkt, 4u, sub);             // data
+                        }
+                    }
+                }
+                scheduleDynamicResponseAsync(msgId, 2306, std::move(pkt), kDefaultResponseDelayMs);
+                return true;
+            }
+            case 1537: {  // 6:1->2 DailySpO2DetailFetcher -> SpO2$SpO2Packet
+                uint64_t reqStart = 0u;
+                (void)pbFindVarintField(payload.data(), payload.size(), 1u, &reqStart);
+                std::vector<uint8_t> pkt;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    std::vector<Spo2HistoryItem> items;
+                    for (const auto& s : mSpo2History) {
+                        if (s.tsSec >= reqStart) items.push_back(s);
+                    }
+                    pbAppendUInt32(&pkt, 1u, 0u, true);
+                    if (!items.empty()) {
+                        const uint32_t baseMin = (items.front().tsSec / 60u) * 60u;
+                        pbAppendUInt32(&pkt, 2u, baseMin, true);
+                        pbAppendUInt32(&pkt, 3u, items.back().tsSec, true);
+                        for (const auto& it : items) {
+                            std::vector<uint8_t> sub;
+                            const uint32_t offMin = (it.tsSec >= baseMin) ? ((it.tsSec - baseMin) / 60u) : 0u;
+                            pbAppendUInt32(&sub, 1u, offMin, true);  // minOffset
+                            pbAppendUInt32(&sub, 2u, 0u, true);      // typeOffset
+                            pbAppendUInt32(&sub, 3u, it.pct, true);  // spo2
+                            pbAppendBytes(&pkt, 4u, sub);
+                        }
+                    }
+                }
+                scheduleDynamicResponseAsync(msgId, 1538, std::move(pkt), kDefaultResponseDelayMs);
+                return true;
+            }
+            case 1793: {  // 7:1->2 ActivityDetailFetcher -> Daily$ActivityPacket
+                uint64_t reqStart = 0u;
+                (void)pbFindVarintField(payload.data(), payload.size(), 1u, &reqStart);
+                std::vector<uint8_t> pkt;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    std::vector<StepHistoryItem> items;
+                    for (const auto& s : mStepHistory) {
+                        if (s.tsSec >= reqStart) items.push_back(s);
+                    }
+                    pbAppendUInt32(&pkt, 1u, 0u, true);
+                    if (!items.empty()) {
+                        const uint32_t baseMin = items.front().tsSec;
+                        pbAppendUInt32(&pkt, 2u, baseMin, true);
+                        pbAppendUInt32(&pkt, 3u, items.back().tsSec + 60u, true);
+                        for (const auto& it : items) {
+                            std::vector<uint8_t> sub;
+                            const uint32_t offMin = (it.tsSec >= baseMin) ? ((it.tsSec - baseMin) / 60u) : 0u;
+                            const uint32_t cal = (it.steps * 40u) / 1000u;     // ~0.04 kcal/step
+                            const uint32_t dist = (it.steps * 72u) / 100u;     // ~0.72 m/step
+                            pbAppendUInt32(&sub, 1u, offMin, true);    // offset
+                            pbAppendUInt32(&sub, 2u, cal, true);       // minCalorie
+                            pbAppendUInt32(&sub, 3u, dist, true);      // minDistance
+                            pbAppendUInt32(&sub, 7u, it.steps, true);  // minStep
+                            pbAppendBytes(&pkt, 4u, sub);
+                        }
+                    }
+                }
+                scheduleDynamicResponseAsync(msgId, 1794, std::move(pkt), kDefaultResponseDelayMs);
+                return true;
+            }
+            case 1281: {  // 5:1->2 HrvDetailFetcher -> Stress$HrvDetailPacket
+                uint64_t reqStart = 0u;
+                (void)pbFindVarintField(payload.data(), payload.size(), 1u, &reqStart);
+                std::vector<uint8_t> pkt;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    std::vector<HrvHistoryItem> items;
+                    for (const auto& h : mHrvHistory) {
+                        if (h.tsSec >= reqStart) items.push_back(h);
+                    }
+                    pbAppendUInt32(&pkt, 1u, 0u, true);
+                    if (!items.empty()) {
+                        const uint32_t baseMin = (items.front().tsSec / 60u) * 60u;
+                        pbAppendUInt32(&pkt, 2u, baseMin, true);
+                        pbAppendUInt32(&pkt, 3u, items.back().tsSec, true);
+                        for (const auto& it : items) {
+                            std::vector<uint8_t> sub;
+                            const uint32_t offMin = (it.tsSec >= baseMin) ? ((it.tsSec - baseMin) / 60u) : 0u;
+                            pbAppendUInt32(&sub, 1u, offMin, true);       // minOffset
+                            pbAppendUInt32(&sub, 2u, 0u, true);           // type
+                            pbAppendUInt32(&sub, 3u, it.hrvMs, true);     // hrv
+                            pbAppendUInt32(&sub, 4u, it.stress, true);    // stressValue
+                            pbAppendUInt32(&sub, 5u, it.level, true);     // stressState
+                            pbAppendBytes(&pkt, 4u, sub);
+                        }
+                    }
+                }
+                scheduleDynamicResponseAsync(msgId, 1282, std::move(pkt), kDefaultResponseDelayMs);
+                return true;
+            }
             case kMcuMsgOwSwitchReq: {  // 406 -> 405
                 scheduleDynamicResponseAsync(msgId, kMcuMsgOwSwitchResp,
                                              encodeSimpleStatusProto(1u), kDefaultResponseDelayMs);
@@ -2587,9 +2785,14 @@ public:
                 const bool enable = (enableVal != 0u);
                 uint32_t cachedBpm = 0u;
                 bool hasFreshBpm = false;
+                bool pushOnWrist = false;
                 {
                     std::lock_guard<std::mutex> lk(mSensorLock);
                     mHrMeasureActive = enable;
+                    if (enable) {
+                        mHrMeasureStartMs = nowMs;
+                        pushOnWrist = (mOnWristState == 1u);
+                    }
                     mHrMeasureDeadlineMs = enable ? (nowMs + kHrMeasureMaxDurationMs) : 0;
                     mSensorConfigDirty = true;
                     if (enable && mLatestHrBpm >= 40u && mLatestHrBpm <= 220u &&
@@ -2601,6 +2804,10 @@ public:
                 ALOGI("SensorHubBridge: HeartRate realtime measure -> %s", enable ? "START" : "STOP");
                 wakeSensorLooper();
                 if (enable) {
+                    if (pushOnWrist) {
+                        scheduleDynamicResponseAsync(kMcuMsgOwStatusReq, kMcuMsgOwStatusResp,
+                                                     encodeSimpleStatusProto(1u), 0);
+                    }
                     // Emit immediate state=2 ("measuring") or fresh BPM so UI transitions smoothly.
                     auto resp = hasFreshBpm
                         ? encodeHeartRateRealtimeProto(cachedBpm, 3u, 0u)
@@ -3446,11 +3653,34 @@ private:
     bool mSensorConfigDirty = false;
     bool mHasOffbody = false;
     uint32_t mOnWristState = 1u;  // Default ON-WRIST until Offbody sensor reports actual state
+    std::atomic<uint32_t> mOffbodyDebounceEpoch{0u};
     bool mLiftWristEnabled = true;
     int64_t mLastLiftWakeMs = 0;
     int64_t mLastDropWristMs = 0;
 
+    static constexpr size_t kMaxHealthHistory = 128u;
+    struct HrHistoryItem {
+        uint32_t tsSec = 0u;
+        uint32_t bpm = 0u;
+        uint32_t conf = 3u;
+    };
+    struct Spo2HistoryItem {
+        uint32_t tsSec = 0u;
+        uint32_t pct = 0u;
+    };
+    struct StepHistoryItem {
+        uint32_t tsSec = 0u;
+        uint32_t steps = 0u;
+    };
+    struct HrvHistoryItem {
+        uint32_t tsSec = 0u;
+        uint32_t hrvMs = 0u;
+        uint32_t stress = 0u;
+        uint32_t level = 0u;
+    };
+
     bool mHrMeasureActive = false;
+    int64_t mHrMeasureStartMs = 0;
     int64_t mHrMeasureDeadlineMs = 0;
     bool mHrOneShotPending = false;
     int64_t mHrOneShotDeadlineMs = 0;
@@ -3461,6 +3691,10 @@ private:
     uint32_t mMinHrTs = 0u;
     uint32_t mMaxHrBpm = 0u;
     uint32_t mMaxHrTs = 0u;
+    std::deque<HrHistoryItem> mHrHistory;
+    std::deque<Spo2HistoryItem> mSpo2History;
+    std::deque<StepHistoryItem> mStepHistory;
+    std::deque<HrvHistoryItem> mHrvHistory;
 
     // On-demand SpO2 / HRV / Stress / 60s Assessment state
     bool mSpo2MeasureActive = false;
@@ -4034,9 +4268,11 @@ int runSelfTest() {
         auto evs = listener->snapshot();
         for (int32_t reqId : kDetailReqs) {
             bool found = false;
+            const bool expectPopulated = (reqId == 1793 || reqId == 2305);
             for (size_t i = baseCount; i < evs.size(); ++i) {
-                if (evs[i].msgType == reqId + 1 &&
-                    evs[i].bytes == std::vector<uint8_t>({0x08, 0x00})) {
+                if (evs[i].msgType == reqId + 1 && evs[i].bytes.size() >= 2u &&
+                    evs[i].bytes[0] == 0x08 && evs[i].bytes[1] == 0x00 &&
+                    (expectPopulated ? (evs[i].bytes.size() > 2u) : (evs[i].bytes.size() == 2u))) {
                     found = true;
                     break;
                 }

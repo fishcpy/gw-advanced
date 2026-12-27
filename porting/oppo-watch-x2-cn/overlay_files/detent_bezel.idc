@@ -5,5 +5,5 @@
 # consumes SOURCE_ROTARY_ENCODER / AXIS_SCROLL directly.
 device.internal = 1
 device.type = rotaryEncoder
-device.res = 3.82
+device.res = 4.774
 device.scalingFactor = -1.0

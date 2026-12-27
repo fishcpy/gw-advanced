@@ -18,10 +18,20 @@
 #include <log/log.h>
 
 #include <atomic>
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <climits>
+#include <cstdlib>
+#include <linux/netlink.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/system_properties.h>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <fcntl.h>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -62,6 +72,203 @@ static int readSysfsInt(const char* path, int fallback) {
     return (end && end != s.c_str()) ? static_cast<int>(v) : fallback;
 }
 
+// BEGIN GW_A319_HOST_TESTABLE_TELEMETRY
+// The running driver build notes, not magnitude or the donor's spoofed system
+// properties, identify the exported current_now ABI. These IDs come from the
+// unmodified L705FXXS3BZF4 sec-battery and s2mpw05-fuelgauge modules.
+static const char kSecBatteryNote[] =
+    "\x04\x00\x00\x00\x14\x00\x00\x00\x03\x00\x00\x00GNU\x00"
+    "\x58\x44\xeb\xce\x10\x93\xac\xc0\x0e\x8a\x6b\x96\x52\x73\x26\x0e\x84\x52\x7a\x53";
+static const char kFuelGaugeNote[] =
+    "\x04\x00\x00\x00\x14\x00\x00\x00\x03\x00\x00\x00GNU\x00"
+    "\xac\xd8\x19\x4b\x08\x25\x0f\xf4\x45\x5e\xe6\xae\x82\x39\x67\xeb\x16\x78\x7e\xae";
+
+static bool isBzf4CurrentProfile(const std::string& model, const std::string& build,
+                                 const std::string& secNote, const std::string& fgNote) {
+    return (model == "SM-L705F" || model == "SM-L705U") &&
+           build == "L705FXXS3BZF4" &&
+           secNote == std::string(kSecBatteryNote, sizeof(kSecBatteryNote) - 1) &&
+           fgNote == std::string(kFuelGaugeNote, sizeof(kFuelGaugeNote) - 1);
+}
+
+static bool currentMilliToMicro(const std::string& raw, bool identified, int32_t* out) {
+    if (!identified || raw.empty()) return false;
+    errno = 0;
+    char* end = nullptr;
+    long long v = std::strtoll(raw.c_str(), &end, 10);
+    if (errno == ERANGE || end == raw.c_str() || *end != '\0' ||
+        v < INT32_MIN / 1000 || v > INT32_MAX / 1000) return false;
+    *out = static_cast<int32_t>(v * 1000);
+    return true;
+}
+
+struct DriverNote {
+    std::string bytes;
+    int error = 0;
+};
+enum class CurrentProfileStatus {
+    Identified, IdentityUnavailable, IdentityMismatch, NotesDenied, NotesUnavailable, NotesMismatch
+};
+
+static CurrentProfileStatus classifyCurrentProfile(const std::string& model,
+        const std::string& build, const DriverNote& sec, const DriverNote& fg) {
+    if (model.empty() || build.empty()) return CurrentProfileStatus::IdentityUnavailable;
+    if ((model != "SM-L705F" && model != "SM-L705U") ||
+        build != "L705FXXS3BZF4") return CurrentProfileStatus::IdentityMismatch;
+    if (sec.error == EACCES || sec.error == EPERM || fg.error == EACCES || fg.error == EPERM)
+        return CurrentProfileStatus::NotesDenied;
+    if (sec.error || fg.error) return CurrentProfileStatus::NotesUnavailable;
+    return isBzf4CurrentProfile(model, build, sec.bytes, fg.bytes) ?
+           CurrentProfileStatus::Identified : CurrentProfileStatus::NotesMismatch;
+}
+
+static const char* currentProfileName(CurrentProfileStatus s) {
+    switch (s) {
+        case CurrentProfileStatus::Identified: return "identified-bzf4";
+        case CurrentProfileStatus::IdentityUnavailable: return "vendor-identity-unavailable";
+        case CurrentProfileStatus::IdentityMismatch: return "vendor-identity-mismatch";
+        case CurrentProfileStatus::NotesDenied: return "module-notes-access-denied";
+        case CurrentProfileStatus::NotesUnavailable: return "module-notes-unavailable";
+        case CurrentProfileStatus::NotesMismatch: return "module-notes-mismatch";
+    }
+    return "unknown";
+}
+
+// Accept only well-formed kernel power_supply messages for the existing nodes.
+// Polling remains the fallback when messages are absent or unavailable.
+static bool isPowerSupplyUevent(const char* data, size_t len) {
+    bool change = false, subsystem = false, name = false;
+    if (!len || data[len - 1] != '\0') return false;
+    for (size_t off = 0; off < len;) {
+        const size_t n = std::strlen(data + off);
+        const std::string field(data + off, n);
+        if (field == "ACTION=change" || field == "ACTION=add" || field == "ACTION=remove")
+            change = true;
+        if (field == "SUBSYSTEM=power_supply") subsystem = true;
+        if (field == "POWER_SUPPLY_NAME=battery" ||
+            field == "POWER_SUPPLY_NAME=ac" || field == "POWER_SUPPLY_NAME=usb" ||
+            field == "POWER_SUPPLY_NAME=wireless" || field == "POWER_SUPPLY_NAME=wpc")
+            name = true;
+        off += n + 1;
+    }
+    return change && subsystem && name;
+}
+
+struct HealthUpdateSchedule {
+    static constexpr int kFallbackMs = 15000;
+    static constexpr int kMinimumMs = 250;
+    int64_t last;
+    int64_t pending = -1;
+    explicit HealthUpdateSchedule(int64_t now) : last(now) {}
+    void event(int64_t now) {
+        // Never postpone an already-scheduled update during a burst.
+        if (pending < 0) pending = std::max(now, last + kMinimumMs);
+    }
+    int timeoutMs(int64_t now) const {
+        int64_t next = last + kFallbackMs;
+        if (pending >= 0) next = std::min(next, pending);
+        return static_cast<int>(std::max<int64_t>(0, next - now));
+    }
+    void updated(int64_t now) { last = now; pending = -1; }
+};
+// END GW_A319_HOST_TESTABLE_TELEMETRY
+
+static std::string readStockProperty(const char* key) {
+    char value[PROP_VALUE_MAX] = {};
+    int len = __system_property_get(key, value);
+    return len > 0 ? std::string(value, static_cast<size_t>(len)) : std::string();
+}
+
+static DriverNote readBuildNote(const char* path) {
+    // Normal read-only access; permission denials are not bypassed.
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return {{}, errno};
+    char bytes[37] = {};
+    size_t total = 0;
+    int error = 0;
+    while (total < sizeof(bytes)) {
+        const ssize_t n = read(fd, bytes + total, sizeof(bytes) - total);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) { error = errno; break; }
+        if (n == 0) break;
+        total += static_cast<size_t>(n);
+    }
+    close(fd);
+    if (error) return {{}, error};
+    if (total != 36) return {{}, EINVAL};
+    return {std::string(bytes, 36), 0};
+}
+
+static CurrentProfileStatus readCurrentProfile() {
+    const std::string model = readStockProperty("ro.product.vendor.model");
+    const std::string build = readStockProperty("ro.vendor.build.version.incremental");
+    if (model.empty() || build.empty() ||
+        (model != "SM-L705F" && model != "SM-L705U") || build != "L705FXXS3BZF4")
+        return classifyCurrentProfile(model, build, {}, {});
+    return classifyCurrentProfile(model, build,
+        readBuildNote("/sys/module/sec_battery/notes/.note.gnu.build-id"),
+        readBuildNote("/sys/module/s2mpw05_fuelgauge/notes/.note.gnu.build-id"));
+}
+
+static bool readIdentifiedCurrent(CurrentProfileStatus profile, bool average, int32_t* current) {
+    // Both current_now and current_avg are exported as mA by the proven
+    // BZF4 sec-battery driver. Do not substitute instantaneous for average.
+    std::string raw;
+    const bool identified = profile == CurrentProfileStatus::Identified;
+    const char* path = average ? "/sys/class/power_supply/battery/current_avg" :
+                                 "/sys/class/power_supply/battery/current_now";
+    const bool valid = identified && readSysfsString(path, &raw) &&
+                       currentMilliToMicro(raw, true, current);
+    // No raw values, build notes, or identifiers in capability diagnostics.
+    static std::atomic<int> priorNow{-1}, priorAvg{-1};
+    std::atomic<int>& prior = average ? priorAvg : priorNow;
+    const int state = valid ? 0 : 1 + static_cast<int>(profile);
+    if (prior.exchange(state) != state) {
+        ALOGI("battery current telemetry %s metric=%s reason=%s",
+              valid ? "identified-bzf4" : "unavailable", average ? "avg" : "now",
+              identified && !valid ? "metric-unreadable-or-invalid" : currentProfileName(profile));
+    }
+    return valid;
+}
+
+static int64_t steadyMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static int openPowerSupplyUevents() {
+    int fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK,
+                    NETLINK_KOBJECT_UEVENT);
+    if (fd < 0) return -1;
+    sockaddr_nl addr{};
+    addr.nl_family = AF_NETLINK;
+    addr.nl_groups = 1;
+    if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        const int savedErrno = errno;
+        close(fd);
+        errno = savedErrno;
+        return -1;
+    }
+    return fd;
+}
+
+static bool drainPowerSupplyUevents(int fd) {
+    bool changed = false;
+    // Bound work per wake; always recheck fallback deadline.
+    for (int i = 0; i < 16; ++i) {
+        char data[4096];
+        sockaddr_nl src{};
+        socklen_t size = sizeof(src);
+        ssize_t n = recvfrom(fd, data, sizeof(data), MSG_TRUNC,
+                             reinterpret_cast<sockaddr*>(&src), &size);
+        if (n < 0) break;
+        if (n > 0 && n <= static_cast<ssize_t>(sizeof(data)) && size == sizeof(src) &&
+            src.nl_family == AF_NETLINK && src.nl_pid == 0 &&
+            isPowerSupplyUevent(data, static_cast<size_t>(n))) changed = true;
+    }
+    return changed;
+}
+
 static BatteryStatus parseBatteryStatus(const std::string& s) {
     if (s == "Charging") return BatteryStatus::CHARGING;
     if (s == "Discharging") return BatteryStatus::DISCHARGING;
@@ -78,6 +285,7 @@ static HealthInfo readHealthInfoFromSysfs() {
     int usb_online = readSysfsInt("/sys/class/power_supply/usb/online", 0);
     int wireless_online = readSysfsInt("/sys/class/power_supply/wireless/online", 0);
     int wpc_online = readSysfsInt("/sys/class/power_supply/wpc/online", 0);
+    int wc_status = readSysfsInt("/sys/class/power_supply/battery/wc_status", 0);
 
     std::string status_str;
     readSysfsString("/sys/class/power_supply/battery/status", &status_str);
@@ -86,15 +294,24 @@ static HealthInfo readHealthInfoFromSysfs() {
     int cap = readSysfsInt("/sys/class/power_supply/battery/capacity", 85);
     int temp = readSysfsInt("/sys/class/power_supply/battery/temp", 320);
     int voltage_uv = readSysfsInt("/sys/class/power_supply/battery/voltage_now", 4150000);
-    int current_ua = readSysfsInt("/sys/class/power_supply/battery/current_now", 0);
+    // Legacy bulk HealthInfo has no per-field Result; 0 is its unavailable
+    // current placeholder. Explicit current getter below reports NOT_SUPPORTED.
+    int32_t current_ua = 0;
+    int32_t average_ua = 0;
+    const auto currentProfile = readCurrentProfile();
+    (void)readIdentifiedCurrent(currentProfile, false, &current_ua);
+    (void)readIdentifiedCurrent(currentProfile, true, &average_ua);
     int charge_counter = readSysfsInt("/sys/class/power_supply/battery/charge_counter", 450000);
 
     legacy.chargerAcOnline = (ac_online != 0);
     legacy.chargerUsbOnline = (usb_online != 0);
-    /* SM-L705F WPC wireless charger reports via wpc/online & wireless/online.
-     * Real-watch probe.txt shows wpc/online=1 even during 100% trickle/Discharging
-     * handshake, while wpc/present stays 1 when off-puck — so rely on online only. */
-    legacy.chargerWirelessOnline = (wireless_online != 0) || (wpc_online != 0);
+    /* SM-L705F WPC driver leaves wpc/online=1 even off-puck when cps4019 bulk-read
+     * fails (-6) and battery/status=Discharging, causing false mPlugType=4 / dock Dream.
+     * Require either wireless/online=1, battery/wc_status!=0, or wpc/online=1 while
+     * battery status is actually CHARGING or FULL. */
+    const bool chargingOrFull = (status == BatteryStatus::CHARGING || status == BatteryStatus::FULL);
+    legacy.chargerWirelessOnline =
+        (wireless_online != 0) || (wc_status != 0) || (wpc_online != 0 && chargingOrFull);
     legacy.maxChargingCurrent = 500000;
     legacy.maxChargingVoltage = 5000000;
     legacy.batteryStatus = status;
@@ -109,7 +326,7 @@ static HealthInfo readHealthInfoFromSysfs() {
     legacy.batteryChargeCounter = charge_counter;
     legacy.batteryTechnology = "Li-ion";
 
-    info.legacy.batteryCurrentAverage = current_ua;
+    info.legacy.batteryCurrentAverage = average_ua;
     info.batteryCapacityLevel = android::hardware::health::V2_1::BatteryCapacityLevel::NORMAL;
     info.batteryChargeTimeToFullNowSeconds = -1;
     info.batteryFullChargeDesignCapacityUah = 590000;
@@ -170,14 +387,16 @@ public:
     }
 
     Return<void> getCurrentNow(getCurrentNow_cb _hidl_cb) override {
-        auto info = readHealthInfoFromSysfs();
-        _hidl_cb(Result::SUCCESS, info.legacy.legacy.batteryCurrent);
+        int32_t current = 0;
+        const bool valid = readIdentifiedCurrent(readCurrentProfile(), false, &current);
+        _hidl_cb(valid ? Result::SUCCESS : Result::NOT_SUPPORTED, current);
         return Void();
     }
 
     Return<void> getCurrentAverage(getCurrentAverage_cb _hidl_cb) override {
-        auto info = readHealthInfoFromSysfs();
-        _hidl_cb(Result::SUCCESS, info.legacy.batteryCurrentAverage);
+        int32_t average = 0;
+        const bool valid = readIdentifiedCurrent(readCurrentProfile(), true, &average);
+        _hidl_cb(valid ? Result::SUCCESS : Result::NOT_SUPPORTED, average);
         return Void();
     }
 
@@ -235,7 +454,7 @@ public:
     }
 
     Return<void> shouldKeepScreenOn(shouldKeepScreenOn_cb _hidl_cb) override {
-        _hidl_cb(Result::SUCCESS, true);
+        _hidl_cb(Result::SUCCESS, false);
         return Void();
     }
 
@@ -263,12 +482,30 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    /* Periodic 15s battery update thread */
+    // Event-triggered update of read-only telemetry, with burst coalescing
+    // and the original 15s fallback. No new permissions/policies are required.
     std::thread poller([service]() {
+        int fd = openPowerSupplyUevents();
+        if (fd >= 0) ALOGI("power_supply notifications: uevent+poll");
+        else ALOGI("power_supply notifications: poll-only errno=%d", errno);
+        HealthUpdateSchedule schedule(steadyMs());
         while (true) {
-            sleep(15);
-            auto r = service->update();
-            (void)r.isOk();
+            struct pollfd pfd{fd, POLLIN, 0};
+            int ret = poll(fd >= 0 ? &pfd : nullptr, fd >= 0 ? 1 : 0,
+                           schedule.timeoutMs(steadyMs()));
+            if (fd >= 0 && ((ret < 0 && errno != EINTR) ||
+                (ret > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))))) {
+                ALOGW("power_supply uevents unavailable; using periodic fallback");
+                close(fd);
+                fd = -1;
+            } else if (ret > 0 && (pfd.revents & POLLIN) && drainPowerSupplyUevents(fd)) {
+                schedule.event(steadyMs());
+            }
+            if (schedule.timeoutMs(steadyMs()) == 0) {
+                auto r = service->update();
+                (void)r.isOk();
+                schedule.updated(steadyMs());
+            }
         }
     });
     poller.detach();

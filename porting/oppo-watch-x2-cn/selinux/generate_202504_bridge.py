@@ -369,12 +369,48 @@ def generate_bridge(
     if "hal_semsensor_service" in all_known_types:
         lines.append("(allow gw_oww251_bridge hal_semsensor_service (service_manager (find)))")
     if "sysfs" in all_known_types:
-        lines.append("(allow gw_oww251_bridge sysfs (file (read open getattr)))")
+        lines.append("(allow gw_oww251_bridge sysfs (file (read write open getattr)))")
         lines.append("(allow gw_oww251_bridge sysfs (dir (search read open getattr)))")
         lines.append("(allow gw_oww251_bridge sysfs (lnk_file (read getattr)))")
+        if "system_suspend" in all_known_types:
+            lines.append("(allow system_suspend sysfs (dir (read open search getattr)))")
+    lines.append("(allow gw_oww251_bridge self (netlink_kobject_uevent_socket (create bind getattr setopt read)))")
+    for sysfs_t in ("sysfs_battery", "sysfs_batteryinfo", "sysfs_power", "sysfs_sec_tsp", "sysfs_sensors"):
+        if sysfs_t in all_known_types:
+            lines.append(f"(allow gw_oww251_bridge {sysfs_t} (dir (search read open getattr)))")
+            lines.append(f"(allow gw_oww251_bridge {sysfs_t} (file (read write open getattr)))")
+            lines.append(f"(allow gw_oww251_bridge {sysfs_t} (lnk_file (read getattr)))")
+    for exec_t in ("toolbox_exec", "shell_exec", "system_file"):
+        if exec_t in all_known_types:
+            lines.append(f"(allow gw_oww251_bridge {exec_t} (file (read open getattr map execute execute_no_trans)))")
+    if "device" in all_known_types:
+        lines.append("(allow gw_oww251_bridge device (dir (create read write add_name remove_name rmdir search open getattr)))")
+        lines.append("(allow gw_oww251_bridge device (file (create read write unlink rename getattr setattr open)))")
+    for misc_t in ("adb_data_file", "proc_uptime", "hwservicemanager_prop"):
+        if misc_t in all_known_types:
+            lines.append(f"(allow gw_oww251_bridge {misc_t} (dir (search read open getattr)))")
+            lines.append(f"(allow gw_oww251_bridge {misc_t} (file (read open getattr map)))")
+    if "bootanim" in all_known_types:
+        lines.append("(allow gw_oww251_bridge bootanim (fd (use)))")
+    if "keystore" in all_known_types:
+        lines.append("(allow keystore gw_oww251_bridge (binder (call transfer)))")
+        lines.append("(allow gw_oww251_bridge keystore (binder (call transfer)))")
+    if "wear_preset" in all_known_types and "dalvikcache_data_file" in all_known_types:
+        lines.append("(allow wear_preset dalvikcache_data_file (dir (search read open getattr setattr)))")
+        lines.append("(allow wear_preset dalvikcache_data_file (file (read open getattr setattr)))")
+    if "rild" in all_known_types:
+        for prop_t in ("default_prop", "system_prop"):
+            if prop_t in all_known_types:
+                lines.append(f"(allow rild {prop_t} (file (read open getattr map)))")
+        if "servicemanager" in all_known_types:
+            lines.append("(allow rild servicemanager (binder (call transfer)))")
+    if "nfc_data_file" in all_known_types and "nfc" in all_known_types:
+        lines.append("(allow nfc nfc_data_file (dir (create read write add_name remove_name search open getattr)))")
+        lines.append("(allow nfc nfc_data_file (file (create read write unlink rename getattr setattr open)))")
     if "system_server" in all_known_types:
         lines.append("(allow gw_oww251_bridge system_server (fd (use)))")
         lines.append("(allow system_server gw_oww251_bridge (fd (use)))")
+        lines.append("(allow system_server gw_oww251_bridge (fifo_file (read write getattr)))")
     if "mediacodec" in all_known_types and "default_prop" in all_known_types:
         # SM-L705F Android 16 samsung.hardware.media.c2-service reads media.c2.hal.selection (default_prop)
         lines.append("(allow mediacodec default_prop (file (read open getattr map)))")

@@ -46,11 +46,13 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <set>
 #include <string>
 
 namespace {
@@ -138,7 +140,7 @@ static int wrapAngleDelta60(int prevAngle, int curAngle) {
 // Each hardware detent is ~12 deg = 2 units on the 0..59 ABS_MISC scale.
 static int computeEffectiveDetents(int wheelDelta, int prevAngle, int curAngle,
                                    int64_t dtMs, bool sameDir) {
-    int base = std::max(1, std::min(6, std::abs(wheelDelta)));
+    int base = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(6, std::abs(static_cast<int64_t>(wheelDelta)))));
     if (!sameDir || dtMs < 0 || dtMs > kAngleTrackMaxGapMs) {
         return base;
     }
@@ -250,6 +252,59 @@ static bool applyKeyValues(const std::string& line, BezelConfig* cfg, int* parse
     return any;
 }
 
+// Live UI commands must not turn a malformed value into a default. Keep the
+// separate legacy-file parser/migration unchanged.
+static bool parseControlSet(const std::string& line, const BezelConfig& base,
+                            BezelConfig* out) {
+    if (!out) return false;
+    BezelConfig next = base;
+    std::istringstream iss(line);
+    std::set<std::string> seen;
+    std::string tok;
+    bool any = false;
+    while (iss >> tok) {
+        const size_t eq = tok.find('=');
+        if (eq == std::string::npos || eq == 0 || eq + 1 >= tok.size()) return false;
+        std::string k = tok.substr(0, eq);
+        const std::string v = tok.substr(eq + 1);
+        if (k == "sensitivity") k = "sens";
+        if (!seen.insert(k).second) return false;
+        if (k == "mode") {
+            if (v == "rotary") next.mode = BezelMode::ROTARY;
+            else if (v == "touch") next.mode = BezelMode::TOUCH;
+            else return false;
+        } else {
+            int n = 0;
+            for (const char c : v) {
+                if (c < '0' || c > '9' || n > 100) return false;
+                n = n * 10 + (c - '0');
+            }
+            if (k == "ver") {
+                if (n != kConfigVersion) return false;
+            } else if (k == "sens") {
+                if (n < 1 || n > 100) return false;
+                next.sensitivity = n;
+            } else if (k == "arc_min" || k == "arc_max") {
+                if (n > 59) return false;
+                if (k == "arc_min") next.arcMin = n;
+                else next.arcMax = n;
+            } else {
+                if (n > 1) return false;
+                if (k == "enabled") next.enabled = (n == 1);
+                else if (k == "right_only") next.rightOnly = (n == 1);
+                else if (k == "invert") next.invert = (n == 1);
+                else if (k == "accel") next.accel = (n == 1);
+                else return false;
+            }
+        }
+        any = true;
+    }
+    if (!any) return false;
+    next.version = kConfigVersion;
+    *out = next;
+    return true;
+}
+
 static bool saveConfigFile(const char* path, const char* tmpPath, const BezelConfig& cfg) {
     std::ofstream ofs(tmpPath, std::ios::trunc);
     if (!ofs) return false;
@@ -257,6 +312,7 @@ static bool saveConfigFile(const char* path, const char* tmpPath, const BezelCon
     ofs.flush();
     if (!ofs.good()) return false;
     ofs.close();
+    if (ofs.fail()) return false;
     chmod(tmpPath, 0644);
     return (rename(tmpPath, path) == 0);
 }
@@ -366,7 +422,17 @@ static int createUinputRotaryDevice() {
     return fd;
 }
 
-static int findAndOpenBezelDevice(int* initialAngleOut, bool* grabbedOut) {
+static bool shouldGrabBezel(bool enabled, int touchFd, int rotaryFd) {
+    // Both existing output modes must be available before claiming stock input.
+    return enabled && touchFd >= 0 && rotaryFd >= 0;
+}
+
+static int accumulateWheel(int oldDelta, int32_t delta) {
+    const int64_t sum = static_cast<int64_t>(oldDelta) + delta;
+    return static_cast<int>(std::max<int64_t>(INT_MIN, std::min<int64_t>(INT_MAX, sum)));
+}
+
+static int findAndOpenBezelDevice(int* initialAngleOut, bool* grabbedOut, bool allowGrab) {
     char path[64];
     char name[128];
     for (int i = 0; i < 32; ++i) {
@@ -377,10 +443,14 @@ static int findAndOpenBezelDevice(int* initialAngleOut, bool* grabbedOut) {
         if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) >= 0 &&
             std::strcmp(name, kBezelDevName) == 0) {
             bool grabbed = false;
-            if (ioctl(fd, EVIOCGRAB, 1) == 0) {
-                grabbed = true;
+            if (allowGrab) {
+                if (ioctl(fd, EVIOCGRAB, 1) == 0) {
+                    grabbed = true;
+                } else {
+                    ALOGW("EVIOCGRAB on %s failed (%s); original input only, no synthetic duplicate", path, strerror(errno));
+                }
             } else {
-                ALOGW("EVIOCGRAB on %s failed (%s); continuing ungrabbed", path, strerror(errno));
+                ALOGI("Bezel enhancement disabled/output unavailable; original input only");
             }
             int initAngle = -1;
             struct input_absinfo ai {};
@@ -391,6 +461,25 @@ static int findAndOpenBezelDevice(int* initialAngleOut, bool* grabbedOut) {
             if (grabbedOut) *grabbedOut = grabbed;
             ALOGI("Opened bezel input %s ('%s', grabbed=%d, initAngle=%d)",
                   path, name, grabbed ? 1 : 0, initAngle);
+            return fd;
+        }
+        close(fd);
+    }
+    return -1;
+}
+
+static int findAndOpenTouchscreenDevice() {
+    char path[64];
+    char name[128];
+    for (int i = 0; i < 32; ++i) {
+        std::snprintf(path, sizeof(path), "/dev/input/event%d", i);
+        int fd = open(path, O_RDONLY | O_NONBLOCK);
+        if (fd < 0) continue;
+        std::memset(name, 0, sizeof(name));
+        if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) >= 0 &&
+            std::strcmp(name, "sec_touchscreen") == 0) {
+            /* Strictly read-only, non-grabbing observer (NEVER EVIOCGRAB sec_touchscreen!) */
+            ALOGI("Opened read-only touchscreen observer %s ('%s')", path, name);
             return fd;
         }
         close(fd);
@@ -410,8 +499,74 @@ public:
     BezelConfig& config() { return mCfg; }
     const BezelConfig& config() const { return mCfg; }
 
-    void setGrabbed(bool g) { mGrabbed = g; }
+    void resetInputState() {
+        mPendingRotaryCounts = 0;
+        mPendingTouchDy = 0;
+        releaseTouchIfDown();
+        mLastAngle = -1;
+        mLastAngleMs = 0;
+        mLastDetentMs = 0;
+        mLastRawDir = 0;
+        mStreak = 0;
+        mLastPacerEmitMs = 0;
+        mSuppressedTapDir = 0;
+        mSuppressedTapMs = 0;
+    }
+
+    void onPhysicalTouchFrame(bool down, int x, int y, bool cancelPulse, int64_t nowMs) {
+        mTouchObserved = true;
+        if (cancelPulse) {
+            /* Zinitix 0x02be cancel pulse confirms firmware transitioned touch -> bezel */
+            mCancelPulseMs = nowMs;
+        }
+        if (down) {
+            if (!mPhysFingerDown) {
+                mPhysFingerDown = true;
+                mPhysDownMs = nowMs;
+                mPhysX0 = x;
+                mPhysY0 = y;
+                mPhysCurX = x;
+                mPhysCurY = y;
+                mPhysMaxDispPx = 0;
+                mPhysLeftSwipe = (x >= 0 && x <= 96);
+                mPhysInwardSwipe = false;
+                const int dx0 = x - (kScreenW / 2);
+                const int dy0 = y - (kScreenH / 2);
+                mPhysR0 = static_cast<int>(std::sqrt(static_cast<double>(dx0 * dx0 + dy0 * dy0)));
+            } else {
+                if (x >= 0) mPhysCurX = x;
+                if (y >= 0) mPhysCurY = y;
+                const int dx = mPhysCurX - mPhysX0;
+                const int dy = mPhysCurY - mPhysY0;
+                const int disp = static_cast<int>(std::sqrt(static_cast<double>(dx * dx + dy * dy)));
+                if (disp > mPhysMaxDispPx) mPhysMaxDispPx = disp;
+                if (dx >= 24 && std::abs(dx) * 10 >= std::abs(dy) * 13) {
+                    mPhysLeftSwipe = true;
+                }
+                const int rdx = mPhysCurX - (kScreenW / 2);
+                const int rdy = mPhysCurY - (kScreenH / 2);
+                const int rCur = static_cast<int>(std::sqrt(static_cast<double>(rdx * rdx + rdy * rdy)));
+                if (mPhysR0 >= 165 && (mPhysR0 - rCur) >= 28) {
+                    mPhysInwardSwipe = true;
+                }
+            }
+        } else if (mPhysFingerDown) {
+            mPhysFingerDown = false;
+            mPhysUpMs = nowMs;
+            mPhysLastDurMs = nowMs - mPhysDownMs;
+            mPhysLastWasTap = (mPhysMaxDispPx <= 22 && mPhysLastDurMs <= 220);
+            if (mPhysLeftSwipe) mLeftSwipeBlockUntilMs = nowMs + 180;
+            if (mPhysInwardSwipe) mInwardBlockUntilMs = nowMs + 160;
+        }
+    }
+
+    void setGrabbed(bool g) {
+        if (mGrabbed != g) resetInputState();
+        mGrabbed = g;
+    }
     void setLastAngle(int a) { mLastAngle = a; }
+
+    bool grabbed() const { return mGrabbed; }
 
     bool needsFastTick() const {
         return mPendingRotaryCounts != 0 || mPendingTouchDy != 0 || mTouchDown;
@@ -431,15 +586,43 @@ public:
         if (wheelDelta == 0) return;
 
         mTotalEvents++;
-        if (!mCfg.enabled) return;
+        // If the original stream is still delivered to Android, synthesis
+        // would duplicate input. Leave the stock stream untouched.
+        if (!mCfg.enabled || !mGrabbed) return;
 
         if (!isAngleInArc(mLastAngle, mCfg.rightOnly, mCfg.arcMin, mCfg.arcMax)) {
             mFilteredEvents++;
             return;
         }
-        mPassedEvents++;
 
         const int rawDir = (wheelDelta > 0) ? 1 : -1;
+        if (mTouchObserved) {
+            // 1. Left-edge swipe-back guard & inward-swipe guard
+            if ((mPhysFingerDown && (mPhysLeftSwipe || mPhysInwardSwipe)) ||
+                nowMs < mLeftSwipeBlockUntilMs || nowMs < mInwardBlockUntilMs) {
+                mFilteredEvents++;
+                return;
+            }
+            // 2. Tap first-detent deadzone (suppress accidental single detent during/after icon tap
+            //    unless firmware emitted 0x02be cancel pulse or a 2nd same-direction detent arrives <=140ms)
+            const bool recentCancel = (mCancelPulseMs > 0 && (nowMs - mCancelPulseMs) <= 250);
+            const bool inTapWindow =
+                !recentCancel &&
+                ((mPhysFingerDown && mPhysMaxDispPx <= 22 && (nowMs - mPhysDownMs) <= 220) ||
+                 (!mPhysFingerDown && mPhysLastWasTap && (nowMs - mPhysUpMs) <= 160));
+            if (inTapWindow) {
+                if (mSuppressedTapDir == rawDir && (nowMs - mSuppressedTapMs) <= 140) {
+                    mSuppressedTapDir = 0; // confirmed intentional rotation
+                } else {
+                    mSuppressedTapDir = rawDir;
+                    mSuppressedTapMs = nowMs;
+                    mFilteredEvents++;
+                    return;
+                }
+            }
+        }
+        mPassedEvents++;
+
         const int64_t dtMs = (mLastDetentMs > 0) ? (nowMs - mLastDetentMs) : -1;
         const bool sameRawDir = (rawDir == mLastRawDir) && (dtMs >= 0) && (dtMs <= kStreakMaxGapMs);
         if (sameRawDir) {
@@ -510,27 +693,22 @@ public:
         while (!cmd.empty() && (cmd.back() == '\n' || cmd.back() == '\r' || cmd.back() == ' ')) {
             cmd.pop_back();
         }
-        if (cmd.rfind("SET ", 0) == 0 || cmd.rfind("SET\t", 0) == 0) {
-            const bool changed = applyKeyValues(cmd.substr(4), &mCfg);
-            if (changed) {
-                mCfg.version = kConfigVersion;
-                mPendingRotaryCounts = 0;
-                mPendingTouchDy = 0;
-                releaseTouchIfDown();
-                if (persistPath && persistTmpPath) {
-                    (void)saveConfigFile(persistPath, persistTmpPath, mCfg);
-                }
-                ALOGI("Updated bezel config: %s", serializeConfig(mCfg).c_str());
+        if (cmd.rfind("SET ", 0) == 0 || cmd.rfind("SET\t", 0) == 0 || cmd == "RESET") {
+            BezelConfig next = mCfg;
+            if (cmd == "RESET") next = BezelConfig{};
+            else if (!parseControlSet(cmd.substr(4), mCfg, &next)) return "ERR invalid-config\n";
+            // Publish only after persistence succeeds. A failed write/rename
+            // must not quietly change runtime preferences or claim success.
+            if ((persistPath != nullptr) != (persistTmpPath != nullptr) ||
+                (persistPath && !saveConfigFile(persistPath, persistTmpPath, next))) {
+                ALOGW("Bezel config persistence failed; previous preferences retained");
+                return "ERR persist-failed\n";
             }
-        } else if (cmd == "RESET") {
-            mCfg = BezelConfig{};
-            mPendingRotaryCounts = 0;
-            mPendingTouchDy = 0;
-            releaseTouchIfDown();
-            if (persistPath && persistTmpPath) {
-                (void)saveConfigFile(persistPath, persistTmpPath, mCfg);
-            }
-            ALOGI("Reset bezel config to v2 Samsung-tuned defaults");
+            mCfg = next;
+            resetInputState();
+            ALOGI("Updated bezel config: %s", serializeConfig(mCfg).c_str());
+        } else if (cmd != "GET") {
+            return "ERR invalid-command\n";
         }
         char buf[420];
         std::snprintf(buf, sizeof(buf),
@@ -660,6 +838,27 @@ private:
     uint64_t mTotalEvents = 0;
     uint64_t mPassedEvents = 0;
     uint64_t mFilteredEvents = 0;
+
+    // Non-grabbing sec_touchscreen arbiter state
+    bool mTouchObserved = false;
+    bool mPhysFingerDown = false;
+    int64_t mPhysDownMs = 0;
+    int64_t mPhysUpMs = 0;
+    int64_t mPhysLastDurMs = 0;
+    bool mPhysLastWasTap = false;
+    int mPhysX0 = 0;
+    int mPhysY0 = 0;
+    int mPhysCurX = 0;
+    int mPhysCurY = 0;
+    int mPhysR0 = 0;
+    int mPhysMaxDispPx = 0;
+    bool mPhysLeftSwipe = false;
+    bool mPhysInwardSwipe = false;
+    int64_t mLeftSwipeBlockUntilMs = 0;
+    int64_t mInwardBlockUntilMs = 0;
+    int64_t mCancelPulseMs = 0;
+    int mSuppressedTapDir = 0;
+    int64_t mSuppressedTapMs = 0;
 };
 
 static int openControlUdpSocket(uint16_t port) {
@@ -849,32 +1048,55 @@ int main(int argc, char** argv) {
     }
 
     int bezelFd = -1;
+    int touchScrFd = -1;
     int pendingWheel = 0;
     int pendingAngle = -1;
+    bool droppedFrame = false;
+    bool physDown = false;
+    int physX = -1;
+    int physY = -1;
+    bool physCancel = false;
     int64_t lastProbeMs = 0;
 
     while (gRunning.load(std::memory_order_acquire)) {
         const int64_t nowMs = monotonicMs();
-        if (bezelFd < 0 && (nowMs - lastProbeMs) >= 1000) {
+        if ((bezelFd < 0 || touchScrFd < 0) && (nowMs - lastProbeMs) >= 1000) {
             lastProbeMs = nowMs;
-            int initAngle = -1;
-            bool grabbed = false;
-            bezelFd = findAndOpenBezelDevice(&initAngle, &grabbed);
-            if (bezelFd >= 0) {
-                ctrl.setGrabbed(grabbed);
-                if (initAngle >= 0) ctrl.setLastAngle(initAngle);
+            if (bezelFd < 0) {
+                int initAngle = -1;
+                bool grabbed = false;
+                bezelFd = findAndOpenBezelDevice(&initAngle, &grabbed,
+                                                  shouldGrabBezel(ctrl.config().enabled, touchFd, rotaryFd));
+                if (bezelFd >= 0) {
+                    pendingWheel = 0;
+                    pendingAngle = -1;
+                    droppedFrame = false;
+                    ctrl.resetInputState();
+                    ctrl.setGrabbed(grabbed);
+                    if (initAngle >= 0) ctrl.setLastAngle(initAngle);
+                }
+            }
+            if (touchScrFd < 0) {
+                touchScrFd = findAndOpenTouchscreenDevice();
             }
         }
 
-        struct pollfd pfds[2];
+        struct pollfd pfds[3];
         int nfds = 0;
         int bezelIdx = -1;
+        int touchScrIdx = -1;
         int udpIdx = -1;
         if (bezelFd >= 0) {
             bezelIdx = nfds++;
             pfds[bezelIdx].fd = bezelFd;
             pfds[bezelIdx].events = POLLIN;
             pfds[bezelIdx].revents = 0;
+        }
+        if (touchScrFd >= 0) {
+            touchScrIdx = nfds++;
+            pfds[touchScrIdx].fd = touchScrFd;
+            pfds[touchScrIdx].events = POLLIN;
+            pfds[touchScrIdx].revents = 0;
         }
         if (udpFd >= 0) {
             udpIdx = nfds++;
@@ -904,24 +1126,103 @@ int main(int argc, char** argv) {
 
         const int64_t evNowMs = monotonicMs();
 
+        if (touchScrIdx >= 0) {
+            if (pfds[touchScrIdx].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                close(touchScrFd);
+                touchScrFd = -1;
+                physDown = false;
+            } else if (pfds[touchScrIdx].revents & POLLIN) {
+                struct input_event tevs[64];
+                for (;;) {
+                    ssize_t r = read(touchScrFd, tevs, sizeof(tevs));
+                    if (r < 0 && errno == EINTR) continue;
+                    if (r <= 0) {
+                        if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+                            close(touchScrFd);
+                            touchScrFd = -1;
+                            physDown = false;
+                        }
+                        break;
+                    }
+                    const size_t cnt = static_cast<size_t>(r) / sizeof(struct input_event);
+                    for (size_t i = 0; i < cnt; ++i) {
+                        const auto& ev = tevs[i];
+                        if (ev.type == EV_ABS) {
+                            if (ev.code == ABS_MT_POSITION_X || ev.code == ABS_X) physX = ev.value;
+                            else if (ev.code == ABS_MT_POSITION_Y || ev.code == ABS_Y) physY = ev.value;
+                            else if (ev.code == ABS_MT_TRACKING_ID) physDown = (ev.value >= 0);
+                        } else if (ev.type == EV_KEY) {
+                            if (ev.code == BTN_TOUCH) physDown = (ev.value != 0);
+                            else if (ev.code == 0x02be && ev.value != 0) physCancel = true;
+                        } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
+                            ctrl.onPhysicalTouchFrame(physDown, physX, physY, physCancel, monotonicMs());
+                            physCancel = false;
+                        }
+                    }
+                }
+            }
+        }
+
         if (bezelIdx >= 0) {
             if (pfds[bezelIdx].revents & (POLLERR | POLLHUP | POLLNVAL)) {
                 ALOGW("Bezel input device closed/error; will reopen");
                 close(bezelFd);
                 bezelFd = -1;
+                pendingWheel = 0;
+                pendingAngle = -1;
+                droppedFrame = false;
+                ctrl.resetInputState();
                 ctrl.setGrabbed(false);
             } else if (pfds[bezelIdx].revents & POLLIN) {
                 struct input_event evs[32];
                 for (;;) {
                     ssize_t r = read(bezelFd, evs, sizeof(evs));
-                    if (r <= 0) break;
+                    if (r < 0 && errno == EINTR) continue;
+                    if (r <= 0) {
+                        if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+                            ALOGW("Bezel device read ended; releasing original device");
+                            close(bezelFd);
+                            bezelFd = -1;
+                            pendingWheel = 0;
+                            pendingAngle = -1;
+                            droppedFrame = false;
+                            ctrl.resetInputState();
+                            ctrl.setGrabbed(false);
+                        }
+                        break;
+                    }
+                    if (static_cast<size_t>(r) % sizeof(struct input_event) != 0) {
+                        pendingWheel = 0;
+                        pendingAngle = -1;
+                        droppedFrame = true;
+                        ctrl.resetInputState();
+                        continue;
+                    }
                     size_t count = static_cast<size_t>(r) / sizeof(struct input_event);
                     for (size_t i = 0; i < count; ++i) {
                         const auto& ev = evs[i];
+                        if (ev.type == EV_SYN && ev.code == SYN_DROPPED) {
+                            pendingWheel = 0;
+                            pendingAngle = -1;
+                            droppedFrame = true;
+                            ctrl.resetInputState();
+                            continue;
+                        }
+                        if (droppedFrame) {
+                            // Drop the partial frame through its next SYN_REPORT;
+                            // relative deltas cannot be recovered. Resync angle only.
+                            if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
+                                struct input_absinfo ai {};
+                                if (ioctl(bezelFd, EVIOCGABS(ABS_MISC), &ai) == 0 &&
+                                    ai.value >= 0 && ai.value <= 59) ctrl.setLastAngle(ai.value);
+                                droppedFrame = false;
+                            }
+                            continue;
+                        }
                         if (ev.type == EV_ABS && ev.code == ABS_MISC) {
                             pendingAngle = ev.value;
                         } else if (ev.type == EV_REL && ev.code == REL_WHEEL) {
-                            pendingWheel += ev.value;
+                            pendingWheel = accumulateWheel(pendingWheel, ev.value);
                         } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
                             if (pendingWheel != 0 || pendingAngle >= 0) {
                                 ctrl.onRawDetent(pendingWheel, pendingAngle, monotonicMs());
@@ -943,8 +1244,30 @@ int main(int argc, char** argv) {
                                      reinterpret_cast<struct sockaddr*>(&peer), &peerLen);
                 if (n <= 0) break;
                 rx[n] = '\0';
-                std::string reply = ctrl.handleControlCommand(
-                    std::string(rx, static_cast<size_t>(n)), kConfigPath, kConfigTmpPath);
+                const std::string command(rx, static_cast<size_t>(n));
+                std::string reply = ctrl.handleControlCommand(command, kConfigPath, kConfigTmpPath);
+                const bool desiredGrab = shouldGrabBezel(ctrl.config().enabled, touchFd, rotaryFd);
+                // A successful settings mutation may release/reacquire the existing
+                // detent node only. Never open/grab the physical touchscreen.
+                if (reply.rfind("OK ", 0) == 0 && command.rfind("GET", 0) != 0 &&
+                    bezelFd >= 0 && desiredGrab != ctrl.grabbed()) {
+                    pendingWheel = 0;
+                    pendingAngle = -1;
+                    droppedFrame = true; // discard partial/buffered relative frame
+                    if (desiredGrab) {
+                        if (ioctl(bezelFd, EVIOCGRAB, 1) == 0) ctrl.setGrabbed(true);
+                        else ALOGW("Bezel reacquire failed; original input only");
+                    } else {
+                        if (ioctl(bezelFd, EVIOCGRAB, 0) != 0) {
+                            // Closing the existing fd releases a kernel grab.
+                            close(bezelFd);
+                            bezelFd = -1;
+                        }
+                        ctrl.setGrabbed(false);
+                    }
+                    // Refresh status after the ownership transition; no duplicate SET.
+                    reply = ctrl.handleControlCommand("GET", nullptr, nullptr);
+                }
                 (void)sendto(udpFd, reply.data(), reply.size(), 0,
                              reinterpret_cast<struct sockaddr*>(&peer), peerLen);
             }
@@ -953,6 +1276,7 @@ int main(int argc, char** argv) {
         ctrl.tick(evNowMs);
     }
 
+    if (touchScrFd >= 0) close(touchScrFd);
     if (bezelFd >= 0) {
         ioctl(bezelFd, EVIOCGRAB, 0);
         close(bezelFd);

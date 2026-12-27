@@ -18,6 +18,7 @@ import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.Switch;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
@@ -28,6 +29,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
  * Standalone Wear companion app ("表圈调节") for gw_bezel_daemon (UDP 127.0.0.1:47321).
@@ -56,6 +58,83 @@ public class MainActivity extends Activity {
     private static final int COL_TEXT = 0xFFF8FAFC;
     private static final int COL_SUBTEXT = 0xFF94A3B8;
 
+    // BEGIN GW_A319_HOST_TESTABLE_UI
+    private static final class CommandGate {
+        private long generation = 0L;
+        private int writesPending = 0;
+        private boolean pollPending = false;
+        private boolean destroyed = false;
+
+        private static final class Ticket {
+            final long generation;
+            final boolean mutation;
+            Ticket(long generation, boolean mutation) {
+                this.generation = generation;
+                this.mutation = mutation;
+            }
+        }
+
+        Ticket begin(boolean mutation) {
+            if (destroyed || (!mutation && pollPending)) return null;
+            if (mutation) { generation++; writesPending++; }
+            else pollPending = true;
+            return new Ticket(generation, mutation);
+        }
+
+        boolean complete(Ticket t) {
+            if (t.mutation) writesPending--;
+            else pollPending = false;
+            return !destroyed && t.generation == generation &&
+                    (t.mutation || writesPending == 0);
+        }
+
+        void destroy() { destroyed = true; }
+    }
+
+    private static final class DaemonReply {
+        final Map<String, String> fields;
+        DaemonReply(Map<String, String> fields) { this.fields = fields; }
+        int integer(String key) { return Integer.parseInt(fields.get(key)); }
+        long counter(String key) { return Long.parseLong(fields.get(key)); }
+        String string(String key) { return fields.get(key); }
+
+        private static boolean range(Map<String, String> f, String key, int min, int max) {
+            String raw = f.get(key);
+            if (raw == null) return false;
+            int n = Integer.parseInt(raw);
+            return n >= min && n <= max;
+        }
+
+        static DaemonReply parse(String reply) {
+            if (reply == null || !reply.startsWith("OK ")) return null;
+            Map<String, String> f = new HashMap<>();
+            for (String token : reply.substring(3).trim().split("\\s+")) {
+                int eq = token.indexOf('=');
+                if (eq <= 0 || eq == token.length() - 1) return null;
+                if (f.put(token.substring(0, eq), token.substring(eq + 1)) != null) return null;
+            }
+            try {
+                if (!"2".equals(f.get("ver")) ||
+                        !("rotary".equals(f.get("mode")) || "touch".equals(f.get("mode"))) ||
+                        !range(f, "enabled", 0, 1) || !range(f, "sens", 1, 100) ||
+                        !range(f, "right_only", 0, 1) || !range(f, "arc_min", 0, 59) ||
+                        !range(f, "arc_max", 0, 59) || !range(f, "invert", 0, 1) ||
+                        !range(f, "accel", 0, 1) || !range(f, "angle", -1, 59) ||
+                        !range(f, "grabbed", 0, 1)) return null;
+                long total = Long.parseLong(f.get("total"));
+                long passed = Long.parseLong(f.get("passed"));
+                long filtered = Long.parseLong(f.get("filtered"));
+                if (total < 0 || passed < 0 || filtered < 0 ||
+                        passed > total || filtered > total - passed) return null;
+            } catch (NumberFormatException e) {
+                return null;
+            }
+            return new DaemonReply(f);
+        }
+    }
+    // END GW_A319_HOST_TESTABLE_UI
+
+    private final CommandGate commandGate = new CommandGate();
     private final ExecutorService ioExec = Executors.newSingleThreadExecutor();
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
 
@@ -93,6 +172,7 @@ public class MainActivity extends Activity {
     private Button btnArcFull;
     private Switch accelSwitch;
     private Switch invertSwitch;
+    private Button btnReset;
 
     private final Runnable pollTask = new Runnable() {
         @Override
@@ -130,6 +210,7 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         pollingActive = false;
         uiHandler.removeCallbacks(pollTask);
+        commandGate.destroy();
         ioExec.shutdownNow();
         super.onDestroy();
     }
@@ -397,7 +478,7 @@ public class MainActivity extends Activity {
             invert = isChecked;
             pushCurrentConfig();
         });
-        Button btnReset = makeChipButton("恢复默认设置", v -> sendDaemonCommand("RESET", true));
+        btnReset = makeChipButton("恢复默认设置", v -> sendDaemonCommand("RESET", true));
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         rlp.topMargin = dp(8);
@@ -439,67 +520,61 @@ public class MainActivity extends Activity {
     }
 
     private void sendDaemonCommand(final String cmd, final boolean updateControls) {
-        ioExec.execute(() -> {
-            String reply = null;
-            DatagramSocket sock = null;
-            try {
-                sock = new DatagramSocket();
-                sock.setSoTimeout(UDP_TIMEOUT_MS);
-                byte[] tx = (cmd + "\n").getBytes(StandardCharsets.UTF_8);
-                DatagramPacket out = new DatagramPacket(
-                        tx, tx.length, InetAddress.getByName(DAEMON_HOST), DAEMON_PORT);
-                sock.send(out);
-
-                byte[] rx = new byte[512];
-                DatagramPacket in = new DatagramPacket(rx, rx.length);
-                sock.receive(in);
-                reply = new String(in.getData(), 0, in.getLength(), StandardCharsets.UTF_8).trim();
-            } catch (Exception ignored) {
-                reply = null;
-            } finally {
-                if (sock != null) {
-                    sock.close();
+        final CommandGate.Ticket ticket = commandGate.begin(!"GET".equals(cmd));
+        if (ticket == null) return; // at most one GET, never queue polling behind itself
+        try {
+            ioExec.execute(() -> {
+                String reply = null;
+                try (DatagramSocket sock = new DatagramSocket()) {
+                    sock.setSoTimeout(UDP_TIMEOUT_MS);
+                    sock.connect(InetAddress.getByName(DAEMON_HOST), DAEMON_PORT);
+                    byte[] tx = (cmd + "\n").getBytes(StandardCharsets.UTF_8);
+                    sock.send(new DatagramPacket(tx, tx.length));
+                    byte[] rx = new byte[512];
+                    DatagramPacket in = new DatagramPacket(rx, rx.length);
+                    sock.receive(in);
+                    // Reject potentially truncated packets rather than infer settings.
+                    if (in.getLength() < rx.length) {
+                        reply = new String(in.getData(), in.getOffset(), in.getLength(),
+                                StandardCharsets.UTF_8).trim();
+                    }
+                } catch (Exception ignored) {
+                    reply = null;
                 }
-            }
-
-            final String finalReply = reply;
-            uiHandler.post(() -> applyDaemonReply(finalReply, updateControls));
-        });
+                final String finalReply = reply;
+                uiHandler.post(() -> {
+                    if (commandGate.complete(ticket)) applyDaemonReply(finalReply, ticket.mutation);
+                });
+            });
+        } catch (RejectedExecutionException e) {
+            if (commandGate.complete(ticket)) applyDaemonReply(null, ticket.mutation);
+        }
     }
 
-    private void applyDaemonReply(String reply, boolean updateControls) {
-        if (reply == null || !reply.startsWith("OK ")) {
+    private void applyDaemonReply(String rawReply, boolean mutation) {
+        DaemonReply reply = DaemonReply.parse(rawReply);
+        if (reply == null) {
             connected = false;
+            if (mutation) Toast.makeText(this,
+                    "ERR persist-failed".equals(rawReply) ? "保存失败，原设置保留" : "设置未确认，请重试",
+                    Toast.LENGTH_SHORT).show();
             refreshUi();
             return;
         }
         connected = true;
-        Map<String, String> kv = new HashMap<>();
-        String[] parts = reply.substring(3).trim().split("\\s+");
-        for (String p : parts) {
-            int eq = p.indexOf('=');
-            if (eq > 0 && eq < p.length() - 1) {
-                kv.put(p.substring(0, eq), p.substring(eq + 1));
-            }
-        }
-        if (updateControls || !draggingSeek) {
-            if (kv.containsKey("enabled")) enabled = parseInt(kv.get("enabled"), 1) != 0;
-            if (kv.containsKey("mode")) mode = kv.get("mode");
-            if (kv.containsKey("sens") && !draggingSeek) {
-                sensitivity = Math.max(1, Math.min(100, parseInt(kv.get("sens"), 55)));
-            }
-            if (kv.containsKey("right_only")) rightOnly = parseInt(kv.get("right_only"), 1) != 0;
-            if (kv.containsKey("arc_min")) arcMin = parseInt(kv.get("arc_min"), 0);
-            if (kv.containsKey("arc_max")) arcMax = parseInt(kv.get("arc_max"), 30);
-            if (kv.containsKey("invert")) invert = parseInt(kv.get("invert"), 0) != 0;
-            if (kv.containsKey("accel")) accel = parseInt(kv.get("accel"), 1) != 0;
-        }
-        if (kv.containsKey("angle")) lastAngle = parseInt(kv.get("angle"), -1);
-        if (kv.containsKey("total")) totalEvents = parseLong(kv.get("total"), 0L);
-        if (kv.containsKey("passed")) passedEvents = parseLong(kv.get("passed"), 0L);
-        if (kv.containsKey("filtered")) filteredEvents = parseLong(kv.get("filtered"), 0L);
-        if (kv.containsKey("grabbed")) grabbed = parseInt(kv.get("grabbed"), 0);
-
+        enabled = reply.integer("enabled") == 1;
+        mode = reply.string("mode");
+        if (!draggingSeek) sensitivity = reply.integer("sens");
+        rightOnly = reply.integer("right_only") == 1;
+        arcMin = reply.integer("arc_min");
+        arcMax = reply.integer("arc_max");
+        invert = reply.integer("invert") == 1;
+        accel = reply.integer("accel") == 1;
+        lastAngle = reply.integer("angle");
+        totalEvents = reply.counter("total");
+        passedEvents = reply.counter("passed");
+        filteredEvents = reply.counter("filtered");
+        grabbed = reply.integer("grabbed");
         refreshUi();
     }
 
@@ -539,15 +614,20 @@ public class MainActivity extends Activity {
             if (!connected) {
                 statusBadge.setText("未连接守护进程 (需 v0.3.7)");
                 statusBadge.setBackground(roundBg(COL_WARN, 0, 12));
+            } else if (!enabled) {
+                statusBadge.setText("已连接 · 表圈增强关闭");
+                statusBadge.setBackground(roundBg(COL_ACCENT_DARK, COL_ACCENT, 12));
             } else if (grabbed == 1) {
                 statusBadge.setText("已连接 · 三星调教已接管");
                 statusBadge.setBackground(roundBg(COL_OK, 0, 12));
             } else {
-                statusBadge.setText("已连接 · 等待表圈设备");
+                statusBadge.setText("已连接 · 未接管，保留原始输入");
                 statusBadge.setBackground(roundBg(COL_ACCENT_DARK, COL_ACCENT, 12));
             }
 
-            if (lastAngle >= 0) {
+            if (!connected) {
+                telemetryText.setText("实时状态不可用，等待有效回复");
+            } else if (lastAngle >= 0) {
                 telemetryText.setText(String.format(
                         Locale.US, "当前位置: %s\n生效 %d · 拦截 %d (总 %d)",
                         formatClockHour(lastAngle), passedEvents, filteredEvents, totalEvents));
@@ -557,12 +637,24 @@ public class MainActivity extends Activity {
                         passedEvents, filteredEvents));
             }
 
+            // Do not write unverified defaults while disconnected / loading.
+            enableSwitch.setEnabled(connected);
+            btnModeRotary.setEnabled(connected);
+            btnModeTouch.setEnabled(connected);
+            sensSeekBar.setEnabled(connected);
+            rightOnlySwitch.setEnabled(connected);
+            btnArcHalf.setEnabled(connected);
+            btnArcTight.setEnabled(connected);
+            btnArcFull.setEnabled(connected);
+            accelSwitch.setEnabled(connected);
+            invertSwitch.setEnabled(connected);
+            btnReset.setEnabled(connected);
             enableSwitch.setChecked(enabled);
             boolean isRotary = "rotary".equals(mode);
             styleToggleButton(btnModeRotary, isRotary);
             styleToggleButton(btnModeTouch, !isRotary);
             modeHintText.setText(isRotary
-                    ? "120Hz 原生光学表冠脉冲 + 原厂触感反馈，顺滑不跳屏"
+                    ? "原生滚轮事件输出（需成功接管表圈）"
                     : "中轴触控模拟，适合极少数不支持表冠的第三方应用");
 
             if (!draggingSeek) {
@@ -589,21 +681,4 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static int parseInt(String s, int def) {
-        if (s == null) return def;
-        try {
-            return Integer.parseInt(s);
-        } catch (NumberFormatException e) {
-            return def;
-        }
-    }
-
-    private static long parseLong(String s, long def) {
-        if (s == null) return def;
-        try {
-            return Long.parseLong(s);
-        } catch (NumberFormatException e) {
-            return def;
-        }
-    }
 }

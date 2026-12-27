@@ -266,7 +266,7 @@ def test_input_overlays_match_sm_l705f_hardware() -> None:
     bezel = (OVERLAY_DIR / "detent_bezel.idc").read_text(encoding="utf-8")
     assert "device.internal = 1" in bezel
     assert "device.type = rotaryEncoder" in bezel
-    assert "device.res = 3.82" in bezel
+    assert "device.res = 4.774" in bezel
     assert "device.scalingFactor = -1.0" in bezel
 
     pwr = (OVERLAY_DIR / "s2mpw05-power-keys.kl").read_text(encoding="utf-8")
@@ -495,9 +495,9 @@ def test_v024_real_watch_boot_and_hardware_fixes() -> None:
     # routes both generateKey and begin to the same keymaster instance (zero Invalid key blob)
     assert "SecurityLevel::TRUSTED_ENVIRONMENT" in km_src
 
-    # P1-6: WPC wireless charger detection uses online directly without status gating
+    # P1-6: WPC wireless charger detection eliminates off-puck wpc/online=1 false positives
     health_src = (BRIDGES_DIR / "health_bridge" / "health21_bridge_service.cpp").read_text(encoding="utf-8")
-    assert "legacy.chargerWirelessOnline = (wireless_online != 0) || (wpc_online != 0);" in health_src
+    assert "(wireless_online != 0) || (wc_status != 0) || (wpc_online != 0 && chargingOrFull)" in health_src
 
     # P1-7: dccservice_stub mutex guards BitTube peer ring
     dcc_src = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
@@ -909,7 +909,7 @@ def test_v0216_diag_logging_and_logcat_capacity() -> None:
     assert "LOGCAT_R=8192" in diag_sh
     assert "LOGCAT_N=8" in diag_sh
     assert "LOGCAT_R=4096" in diag_sh
-    assert "CACHE_FREE_KB * 60 / 100" in diag_sh
+    assert "free_kb / 100 * 60 + free_kb % 100 * 60 / 100" in diag_sh
     assert 'rm -f "${LOGCAT}".[0-9]' in diag_sh
     assert "setprop persist.sys.assert.panic true" in diag_sh
     assert "setprop persist.sys.assert.enable true" in diag_sh
@@ -1484,13 +1484,13 @@ def test_a319_v031_config_and_bundle():
         assert sk["persist.sys.oaf.support"] == "true"
         assert sk["ro.gw_port.donor"] == "oppo-watch-x2-cn-oww251-11-a.319"
         assert sk["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
-        assert sk["ro.gw_port.patch"] == "v0.3.7"
+        assert sk["ro.gw_port.patch"] == "v0.3.8"
 
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
     assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
     assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
 
-    # Retain all v0.2.25..v0.3.7 files/dirs
+    # Retain all v0.2.25..v0.3.8 files/dirs
     added_dirs = {d["path"] for d in sys_part["add_dirs"]}
     for req_dir in ("second_stage_resources", "system/etc/bakasu", "system/etc/tools"):
         assert req_dir in added_dirs
@@ -1518,6 +1518,8 @@ def test_a319_v031_config_and_bundle():
         "system/lib/libbluetoot0.so",
         "system/lib/libbacktrac0.so",
         "system/bin/init",
+        "system/reserve/HeyEcg/lib/arm/libecglib.so",
+        "system/reserve/HeyHealthAssessment/lib/arm/libopluslog.so",
     ):
         assert req_file in added_files, f"Missing {req_file} in preadapt_config_a319.json"
 
@@ -1533,8 +1535,8 @@ def test_a319_v031_config_and_bundle():
     assert "preadapt_config_a319.json" in bundle_a319
     assert "gw_oww251_port_a319.rc" in bundle_a319
     assert "DONOR=oppo-watch-x2-cn-oww251-11-a.319" in bundle_a319
-    assert "VERSION=oww251-a319-stage2-v0.3.7" in bundle_a319
-    assert "BTSTABILITY_DOZEKEEPALIVE_CONNSYNC_HOMEKEY_SAMSUNG_BEZEL_V2_SPO2_ECG_HRV_60SCHECKUP_ZEROWIPE" in bundle_a319
+    assert "VERSION=oww251-a319-stage2-v0.3.8" in bundle_a319
+    assert "TRUESCREENOFF_UEVENTCHARGE_BZF4CURRENT_TOUCH_ARBITER_HR_ECG_60S_HEALTHSYNC_ESIM_ZEROWIPE" in bundle_a319
     assert "--watch-back-apk" in bundle_a319
     assert "--watch-bezel-apk" in bundle_a319
     assert "WatchBackKey.apk" in bundle_a319
@@ -1544,7 +1546,8 @@ def test_a319_v031_config_and_bundle():
     assert "44eb58584727b27161c502b9ced19166121877225ef3e8718904271ffa271058" in bundle_a319
     assert (PORT_DIR / "install.sh").is_file()
     install_txt = (PORT_DIR / "install.sh").read_text(encoding="utf-8")
-    assert "/sdcard/oww251_a319_stage2_v0.3.7" in install_txt
+    assert "/sdcard/oww251_a319_stage2_v0.3.8" in install_txt
+    assert install_txt.index("oww251_a319_stage2_v0.3.8") < install_txt.index("oww251_a319_stage2_v0.3.7")
     assert install_txt.index("oww251_a319_stage2_v0.3.7") < install_txt.index("oww251_a319_stage2_v0.3.6")
     assert install_txt.index("oww251_a319_stage2_v0.3.6") < install_txt.index("oww251_a319_stage2_v0.3.5")
     assert install_txt.index("oww251_a319_stage2_v0.3.5") < install_txt.index("oww251_a319_stage2_v0.3.4")
@@ -1828,7 +1831,7 @@ def test_a319_v037_bt_bezel_health_zerowipe() -> None:
     assert "deviceidle whitelist" in diag_sh
     assert "com.heytap.accessory" in diag_sh
     assert "smart_mode_switch 0" in diag_sh
-    assert 'want_ver="2"' in diag_sh
+    assert 'want_ver="3"' in diag_sh
 
     bt_shim = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
     for sym in (
@@ -1895,7 +1898,7 @@ def test_a319_v037_bt_bezel_health_zerowipe() -> None:
     ):
         assert sym in bezel_cpp, f"Missing {sym} in gw_bezel_daemon.cpp"
     bezel_manifest = (PORT_DIR / "apps" / "watch_bezel_tune" / "AndroidManifest.xml").read_text(encoding="utf-8")
-    assert 'android:versionCode="2"' in bezel_manifest
+    assert 'android:versionCode="3"' in bezel_manifest
 
     # 5. 6-base Zero-Wipe incremental patcher (preserves userdata_gsi via gsi_tool create-partition --partition-name system)
     apply_v37 = (PORT_DIR / "apply_patch_a319_v037.sh").read_text(encoding="utf-8")

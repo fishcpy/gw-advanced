@@ -1547,7 +1547,7 @@ private:
 
         while (!mStopPumps.load()) {
             uint32_t efState = 0;
-            mAidlEventFlag->wait(kEventQueueReadAndProcess, &efState, 100000000LL /*100ms*/, true);
+            mAidlEventFlag->wait(kEventQueueReadAndProcess, &efState, 0 /*infinite; woken by stopPumpsLocked*/, true);
             if (mStopPumps.load()) break;
 
             size_t avail = mAidlEventQueue->availableToRead();
@@ -1622,7 +1622,7 @@ private:
     void wakeLockPumpLoop() {
         while (!mStopPumps.load()) {
             uint32_t efState = 0;
-            mHidlWakeLockFlag->wait(kWakeLockDataWritten, &efState, 100000000LL /*100ms*/, true);
+            mHidlWakeLockFlag->wait(kWakeLockDataWritten, &efState, 0 /*infinite; woken by stopPumpsLocked*/, true);
             if (mStopPumps.load()) break;
 
             uint32_t ack = 0;

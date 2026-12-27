@@ -59,6 +59,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <utility>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -121,6 +124,116 @@ void errorWriteLog(int tag, const char* msg) {
 }  // namespace android
 
 namespace {
+
+// BEGIN GW_A319_HOST_TESTABLE_BACKLIGHT
+struct DisplayBacklightTargets {
+    int normal = 180;
+    int doze = 40;
+    int active = 180;
+    bool dozing = false;
+
+    void brightnessRequest(int level, bool offRequested) {
+        if (offRequested) {
+            // Brightness changes while off are deferred; off/blank signals
+            // must not destroy the previous normal wake level.
+            if (level > 0 && !dozing) normal = level;
+            return;
+        }
+        active = level; // zero is an explicit request, not a missing value
+        if (dozing) {
+            doze = level;
+        } else if (level > 0) {
+            normal = level;
+        }
+    }
+
+    int enterOn(bool newDozing, bool wasOff) {
+        if (wasOff || newDozing != dozing) active = newDozing ? doze : normal;
+        dozing = newDozing;
+        return active;
+    }
+
+    int restoreTarget(bool offRequested) const {
+        return offRequested ? 0 : active;
+    }
+};
+// END GW_A319_HOST_TESTABLE_BACKLIGHT
+
+// BEGIN GW_A319_HOST_TESTABLE_VSYNC
+enum class DisplayPowerRequest { Off, On, Unsupported };
+template <typename Mode>
+static DisplayPowerRequest classifyPowerMode(Mode mode) {
+    if (mode == Mode::OFF) return DisplayPowerRequest::Off;
+    if (mode == Mode::ON) return DisplayPowerRequest::On;
+    // Hardware DOZE/DOZE_SUSPEND/ON_SUSPEND are not advertised/supported.
+    return DisplayPowerRequest::Unsupported;
+}
+
+// A software-vsync worker for this bridge, not hardware vsync. Disable/OFF
+// waits on a condition variable; no periodic sleep/poll while inactive.
+class VsyncPump {
+public:
+    VsyncPump(std::chrono::nanoseconds period, std::function<void()> tick)
+        : mPeriod(std::max(period, std::chrono::nanoseconds(1))), mTick(std::move(tick)) {}
+    ~VsyncPump() { stop(); }
+
+    void setEnabled(bool enabled) {
+        std::lock_guard<std::mutex> lock(mMutex);
+        if (mStopping || enabled == mEnabled) return;
+        mEnabled = enabled;
+        ++mGeneration;
+        if (enabled && !mWorker.joinable()) mWorker = std::thread([this]() { run(); });
+        mCv.notify_all();
+    }
+    void setDisplayActive(bool active) {
+        std::lock_guard<std::mutex> lock(mMutex);
+        if (mStopping || active == mDisplayActive) return;
+        mDisplayActive = active;
+        ++mGeneration;
+        mCv.notify_all();
+    }
+    void stop() {
+        std::thread worker;
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            if (mStopping) return;
+            mStopping = true;
+            worker = std::move(mWorker);
+            mCv.notify_all();
+        }
+        // No pump/power/callback mutex is held while joining.
+        if (worker.joinable()) worker.join();
+    }
+
+private:
+    void run() {
+        std::unique_lock<std::mutex> lock(mMutex);
+        while (!mStopping) {
+            mCv.wait(lock, [this]() { return mStopping || (mEnabled && mDisplayActive); });
+            if (mStopping) break;
+            const uint64_t generation = mGeneration;
+            const auto deadline = std::chrono::steady_clock::now() + mPeriod;
+            lock.unlock();
+            // A callback already dispatched can finish after a disable/OFF;
+            // no lock is held across Binder or client callback code.
+            mTick();
+            lock.lock();
+            mCv.wait_until(lock, deadline, [this, generation]() {
+                return mStopping || mGeneration != generation;
+            });
+        }
+    }
+    const std::chrono::nanoseconds mPeriod;
+    const std::function<void()> mTick;
+    std::mutex mMutex;
+    std::condition_variable mCv;
+    bool mEnabled = false;
+    bool mDisplayActive = true;
+    bool mStopping = false;
+    uint64_t mGeneration = 0;
+    std::thread mWorker;
+};
+// END GW_A319_HOST_TESTABLE_VSYNC
 
 static constexpr Display kPrimaryDisplay = 1;
 static constexpr Config kPrimaryConfig = 1;
@@ -240,11 +353,13 @@ struct PrimeFbCache {
 
 class DrmDisplay {
 public:
-    DrmDisplay() = default;
+    // Only the explicit --self-test process selects this no-I/O backend.
+    explicit DrmDisplay(bool selfTestMock = false) : mSelfTestMock(selfTestMock) {}
     ~DrmDisplay() { shutdown(); }
 
     bool init() {
         std::lock_guard<std::mutex> lock(mLock);
+        if (mSelfTestMock) return false;
         if (mFd >= 0) return true;
 
         int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
@@ -373,6 +488,7 @@ public:
         }
         close(mFd);
         mFd = -1;
+        mPowerOffConfirmed = false;
     }
 
     int fd() const {
@@ -382,9 +498,11 @@ public:
     uint32_t width() const { return mWidth; }
     uint32_t height() const { return mHeight; }
     int32_t vsyncPeriodNs() const { return mVsyncPeriodNs; }
+    // Logical OFF request: actual DRM transition acknowledgement is separate.
     bool isDisplayOff() const { return mDisplayOff.load(std::memory_order_acquire); }
 
     int readBacklight() const {
+        if (mSelfTestMock) return mMockBacklight;
         static const char* kPaths[] = {
             "/sys/class/backlight/panel/brightness",
             "/sys/class/backlight/panel0-backlight/brightness",
@@ -400,6 +518,7 @@ public:
     }
 
     void setBacklight(int level) {
+        if (mSelfTestMock) { mMockBacklight = level; return; }
         static const char* kPaths[] = {
             "/sys/class/backlight/panel/brightness",
             "/sys/class/backlight/panel0-backlight/brightness",
@@ -414,6 +533,7 @@ public:
     }
 
     int readMaxBacklight() const {
+        if (mSelfTestMock) return 599;
         static const char* kMaxPaths[] = {
             "/sys/class/backlight/panel/max_brightness",
             "/sys/class/backlight/panel0-backlight/max_brightness",
@@ -430,7 +550,7 @@ public:
 
     int lastBrightnessLevel() const {
         std::lock_guard<std::mutex> lock(mLock);
-        return mSavedBacklight;
+        return mBacklightTargets.normal;
     }
 
     /* Map SurfaceFlinger / LightsService float brightness ([-1.0f] = off, [0.0f..1.0f] = level)
@@ -450,15 +570,15 @@ public:
             const int maxBl = readMaxBacklight();
             const double scaled = std::pow(static_cast<double>(clamped), 1.35) * static_cast<double>(maxBl);
             level = std::max(1, std::min(maxBl, static_cast<int>(std::lround(scaled))));
-            mSavedBacklight = level;
         }
-        if (!mDisplayOff.load(std::memory_order_acquire) || level == 0) {
-            setBacklight(level);
-        }
+        const bool offRequested = mDisplayOff.load(std::memory_order_acquire);
+        mBacklightTargets.brightnessRequest(level, offRequested);
+        if (!offRequested) setBacklight(level);
         return level;
     }
 
     void setBlPower(int blank) {
+        if (mSelfTestMock) return;
         static const char* kPaths[] = {
             "/sys/class/backlight/panel/bl_power",
             "/sys/class/backlight/panel0-backlight/bl_power",
@@ -472,22 +592,49 @@ public:
         }
     }
 
+    void writeDisplayStateSideEffects(bool displayOn) {
+        if (mSelfTestMock) return;
+        {
+            std::ofstream guard("/dev/.oww251_display_off", std::ios::trunc);
+            if (guard) guard << (displayOn ? "0\n" : "1\n");
+        }
+        {
+            /* Inform Samsung sec-battery driver of real LCD state so screen-on
+             * wireless charging current throttle lifts immediately on screen off. */
+            std::ofstream lcd("/sys/class/power_supply/battery/lcd");
+            if (lcd) lcd << (displayOn ? "1" : "0");
+        }
+    }
+
     /* Power off Samsung Exynos AMOLED panel via DRM atomic modeset (matches SM-L705F
      * ExynosDisplayDrmInterface::setPowerMode(OFF): disable primary plane + CRTC ACTIVE=0).
      * On SDC_408034, brightness=0 only dims to 5 nits (minimum nit floor in brightness_table)
      * and leaves the OLED scanning the last frame like AOD unless CRTC is powered down. */
     bool setPowerOff() {
         std::lock_guard<std::mutex> lock(mLock);
-        if (mDisplayOff.load(std::memory_order_acquire)) {
+        const bool alreadyRequested = mDisplayOff.exchange(true, std::memory_order_acq_rel);
+        writeDisplayStateSideEffects(false);
+        if (!mSelfTestMock && mFd < 0) {
+            mPowerOffConfirmed = false;
+            ALOGW("Display OFF unavailable: no DRM fd");
+            return false;
+        }
+        if (alreadyRequested && mPowerOffConfirmed) return true;
+        if (!alreadyRequested && !mBacklightTargets.dozing) {
+            const int curBl = readBacklight();
+            if (curBl > 0 && mBacklightTargets.active > 0) mBacklightTargets.normal = curBl;
+        }
+        mModesetDone = false;
+        // A pure-black fallback commit must never trigger a wake restore.
+        mRestoreBacklightAfterModeset = false;
+
+        // Simulated acknowledgement is explicit, process-local, and never a
+        // fallback for real missing/failed DRM or a registered HIDL service.
+        if (mSelfTestMock) {
+            setBacklight(0);
+            mPowerOffConfirmed = true;
             return true;
         }
-        int curBl = readBacklight();
-        if (curBl > 0) {
-            mSavedBacklight = curBl;
-        }
-        mDisplayOff.store(true, std::memory_order_release);
-        mModesetDone = false;
-        mRestoreBacklightAfterModeset = true;
 
         bool atomicOff = false;
         bool crtcOff = false;
@@ -544,18 +691,27 @@ public:
             }
         }
         setBacklight(0);
-        ALOGI("Display powered OFF (fd=%d atomicOff=%d crtcOff=%d savedBl=%d)",
-              mFd, atomicOff ? 1 : 0, crtcOff ? 1 : 0, mSavedBacklight);
-        return true;
+        mPowerOffConfirmed = atomicOff || crtcOff;
+        ALOGI("Display OFF request (fd=%d atomicOff=%d crtcOff=%d acknowledged=%d savedBl=%d)",
+              mFd, atomicOff ? 1 : 0, crtcOff ? 1 : 0, mPowerOffConfirmed ? 1 : 0,
+              mBacklightTargets.normal);
+        // DRM acknowledgement is not proof of physical panel power-off.
+        return mPowerOffConfirmed;
     }
 
     bool setPowerOn(bool isDoze) {
         std::lock_guard<std::mutex> lock(mLock);
+        if (!mSelfTestMock && mFd < 0) {
+            ALOGW("Display ON unavailable: no DRM fd");
+            return false;
+        }
         const bool wasOff = mDisplayOff.exchange(false, std::memory_order_acq_rel);
+        writeDisplayStateSideEffects(true);
+        mPowerOffConfirmed = false;
+        const int targetBl = mBacklightTargets.enterOn(isDoze, wasOff);
         mModesetDone = false;
         mRestoreBacklightAfterModeset = true;
         setBlPower(0); /* FB_BLANK_UNBLANK */
-        int targetBl = isDoze ? 40 : (mSavedBacklight > 0 ? mSavedBacklight : 180);
         if (mFd >= 0 && mAtomicSupported && mCrtcId && mPropCrtcActive) {
             /* Kick panel wake synchronously if DPU allows plane-less CRTC enable;
              * mModesetDone stays false so next presentDisplay commits full modeset+FB. */
@@ -573,7 +729,7 @@ public:
             }
         }
         setBacklight(targetBl);
-        ALOGI("Display powered ON (wasOff=%d doze=%d targetBl=%d)",
+        ALOGI("Display ON request (wasOff=%d emulatedDoze=%d targetBl=%d)",
               wasOff ? 1 : 0, isDoze ? 1 : 0, targetBl);
         return true;
     }
@@ -921,19 +1077,23 @@ private:
         }
         if (ok && !wasModesetDone && mRestoreBacklightAfterModeset) {
             mRestoreBacklightAfterModeset = false;
-            if (readBacklight() <= 0) {
-                setBacklight(mSavedBacklight > 0 ? mSavedBacklight : 180);
-            }
+            const bool offRequested = mDisplayOff.load(std::memory_order_acquire);
+            const int target = mBacklightTargets.restoreTarget(offRequested);
+            // Respect an explicit zero; never re-light an OFF fallback frame.
+            if (!offRequested && readBacklight() != target) setBacklight(target);
         }
         return ok;
     }
 
     mutable std::mutex mLock;
+    const bool mSelfTestMock;
+    int mMockBacklight = 180;
     int mFd = -1;
     bool mAtomicSupported = false;
     bool mModesetDone = false;
     std::atomic<bool> mDisplayOff{false};
-    int mSavedBacklight = 180;
+    bool mPowerOffConfirmed = false; // protected by mLock, DRM call result only
+    DisplayBacklightTargets mBacklightTargets;
     bool mRestoreBacklightAfterModeset = false;
     uint32_t mPlaneFormat = DRM_FORMAT_XBGR8888;
     bool mSwapRB = false;
@@ -1007,7 +1167,8 @@ class ComposerDrmClient : public IComposerClient23 {
 public:
     explicit ComposerDrmClient(std::shared_ptr<DrmDisplay> drm)
         : mDrm(std::move(drm)),
-          mOutQueue(createCommandQueue(65536)) {
+          mOutQueue(createCommandQueue(65536)),
+          mVsyncPump(std::chrono::nanoseconds(mDrm->vsyncPeriodNs()), [this]() { dispatchVsync(); }) {
         mMapper = Mapper4::getService();
         if (!mMapper) {
             ALOGW("IMapper@4.0 passthrough unavailable (zero-copy dma-buf path only)");
@@ -1015,7 +1176,7 @@ public:
     }
 
     ~ComposerDrmClient() override {
-        stopVsyncThread();
+        mVsyncPump.stop();
         clearClientTargetSlots();
     }
 
@@ -1191,21 +1352,13 @@ public:
             ::android::hardware::graphics::composer::V2_1::IComposerClient::PowerMode mode) override {
         using PowerMode21 = ::android::hardware::graphics::composer::V2_1::IComposerClient::PowerMode;
         if (display != kPrimaryDisplay) return Error::BAD_DISPLAY;
-        if (mode == PowerMode21::OFF) {
-            mDrm->setPowerOff();
-        } else if (mode == PowerMode21::DOZE || mode == PowerMode21::DOZE_SUSPEND) {
-            mDrm->setPowerOn(true);
-        } else {
-            mDrm->setPowerOn(false);
-        }
-        return Error::NONE;
+        return applyPowerRequest(classifyPowerMode<PowerMode21>(mode));
     }
 
     Return<Error> setVsyncEnabled(Display display, Vsync enabled) override {
         if (display != kPrimaryDisplay) return Error::BAD_DISPLAY;
-        bool on = (enabled == Vsync::ENABLE);
-        mVsyncEnabled.store(on);
-        if (on) startVsyncThread();
+        if (enabled != Vsync::ENABLE && enabled != Vsync::DISABLE) return Error::BAD_PARAMETER;
+        mVsyncPump.setEnabled(enabled == Vsync::ENABLE);
         return Error::NONE;
     }
 
@@ -1354,15 +1507,7 @@ public:
 
     Return<Error> setPowerMode_2_2(Display display, IComposerClient22::PowerMode mode) override {
         if (display != kPrimaryDisplay) return Error::BAD_DISPLAY;
-        if (mode == IComposerClient22::PowerMode::OFF) {
-            mDrm->setPowerOff();
-        } else if (mode == IComposerClient22::PowerMode::DOZE ||
-                   mode == IComposerClient22::PowerMode::DOZE_SUSPEND) {
-            mDrm->setPowerOn(true);
-        } else {
-            mDrm->setPowerOn(false);
-        }
-        return Error::NONE;
+        return applyPowerRequest(classifyPowerMode<IComposerClient22::PowerMode>(mode));
     }
 
     Return<void> getColorModes_2_2(Display display, getColorModes_2_2_cb _hidl_cb) override {
@@ -1565,7 +1710,7 @@ public:
             return Error::BAD_PARAMETER;
         }
         const int level = mDrm->setDisplayBrightnessFloat(brightness);
-        ALOGD("setDisplayBrightness(%.3f) -> sysfs level=%d (off=%d)",
+        ALOGD("setDisplayBrightness(%.3f) -> requested level=%d (off=%d)",
               brightness, level, mDrm->isDisplayOff() ? 1 : 0);
         return (level >= 0) ? Error::NONE : Error::BAD_PARAMETER;
     }
@@ -1928,43 +2073,35 @@ private:
         }
     }
 
-    void startVsyncThread() {
-        std::lock_guard<std::mutex> lock(mVsyncLock);
-        if (mVsyncThreadRunning) return;
-        mVsyncThreadRunning = true;
-        mVsyncThread = std::thread([this]() {
-            const int64_t period = mDrm->vsyncPeriodNs();
-            while (mVsyncThreadRunning) {
-                if (mDrm->isDisplayOff()) {
-                    usleep(50000);
-                    continue;
-                }
-                struct timespec ts{};
-                clock_gettime(CLOCK_MONOTONIC, &ts);
-                int64_t now = static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
-                if (mVsyncEnabled.load()) {
-                    sp<IComposerCallback> cb;
-                    {
-                        std::lock_guard<std::mutex> cblock(mCbLock);
-                        cb = mCallback;
-                    }
-                    if (cb) {
-                        auto r = cb->onVsync(kPrimaryDisplay, now);
-                        (void)r.isOk();
-                    }
-                }
-                usleep(static_cast<useconds_t>(period / 1000));
-            }
-        });
+    Error applyPowerRequest(DisplayPowerRequest request) {
+        std::lock_guard<std::mutex> lock(mPowerModeLock);
+        if (request == DisplayPowerRequest::Unsupported) {
+            // getDozeSupport=false: do not pretend DIM/ON is hardware doze.
+            return Error::UNSUPPORTED;
+        }
+        if (request == DisplayPowerRequest::Off) {
+            mVsyncPump.setDisplayActive(false);
+            return mDrm->setPowerOff() ? Error::NONE : Error::NO_RESOURCES;
+        }
+        const bool ok = mDrm->setPowerOn(false);
+        mVsyncPump.setDisplayActive(ok && !mDrm->isDisplayOff());
+        return ok ? Error::NONE : Error::NO_RESOURCES;
     }
 
-    void stopVsyncThread() {
+    void dispatchVsync() {
+        if (mDrm->isDisplayOff()) return;
+        struct timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        const int64_t now = static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+        sp<IComposerCallback> cb;
         {
-            std::lock_guard<std::mutex> lock(mVsyncLock);
-            if (!mVsyncThreadRunning) return;
-            mVsyncThreadRunning = false;
+            std::lock_guard<std::mutex> cblock(mCbLock);
+            cb = mCallback;
         }
-        if (mVsyncThread.joinable()) mVsyncThread.join();
+        if (cb) {
+            auto r = cb->onVsync(kPrimaryDisplay, now);
+            (void)r.isOk();
+        }
     }
 
     std::shared_ptr<DrmDisplay> mDrm;
@@ -1990,10 +2127,8 @@ private:
     std::atomic<uint64_t> mFailedFrames{0};
     std::atomic<uint32_t> mLastStrideBytes{0};
 
-    std::mutex mVsyncLock;
-    std::atomic<bool> mVsyncEnabled{false};
-    std::atomic<bool> mVsyncThreadRunning{false};
-    std::thread mVsyncThread;
+    std::mutex mPowerModeLock;
+    VsyncPump mVsyncPump;
 };
 
 /* =========================================================================
@@ -2282,7 +2417,7 @@ static int runFmqProtocolSelfTest(const std::shared_ptr<DrmDisplay>& drm) {
         return 1;
     }
 
-    /* Step 3: Verify setPowerMode(OFF -> DOZE -> ON) transitions update drm->isDisplayOff() */
+    /* Step 3: Explicit self-test DRM mock acknowledges OFF; DOZE is unsupported. */
     if (drm->isDisplayOff()) {
         std::fprintf(stderr, "[FAIL] initial isDisplayOff() expected false\n");
         return 1;
@@ -2292,9 +2427,20 @@ static int runFmqProtocolSelfTest(const std::shared_ptr<DrmDisplay>& drm) {
         std::fprintf(stderr, "[FAIL] setPowerMode(OFF) did not set isDisplayOff=true\n");
         return 1;
     }
-    if (client->setPowerMode(kPrimaryDisplay, IComposerClient::PowerMode::DOZE) != Error::NONE ||
+    bool dozeSupported = true;
+    client->getDozeSupport(kPrimaryDisplay, [&](Error e, bool support) {
+        dozeSupported = (e != Error::NONE || support);
+    });
+    if (dozeSupported ||
+        client->setPowerMode(kPrimaryDisplay, IComposerClient::PowerMode::DOZE) != Error::UNSUPPORTED ||
+        client->setPowerMode_2_2(kPrimaryDisplay, IComposerClient22::PowerMode::DOZE_SUSPEND) != Error::UNSUPPORTED ||
+        !drm->isDisplayOff()) {
+        std::fprintf(stderr, "[FAIL] unsupported DOZE must leave OFF request intact\n");
+        return 1;
+    }
+    if (client->setPowerMode(kPrimaryDisplay, IComposerClient::PowerMode::ON) != Error::NONE ||
         drm->isDisplayOff()) {
-        std::fprintf(stderr, "[FAIL] setPowerMode(DOZE) did not clear isDisplayOff\n");
+        std::fprintf(stderr, "[FAIL] setPowerMode(ON) after unsupported DOZE failed\n");
         return 1;
     }
     if (client->setPowerMode(kPrimaryDisplay, IComposerClient::PowerMode::OFF) != Error::NONE ||
@@ -2354,9 +2500,11 @@ static int runFmqProtocolSelfTest(const std::shared_ptr<DrmDisplay>& drm) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    auto drm = std::make_shared<DrmDisplay>();
+    const bool selfTest = argc > 1 && std::strcmp(argv[1], "--self-test") == 0;
+    // The mock never opens DRM/backlight and the self-test exits before registration.
+    auto drm = std::make_shared<DrmDisplay>(selfTest);
 
-    if (argc > 1 && std::strcmp(argv[1], "--self-test") == 0) {
+    if (selfTest) {
         if (runPlaneLayoutsDecodeSelfTest() != 0) {
             return 1;
         }
@@ -2365,7 +2513,7 @@ int main(int argc, char** argv) {
         }
         sp<IComposer23> svc = new ComposerDrmService(drm);
         std::printf("[PASS] oww251 composer@2.3 DRM/KMS bridge instantiated (%p, %ux%u @ %d ns, "
-                    "Gralloc4 PLANE_LAYOUTS stride=2048 + FMQ + PowerMode + Brightness@2.3 OK)\n",
+                    "Gralloc4 PLANE_LAYOUTS stride=2048 + FMQ + mocked PowerMode + Brightness@2.3 OK)\n",
                     svc.get(), drm->width(), drm->height(), drm->vsyncPeriodNs());
         return 0;
     }

@@ -171,7 +171,18 @@ public:
         }
     }
 
+    static bool isDisplayOffGuardActive() {
+        std::ifstream f("/dev/.oww251_display_off");
+        char c = '0';
+        return (f && (f >> c) && c == '1');
+    }
+
     Return<Status> setLight(Type type, const LightState& state) override {
+        /* Suppress late ramp / stray non-zero backlight writes while composer_drm_bridge
+         * has powered the AMOLED panel OFF (prevents screen staying faintly lit at 5 nits). */
+        if (type == Type::BACKLIGHT && rgbToLuminance(state.color) > 0 && isDisplayOffGuardActive()) {
+            return Status::SUCCESS;
+        }
         AidlHwLightState aidl_state{};
         aidl_state.color = static_cast<int32_t>(state.color);
         aidl_state.flashMode = static_cast<int8_t>(state.flashMode);

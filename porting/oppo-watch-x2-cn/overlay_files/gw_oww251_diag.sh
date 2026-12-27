@@ -6,10 +6,38 @@
 LOG="/cache/oww251_boot.log"
 LOGCAT="/cache/oww251_logcat.log"
 
-# Rotate previous boot log once and drop stale rotated logcat files so boots don't mix
-[ -f "$LOG" ] && mv "$LOG" "${LOG}.prev" 2>/dev/null || true
-[ -f "$LOGCAT" ] && mv "$LOGCAT" "${LOGCAT}.prev" 2>/dev/null || true
-rm -f "${LOGCAT}".[0-9] "${LOGCAT}".[0-9][0-9] 2>/dev/null || true
+# Retain the last boot's active log and its most recent rotated segment.
+# Keep bounded one-boot retention; never silently delete recent pieces if a rename fails.
+# BEGIN GW_A319_TESTABLE_LOG_ROTATION
+rotate_previous_logs() {
+    rotation_ok=1
+    [ -f "$LOG" ] && { mv "$LOG" "${LOG}.prev" 2>/dev/null || rotation_ok=0; }
+    if [ -f "$LOGCAT" ]; then
+        if mv "$LOGCAT" "${LOGCAT}.prev" 2>/dev/null; then
+            if [ -f "${LOGCAT}.1" ]; then
+                mv "${LOGCAT}.1" "${LOGCAT}.prev.1" 2>/dev/null || rotation_ok=0
+            else
+                # Old .prev.1 no longer belongs to the new .prev.
+                rm -f "${LOGCAT}.prev.1" 2>/dev/null || rotation_ok=0
+            fi
+        else
+            rotation_ok=0
+        fi
+    elif [ -f "${LOGCAT}.1" ]; then
+        # Interrupted boot with a rotated segment but no active file.
+        # Keep it, rather than erase recent failure evidence.
+        rotation_ok=0
+    fi
+    if [ "$rotation_ok" = 1 ]; then
+        # As before, drop older rotations only after preserving newest segment.
+        rm -f "${LOGCAT}".[0-9] "${LOGCAT}".[0-9][0-9] 2>/dev/null || rotation_ok=0
+    fi
+    if [ "$rotation_ok" != 1 ]; then
+        echo "WARN: log rotation incomplete; retained recent files (boot boundaries may overlap)" >> "$LOG"
+    fi
+}
+# END GW_A319_TESTABLE_LOG_ROTATION
+rotate_previous_logs
 
 log_hdr() {
     {
@@ -30,45 +58,61 @@ setprop persist.sys.oaflog.enable true 2>/dev/null || true
 CACHE_FREE_KB="$(df -Pk /cache 2>/dev/null | awk 'NR==2 {print $4}' || true)"
 case "${CACHE_FREE_KB:-}" in
     ''|*[!0-9]*)
-        CACHE_FREE_KB="$(stat -f -c '%a %S' /cache 2>/dev/null | awk '{print int(($1 * $2) / 1024)}' || echo 0)"
+        CACHE_FREE_KB="$(stat -f -c '%a %S' /cache 2>/dev/null | awk 'NF==2 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {print int(($1 * $2) / 1024)}' || true)"
         ;;
 esac
+CACHE_FREE_KNOWN=1
 case "${CACHE_FREE_KB:-}" in
-    ''|*[!0-9]*) CACHE_FREE_KB=0 ;;
+    ''|*[!0-9]*) CACHE_FREE_KNOWN=0; CACHE_FREE_KB=0 ;;
 esac
 
-CACHE_BUDGET_KB=0
-LOGCAT_R=4096
-LOGCAT_N=2
-if [ "$CACHE_FREE_KB" -gt 0 ]; then
-    CACHE_BUDGET_KB=$((CACHE_FREE_KB * 60 / 100))
-    FIT_N8=$((CACHE_BUDGET_KB / 8192 - 1))
-    if [ "$FIT_N8" -ge 8 ]; then
-        LOGCAT_R=8192
-        LOGCAT_N=8
-    elif [ "$FIT_N8" -ge 2 ]; then
-        LOGCAT_R=8192
-        LOGCAT_N="$FIT_N8"
-    else
-        LOGCAT_R=4096
-        FIT_N4=$((CACHE_BUDGET_KB / 4096 - 1))
-        if [ "$FIT_N4" -gt 8 ]; then
-            LOGCAT_N=8
-        elif [ "$FIT_N4" -lt 2 ]; then
-            LOGCAT_N=2
+# BEGIN GW_A319_TESTABLE_LOG_BUDGET
+choose_logcat_budget() {
+    known="$1"
+    free_kb="$2"
+    CACHE_BUDGET_KB=0
+    LOGCAT_R=1024
+    LOGCAT_N=1
+    LOGCAT_PERSIST_OK=1
+    if [ "$known" = "1" ]; then
+        # Compute 60% without overflowing an intermediate free*60.
+        CACHE_BUDGET_KB=$((free_kb / 100 * 60 + free_kb % 100 * 60 / 100))
+        if [ "$CACHE_BUDGET_KB" -lt 2 ]; then
+            # No room even for two minimum 1 KiB file segments.
+            # The Android logd buffers/audit remain enabled.
+            LOGCAT_PERSIST_OK=0
+            LOGCAT_R=0
+        elif [ "$CACHE_BUDGET_KB" -lt 12288 ]; then
+            LOGCAT_N=1
+            LOGCAT_R=$((CACHE_BUDGET_KB / 2))
+            [ "$LOGCAT_R" -le 4096 ] || LOGCAT_R=4096
         else
-            LOGCAT_N="$FIT_N4"
+            FIT_N8=$((CACHE_BUDGET_KB / 8192 - 1))
+            if [ "$FIT_N8" -ge 2 ]; then
+                LOGCAT_R=8192
+                LOGCAT_N="$FIT_N8"
+            else
+                LOGCAT_R=4096
+                LOGCAT_N=$((CACHE_BUDGET_KB / 4096 - 1))
+            fi
+            [ "$LOGCAT_N" -le 8 ] || LOGCAT_N=8
         fi
     fi
-fi
+}
+# END GW_A319_TESTABLE_LOG_BUDGET
+choose_logcat_budget "$CACHE_FREE_KNOWN" "$CACHE_FREE_KB"
 
 log_hdr "LOGCAT RECORDER CONFIG"
-echo "cache_free_kb=${CACHE_FREE_KB} budget_60pct_kb=${CACHE_BUDGET_KB} chosen_r=${LOGCAT_R} chosen_n=${LOGCAT_N} max_total_kb=$(((LOGCAT_N + 1) * LOGCAT_R))" >> "$LOG"
+echo "cache_free_known=${CACHE_FREE_KNOWN} cache_free_kb=${CACHE_FREE_KB} budget_60pct_kb=${CACHE_BUDGET_KB} chosen_r=${LOGCAT_R} chosen_n=${LOGCAT_N} max_total_kb=$(((LOGCAT_N + 1) * LOGCAT_R)) persist_ok=${LOGCAT_PERSIST_OK}" >> "$LOG"
 
-# Start continuous background logcat recorder to /cache
+# Keep existing platform buffer sizing and audit behavior; bound only the extra /cache copy.
 if [ -x /system/bin/logcat ]; then
     /system/bin/logcat -G 16M >/dev/null 2>&1 || true
-    /system/bin/logcat -b all -v threadtime -f "$LOGCAT" -r "$LOGCAT_R" -n "$LOGCAT_N" >/dev/null 2>&1 &
+    if [ "$LOGCAT_PERSIST_OK" = "1" ]; then
+        /system/bin/logcat -b all -v threadtime -f "$LOGCAT" -r "$LOGCAT_R" -n "$LOGCAT_N" >/dev/null 2>&1 &
+    else
+        echo "WARN: extra cache log copy unavailable: insufficient space; platform logging retained" >> "$LOG"
+    fi
 fi
 
 ensure_adb_5555() {
@@ -221,7 +265,16 @@ ensure_wifi_modules() {
 
 silence_nfc_erpc_crash() {
     [ -f "$NFC_DONE_FLAG" ] && return 0
-    # OWW251 NfcNci's libnfc_nci_jni.so calls BES2700 init_nfcc_erpc() and SIGSEGVs every 0.8s.
+    if [ -f /system/etc/.gw_nfc_clean_jni ]; then
+        # Clean AOSP 11 libnfc_nci_jni.so staged: ensure com.android.nfc is enabled even on zero-wipe upgrades.
+        if /system/bin/cmd package enable --user 0 com.android.nfc >/dev/null 2>&1; then
+            touch "$NFC_DONE_FLAG" 2>/dev/null || true
+            echo "--- [NFC] Enabled com.android.nfc (clean AOSP 11 JNI -> SM-L705F NXP SNxxx AIDL bridge) ---" >> "$LOG"
+            return 0
+        fi
+        return 1
+    fi
+    # Fallback when clean JNI is absent: disable com.android.nfc to stop BES-eRPC SIGSEGV storm.
     if /system/bin/cmd package disable-user --user 0 com.android.nfc >/dev/null 2>&1; then
         touch "$NFC_DONE_FLAG" 2>/dev/null || true
         echo "--- [NFC] Disabled com.android.nfc (stops BES-eRPC SIGSEGV storm) ---" >> "$LOG"
@@ -375,21 +428,73 @@ ensure_bt_doze_keepalive() {
     done
     # Keep BMManager in SMART mode (0), never dormant BALANCE mode (1).
     /system/bin/cmd settings put system smart_mode_switch 0 >/dev/null 2>&1 || true
-    echo "--- [BT KeepAlive] Whitelisted HeyTap OAF/BT packages from Doze & set smart_mode_switch=0 ---" >> "$LOG"
+    # Disable dock Dream/screensaver so wireless charging never traps display in Doze/stay-on.
+    /system/bin/cmd settings put secure screensaver_enabled 0 >/dev/null 2>&1 || true
+    /system/bin/cmd settings put secure screensaver_activate_on_dock 0 >/dev/null 2>&1 || true
+    /system/bin/cmd settings put secure screensaver_activate_on_sleep 0 >/dev/null 2>&1 || true
+    echo "--- [BT KeepAlive] Whitelisted HeyTap OAF/BT packages from Doze, smart_mode=0, dock screensaver=0 ---" >> "$LOG"
     touch "$BT_KEEPALIVE_DONE_FLAG" 2>/dev/null || true
     return 0
 }
+
+sync_vibrator_intensity() {
+    # Map ColorOS Settings.System.vibrator_level (0=weak, 1=medium, 2=strong) onto Android
+    # VibratorService intensity tiers (1=LOW, 2=MEDIUM, 3=HIGH; cap haptic at LOW/MED so
+    # SM-L705F cs40l26 never blasts 10000 full-gain buzz on routine UI taps).
+    lvl="$(/system/bin/cmd settings get system vibrator_level 2>/dev/null | tr -d '\r\n' || true)"
+    case "$lvl" in
+        0) hi=1; ni=1; ri=1 ;;
+        1) hi=1; ni=2; ri=2 ;;
+        2) hi=2; ni=2; ri=3 ;;
+        *) hi=1; ni=2; ri=2 ;;
+    esac
+    cur_hi="$(/system/bin/cmd settings get system haptic_feedback_intensity 2>/dev/null | tr -d '\r\n' || true)"
+    cur_ni="$(/system/bin/cmd settings get system notification_vibration_intensity 2>/dev/null | tr -d '\r\n' || true)"
+    cur_ri="$(/system/bin/cmd settings get system ring_vibration_intensity 2>/dev/null | tr -d '\r\n' || true)"
+    [ "$cur_hi" = "$hi" ] || /system/bin/cmd settings put system haptic_feedback_intensity "$hi" >/dev/null 2>&1 || true
+    [ "$cur_ni" = "$ni" ] || /system/bin/cmd settings put system notification_vibration_intensity "$ni" >/dev/null 2>&1 || true
+    [ "$cur_ri" = "$ri" ] || /system/bin/cmd settings put system ring_vibration_intensity "$ri" >/dev/null 2>&1 || true
+}
+
+mirror_crashes_to_cache() {
+    CRASH_DIR="/cache/oww251_crashes"
+    mkdir -p "$CRASH_DIR" 2>/dev/null || return 0
+    for f in /data/system/dropbox/*crash* /data/system/dropbox/*tombstone* /data/tombstones/tombstone_*; do
+        [ -f "$f" ] || continue
+        bn="$(basename "$f")"
+        [ -f "${CRASH_DIR}/${bn}" ] && continue
+        sz="$(wc -c < "$f" 2>/dev/null | tr -d ' ' || echo 0)"
+        [ "${sz:-0}" -le 524288 ] || continue
+        cp "$f" "${CRASH_DIR}/${bn}" 2>/dev/null || true
+    done
+    # Keep at most 16 newest crash artifacts so /cache stays bounded
+    ls -t "$CRASH_DIR" 2>/dev/null | tail -n +17 | while read -r old; do
+        [ -n "$old" ] && rm -f "${CRASH_DIR}/${old}" 2>/dev/null || true
+    done
+}
+
+# BEGIN GW_A319_TESTABLE_VERSION
+watch_bezel_version_ok() {
+    case "${1:-}" in ''|*[!0-9]*) return 1 ;; esac
+    case "${2:-}" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$1" -ge "$2" ] 2>/dev/null
+}
+# END GW_A319_TESTABLE_VERSION
 
 ensure_watch_bezel_app() {
     [ -f "$BEZEL_APP_DONE_FLAG" ] && return 0
     [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || return 1
     BEZEL_APK="/system/etc/tools/WatchBezelTune.apk"
-    [ -f "$BEZEL_APK" ] || { touch "$BEZEL_APP_DONE_FLAG" 2>/dev/null || true; return 0; }
+    [ -f "$BEZEL_APK" ] || {
+        echo "--- [Tools] WatchBezelTune APK absent; optional update skipped (not verified installed) ---" >> "$LOG"
+        touch "$BEZEL_APP_DONE_FLAG" 2>/dev/null || true
+        return 0
+    }
     mkdir "$BEZEL_APP_LOCK_DIR" 2>/dev/null || return 0
     rc=1
-    want_ver="2"
+    want_ver="3"
     cur_ver="$(/system/bin/dumpsys package com.gwadvanced.bezeltune 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/' || true)"
-    if [ "$cur_ver" != "$want_ver" ]; then
+    if ! watch_bezel_version_ok "$cur_ver" "$want_ver"; then
         apk_sz="$(wc -c < "$BEZEL_APK" 2>/dev/null | tr -d ' ' || echo 0)"
         inst_out=""
         if [ "${apk_sz:-0}" -gt 0 ]; then
@@ -400,8 +505,10 @@ ensure_watch_bezel_app() {
         fi
         echo "--- [Tools] WatchBezelTune install v${want_ver} (${apk_sz} B, prev=${cur_ver:-none}): ${inst_out} ---" >> "$LOG"
     fi
-    if /system/bin/cmd package path com.gwadvanced.bezeltune 2>/dev/null | grep -q "^package:"; then
-        echo "--- [Tools] WatchBezelTune ready (com.gwadvanced.bezeltune) ---" >> "$LOG"
+    cur_ver="$(/system/bin/dumpsys package com.gwadvanced.bezeltune 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/' || true)"
+    if watch_bezel_version_ok "$cur_ver" "$want_ver" &&
+       /system/bin/cmd package path com.gwadvanced.bezeltune 2>/dev/null | grep -q "^package:"; then
+        echo "--- [Tools] WatchBezelTune ready v${cur_ver} (com.gwadvanced.bezeltune) ---" >> "$LOG"
         touch "$BEZEL_APP_DONE_FLAG" 2>/dev/null || true
         rc=0
     fi
@@ -413,11 +520,18 @@ start_auto_hw_touch_collector() {
     [ -f "$HWLOG_STARTED_FLAG" ] && return 0
     [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || return 1
     [ -x /system/bin/grab_hw_touch_logs.sh ] || return 1
+    # Only run heavy 45s auto hwlog capture on demand (touch /cache/.gw_want_hwlog),
+    # avoiding 45s CPU/battery burn on every normal boot. Manual /sdcard/grab_hw_touch_logs.sh remains available.
+    if [ ! -f /cache/.gw_want_hwlog ]; then
+        touch "$HWLOG_STARTED_FLAG" 2>/dev/null || true
+        return 0
+    fi
     touch "$HWLOG_STARTED_FLAG" 2>/dev/null || true
     (
         sleep 10
         echo "--- [AutoHwLog] Starting 45s live touch/bezel + full hardware capture -> /cache/oww251_hw_touch_logs.tar.gz ---" >> "$LOG"
         /system/bin/sh /system/bin/grab_hw_touch_logs.sh --auto >> "$LOG" 2>&1 || true
+        rm -f /cache/.gw_want_hwlog 2>/dev/null || true
         if [ -f /cache/oww251_hw_touch_logs.done ]; then
             echo "--- [AutoHwLog] Done: $(cat /cache/oww251_hw_touch_logs.done 2>/dev/null) ---" >> "$LOG"
         else
@@ -437,10 +551,13 @@ enable_oobe_skip_mcu() {
     # once OOBE is complete (HeyLauncher dynamically resets step=8 on cold start).
     setup_done="$(/system/bin/cmd settings get secure user_setup_complete 2>/dev/null | tr -d '\r\n' || echo 0)"
     if [ "$setup_done" = "1" ]; then
-        cur_to="$(/system/bin/cmd settings get system screen_off_timeout 2>/dev/null | tr -d '\r\n' || true)"
-        if [ "$cur_to" = "120000" ]; then
-            /system/bin/cmd settings put system screen_off_timeout 15000 >/dev/null 2>&1 || true
-            echo "--- [Power] Restored post-OOBE screen_off_timeout 120000 -> 15000 ---" >> "$LOG"
+        if [ ! -f /dev/.oww251_timeout_norm ]; then
+            cur_to="$(/system/bin/cmd settings get system screen_off_timeout 2>/dev/null | tr -d '\r\n' || true)"
+            if [ "$cur_to" = "120000" ] || [ "$cur_to" = "60000" ]; then
+                /system/bin/cmd settings put system screen_off_timeout 15000 >/dev/null 2>&1 || true
+                echo "--- [Power] Restored post-OOBE screen_off_timeout ${cur_to} -> 15000 ---" >> "$LOG"
+            fi
+            touch /dev/.oww251_timeout_norm 2>/dev/null || true
         fi
         cur_guide="$(/system/bin/cmd settings get global guide_notify_fw_current_step 2>/dev/null | tr -d '\r\n' || true)"
         if [ "$cur_guide" != "10" ] && [ "$cur_guide" != "9" ] && [ "$cur_guide" != "-1" ]; then
@@ -482,8 +599,8 @@ ensure_virtual_bezel || true
 snapshot "T+0s (early core)"
 
 # Fast watcher: set oobe_skip_update_mcu=1, enable virtual bezel (bezel_enable,1),
-# whitelist HeyTap BT/OAF packages from Doze, unlock upper-key Home, silence NfcNci
-# BES-eRPC storm, disable BES2700 RTOS EnterPowerSaverModeService, install
+# whitelist HeyTap BT/OAF packages from Doze, unlock upper-key Home, enable clean NFC,
+# disable BES2700 RTOS EnterPowerSaverModeService, sync vibrator intensity, install
 # BakaSU-Wear.apk, MTManager.apk, WatchBackKey.apk & WatchBezelTune.apk, and mirror
 # /system/bin/grab_hw_touch_logs.sh -> /sdcard/grab_hw_touch_logs.sh on boot_completed.
 (
@@ -497,6 +614,7 @@ snapshot "T+0s (early core)"
         ensure_mt_manager_and_script || true
         ensure_watch_back_app || true
         ensure_watch_bezel_app || true
+        sync_vibrator_intensity || true
         if [ -f "$NFC_DONE_FLAG" ] && [ -f "$RTOS_PS_DONE_FLAG" ] && [ -f "$BT_KEEPALIVE_DONE_FLAG" ] && \
            [ -f "$BEZEL_DONE_FLAG" ] && [ -f "$BAKASU_DONE_FLAG" ] && [ -f "$MT_DONE_FLAG" ] && \
            [ -f "$BACK_DONE_FLAG" ] && [ -f "$BEZEL_APP_DONE_FLAG" ] && \
@@ -520,15 +638,23 @@ for delay in 5 10 15 30 60; do
     ensure_mt_manager_and_script || true
     ensure_watch_back_app || true
     ensure_watch_bezel_app || true
+    sync_vibrator_intensity || true
     start_auto_hw_touch_collector || true
+    mirror_crashes_to_cache || true
     snapshot "T+${delay}s step"
 done
 
-# Ensure the automatic hardware/touch log bundle finishes cleanly before oneshot exits
+# Ensure optional automatic hardware/touch log bundle finishes cleanly
 if [ -n "$HWLOG_PID" ]; then
     wait "$HWLOG_PID" 2>/dev/null || true
 fi
 
-exit 0
+# Stay alive as a near-zero-CPU daemon so init never reaps our background /cache logcat recorder
+# and any later ECG/60s/app crashes in /data/system/dropbox or /data/tombstones are mirrored to /cache.
+while true; do
+    sleep 180
+    sync_vibrator_intensity || true
+    mirror_crashes_to_cache || true
+done
 
 

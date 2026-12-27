@@ -49,8 +49,40 @@ if [ -f "$BAKASU_KSUD_SRC" ]; then
     fi
 fi
 
+# 1b. Always sync pre-extracted /system/reserve/*/lib/arm/*.so into /data/app/*/lib/arm/
+#     (fixes HeyEcg libecglib.so/libecgprocess.so and HeyHealthAssessment libopluslog.so
+#      UnsatisfiedLinkError crashes on both fresh installs and zero-wipe upgrades!)
+sync_reserve_native_libs() {
+    [ -d "$RESERVE_DIR" ] && [ -d "$DATA_APP" ] || return 0
+    synced=0
+    for libdir in "${RESERVE_DIR}"/*/lib/arm; do
+        [ -d "$libdir" ] || continue
+        app_dir="$(dirname "$(dirname "$libdir")")"
+        name="$(basename "$app_dir")"
+        dst_app="${DATA_APP}/${name}"
+        [ -d "$dst_app" ] || continue
+        dst_lib="${dst_app}/lib/arm"
+        mkdir -p "$dst_lib" 2>/dev/null || continue
+        for so in "$libdir"/*.so; do
+            [ -f "$so" ] || continue
+            bn="$(basename "$so")"
+            if [ ! -f "${dst_lib}/${bn}" ]; then
+                if cp "$so" "${dst_lib}/${bn}" 2>/dev/null; then
+                    chmod 0755 "${dst_lib}/${bn}" 2>/dev/null || true
+                    synced=$((synced + 1))
+                fi
+            fi
+        done
+        chown -R 1000:1000 "${dst_app}/lib" 2>/dev/null || true
+        chmod 0755 "${dst_app}/lib" "$dst_lib" 2>/dev/null || true
+        /system/bin/restorecon -RF "${dst_app}/lib" 2>/dev/null || true
+    done
+    [ "$synced" -gt 0 ] && log_msg "Synced ${synced} reserve native JNI .so files into /data/app/*/lib/arm/"
+}
+
 # 2. Seed /system/reserve/* -> /data/app/ once (matches stock /system/bin/preset.sh layout)
 if [ -f "$SENTINEL" ]; then
+    sync_reserve_native_libs
     exit 0
 fi
 
@@ -128,6 +160,7 @@ for src in "${RESERVE_DIR}"/*; do
         chown -R 1000:1000 "$tmp" 2>/dev/null || true
         find "$tmp" -type d -exec chmod 0755 {} + 2>/dev/null || chmod -R 0755 "$tmp" 2>/dev/null || true
         find "$tmp" -type f -exec chmod 0644 {} + 2>/dev/null || true
+        find "$tmp" -type f -name '*.so' -exec chmod 0755 {} + 2>/dev/null || true
         if mv "$tmp" "$dst" 2>/dev/null; then
             /system/bin/restorecon -RF "$dst" 2>/dev/null || true
             copied=$((copied + 1))
@@ -142,6 +175,7 @@ for src in "${RESERVE_DIR}"/*; do
 done
 
 log_msg "Reserve seed complete: tier=${TIER} copied=${copied} skipped=${skipped} failed=${failed}"
+sync_reserve_native_libs
 
 if [ -d "${DATA_APP}/HeyThemeStore" ] && [ "$((copied + skipped))" -gt 0 ]; then
     mkdir -p /data/system 2>/dev/null || true
