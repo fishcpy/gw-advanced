@@ -40,23 +40,25 @@ MT_APK_URL="https://pan.mt2.cn/apk/26122081"
 MT_APK_SHA256="44eb58584727b27161c502b9ced19166121877225ef3e8718904271ffa271058"
 WATCH_BACK_APK="${WATCH_BACK_KEY_APK:-}"
 WATCH_BEZEL_APK="${WATCH_BEZEL_TUNE_APK:-}"
+WATCH_LOGREC_APK="${WATCH_LOG_RECORDER_APK:-}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --oww-parts)       OWW_PARTS="$2"; shift 2 ;;
-        --vendor-selinux)  VENDOR_SELINUX="$2"; shift 2 ;;
-        --odm-selinux)     ODM_SELINUX="$2"; shift 2 ;;
-        --vendor-root)     VENDOR_ROOT="$2"; shift 2 ;;
-        --out-dir)         OUT_DIR="$2"; shift 2 ;;
-        --aosp-src)        AOSP_SRC="$2"; shift 2 ;;
-        --work-dir)        WORK_DIR="$2"; shift 2 ;;
-        --erofs-bin-dir)   EROFS_BIN_DIR="$2"; shift 2 ;;
-        --aosp-bt-lib)     AOSP_BT_LIB="$2"; shift 2 ;;
-        --bakasu-apk)      BAKASU_APK="$2"; shift 2 ;;
-        --mt-manager-apk)  MT_APK="$2"; shift 2 ;;
-        --watch-back-apk)  WATCH_BACK_APK="$2"; shift 2 ;;
-        --watch-bezel-apk) WATCH_BEZEL_APK="$2"; shift 2 ;;
-        --run-full-qemu)   RUN_FULL_QEMU=1; shift ;;
+        --oww-parts)        OWW_PARTS="$2"; shift 2 ;;
+        --vendor-selinux)   VENDOR_SELINUX="$2"; shift 2 ;;
+        --odm-selinux)      ODM_SELINUX="$2"; shift 2 ;;
+        --vendor-root)      VENDOR_ROOT="$2"; shift 2 ;;
+        --out-dir)          OUT_DIR="$2"; shift 2 ;;
+        --aosp-src)         AOSP_SRC="$2"; shift 2 ;;
+        --work-dir)         WORK_DIR="$2"; shift 2 ;;
+        --erofs-bin-dir)    EROFS_BIN_DIR="$2"; shift 2 ;;
+        --aosp-bt-lib)      AOSP_BT_LIB="$2"; shift 2 ;;
+        --bakasu-apk)       BAKASU_APK="$2"; shift 2 ;;
+        --mt-manager-apk)   MT_APK="$2"; shift 2 ;;
+        --watch-back-apk)   WATCH_BACK_APK="$2"; shift 2 ;;
+        --watch-bezel-apk)  WATCH_BEZEL_APK="$2"; shift 2 ;;
+        --watch-logrec-apk) WATCH_LOGREC_APK="$2"; shift 2 ;;
+        --run-full-qemu)    RUN_FULL_QEMU=1; shift ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
 done
@@ -232,6 +234,30 @@ elif [ "$(readlink -f "$WATCH_BEZEL_APK")" != "$(readlink -f "${TOOLS_STAGE_DIR}
 fi
 GOT_BEZEL_SHA="$(sha256sum "${TOOLS_STAGE_DIR}/WatchBezelTune.apk" | awk '{print $1}')"
 echo "[PASS] Staged WatchBezelTune.apk (sha256=${GOT_BEZEL_SHA:0:16}...)"
+
+# Stage standalone WatchLogRecorder.apk ("日志录制" root action+screenshot+log recorder; pure source)
+if [ -z "$WATCH_LOGREC_APK" ]; then
+    for cand in \
+        "${WORK_DIR}/../tools_apks/WatchLogRecorder.apk" \
+        "${WORK_DIR}/../../tools_apks/WatchLogRecorder.apk" \
+        "${TOOLS_STAGE_DIR}/WatchLogRecorder.apk"; do
+        if [ -f "$cand" ]; then
+            WATCH_LOGREC_APK="$cand"
+            break
+        fi
+    done
+fi
+if [ -z "$WATCH_LOGREC_APK" ] || [ ! -f "$WATCH_LOGREC_APK" ]; then
+    WATCH_LOGREC_APK="${TOOLS_STAGE_DIR}/WatchLogRecorder.apk"
+    echo "[INFO] Building WatchLogRecorder.apk from pure source..."
+    bash "${SCRIPT_DIR}/apps/watch_log_recorder/build_apk.sh" \
+        --out "$WATCH_LOGREC_APK" \
+        --keystore "${WORK_DIR}/watchback.jks"
+elif [ "$(readlink -f "$WATCH_LOGREC_APK")" != "$(readlink -f "${TOOLS_STAGE_DIR}/WatchLogRecorder.apk")" ]; then
+    cp -f "$WATCH_LOGREC_APK" "${TOOLS_STAGE_DIR}/WatchLogRecorder.apk"
+fi
+GOT_LOGREC_SHA="$(sha256sum "${TOOLS_STAGE_DIR}/WatchLogRecorder.apk" | awk '{print $1}')"
+echo "[PASS] Staged WatchLogRecorder.apk (sha256=${GOT_LOGREC_SHA:0:16}...)"
 
 # Pre-extract ARM32 JNI .so libs from reserve health APKs (HeyEcg, HeyHealthAssessment,
 # HeyResearch, HeyStress) into /system/reserve/<App>/lib/arm/ so gw_seed_reserve.sh
@@ -554,9 +580,9 @@ fi
     cat > MANIFEST.env <<EOF
 DONOR=oppo-watch-x2-cn-oww251-11-a.319
 TARGET=sm-l705f-l705fxxs3bzf4
-VERSION=oww251-a319-stage2-v0.3.8
-MILESTONE=STAGE2_COLOROS17_A319_TRUESCREENOFF_UEVENTCHARGE_BZF4CURRENT_TOUCH_ARBITER_HR_ECG_60S_HEALTHSYNC_ESIM_ZEROWIPE
-STATUS=STAGE2_A319_V038_VERIFIED
+VERSION=oww251-a319-stage2-v0.3.9
+MILESTONE=STAGE2_COLOROS17_A319_TRUESCREENOFF_UEVENTCHARGE_BZF4CURRENT_TOUCH_ARBITER_HR_ECG_60S_HEALTHSYNC_ESIM_LOGRECORDER
+STATUS=STAGE2_A319_V039_VERIFIED
 FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-fec2-rsa4096
 SYSTEM_BYTES=$(stat -c%s system.img)
 SYSTEM_EXT_BYTES=$(stat -c%s system_ext.img)

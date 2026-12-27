@@ -214,6 +214,8 @@ BACK_DONE_FLAG="/dev/.oww251_watchback_checked"
 BACK_LOCK_DIR="/dev/.oww251_watchback_lock"
 BEZEL_APP_DONE_FLAG="/dev/.oww251_watchbezel_checked"
 BEZEL_APP_LOCK_DIR="/dev/.oww251_watchbezel_lock"
+LOGREC_APP_DONE_FLAG="/dev/.oww251_watchlogrec_checked"
+LOGREC_APP_LOCK_DIR="/dev/.oww251_watchlogrec_lock"
 RTOS_PS_DONE_FLAG="/dev/.oww251_rtos_ps_disabled"
 BT_KEEPALIVE_DONE_FLAG="/dev/.oww251_bt_keepalive_done"
 BEZEL_DONE_FLAG="/dev/.oww251_bezel_enabled"
@@ -516,6 +518,46 @@ ensure_watch_bezel_app() {
     return "$rc"
 }
 
+ensure_watch_log_recorder_app() {
+    [ -f "$LOGREC_APP_DONE_FLAG" ] && return 0
+    [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || return 1
+    LOGREC_APK="/system/etc/tools/WatchLogRecorder.apk"
+    [ -f "$LOGREC_APK" ] || {
+        echo "--- [Tools] WatchLogRecorder APK absent; optional update skipped ---" >> "$LOG"
+        touch "$LOGREC_APP_DONE_FLAG" 2>/dev/null || true
+        return 0
+    }
+    mkdir "$LOGREC_APP_LOCK_DIR" 2>/dev/null || return 0
+    rc=1
+    want_ver="1"
+    cur_ver="$(/system/bin/dumpsys package com.gwadvanced.logrecorder 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/' || true)"
+    if ! watch_bezel_version_ok "$cur_ver" "$want_ver"; then
+        apk_sz="$(wc -c < "$LOGREC_APK" 2>/dev/null | tr -d ' ' || echo 0)"
+        inst_out=""
+        if [ "${apk_sz:-0}" -gt 0 ]; then
+            inst_out="$(/system/bin/cmd package install -r -S "$apk_sz" < "$LOGREC_APK" 2>&1 || true)"
+        fi
+        if ! echo "$inst_out" | grep -qi "Success"; then
+            inst_out="$(/system/bin/pm install -r "$LOGREC_APK" 2>&1 || true)"
+        fi
+        echo "--- [Tools] WatchLogRecorder install v${want_ver} (${apk_sz} B, prev=${cur_ver:-none}): ${inst_out} ---" >> "$LOG"
+    fi
+    cur_ver="$(/system/bin/dumpsys package com.gwadvanced.logrecorder 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/' || true)"
+    if watch_bezel_version_ok "$cur_ver" "$want_ver" &&
+       /system/bin/cmd package path com.gwadvanced.logrecorder 2>/dev/null | grep -q "^package:"; then
+        /system/bin/cmd deviceidle whitelist +com.gwadvanced.logrecorder >/dev/null 2>&1 || true
+        /system/bin/cmd appops set com.gwadvanced.logrecorder RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true
+        /system/bin/cmd appops set com.gwadvanced.logrecorder RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true
+        /system/bin/pm grant com.gwadvanced.logrecorder android.permission.WRITE_EXTERNAL_STORAGE >/dev/null 2>&1 || true
+        /system/bin/pm grant com.gwadvanced.logrecorder android.permission.READ_EXTERNAL_STORAGE >/dev/null 2>&1 || true
+        echo "--- [Tools] WatchLogRecorder ready v${cur_ver} (com.gwadvanced.logrecorder) ---" >> "$LOG"
+        touch "$LOGREC_APP_DONE_FLAG" 2>/dev/null || true
+        rc=0
+    fi
+    rmdir "$LOGREC_APP_LOCK_DIR" 2>/dev/null || true
+    return "$rc"
+}
+
 start_auto_hw_touch_collector() {
     [ -f "$HWLOG_STARTED_FLAG" ] && return 0
     [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || return 1
@@ -601,8 +643,8 @@ snapshot "T+0s (early core)"
 # Fast watcher: set oobe_skip_update_mcu=1, enable virtual bezel (bezel_enable,1),
 # whitelist HeyTap BT/OAF packages from Doze, unlock upper-key Home, enable clean NFC,
 # disable BES2700 RTOS EnterPowerSaverModeService, sync vibrator intensity, install
-# BakaSU-Wear.apk, MTManager.apk, WatchBackKey.apk & WatchBezelTune.apk, and mirror
-# /system/bin/grab_hw_touch_logs.sh -> /sdcard/grab_hw_touch_logs.sh on boot_completed.
+# BakaSU-Wear.apk, MTManager.apk, WatchBackKey.apk, WatchBezelTune.apk & WatchLogRecorder.apk,
+# and mirror /system/bin/grab_hw_touch_logs.sh -> /sdcard/grab_hw_touch_logs.sh on boot_completed.
 (
     i=0
     while [ "$i" -lt 120 ]; do
@@ -614,10 +656,11 @@ snapshot "T+0s (early core)"
         ensure_mt_manager_and_script || true
         ensure_watch_back_app || true
         ensure_watch_bezel_app || true
+        ensure_watch_log_recorder_app || true
         sync_vibrator_intensity || true
         if [ -f "$NFC_DONE_FLAG" ] && [ -f "$RTOS_PS_DONE_FLAG" ] && [ -f "$BT_KEEPALIVE_DONE_FLAG" ] && \
            [ -f "$BEZEL_DONE_FLAG" ] && [ -f "$BAKASU_DONE_FLAG" ] && [ -f "$MT_DONE_FLAG" ] && \
-           [ -f "$BACK_DONE_FLAG" ] && [ -f "$BEZEL_APP_DONE_FLAG" ] && \
+           [ -f "$BACK_DONE_FLAG" ] && [ -f "$BEZEL_APP_DONE_FLAG" ] && [ -f "$LOGREC_APP_DONE_FLAG" ] && \
            [ "$(/system/bin/cmd settings get global oobe_skip_update_mcu 2>/dev/null | tr -d '\r\n' || true)" = "1" ]; then
             break
         fi
@@ -638,6 +681,7 @@ for delay in 5 10 15 30 60; do
     ensure_mt_manager_and_script || true
     ensure_watch_back_app || true
     ensure_watch_bezel_app || true
+    ensure_watch_log_recorder_app || true
     sync_vibrator_intensity || true
     start_auto_hw_touch_collector || true
     mirror_crashes_to_cache || true

@@ -1484,13 +1484,13 @@ def test_a319_v031_config_and_bundle():
         assert sk["persist.sys.oaf.support"] == "true"
         assert sk["ro.gw_port.donor"] == "oppo-watch-x2-cn-oww251-11-a.319"
         assert sk["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
-        assert sk["ro.gw_port.patch"] == "v0.3.8"
+        assert sk["ro.gw_port.patch"] == "v0.3.9"
 
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
     assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
     assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
 
-    # Retain all v0.2.25..v0.3.8 files/dirs
+    # Retain all v0.2.25..v0.3.9 files/dirs
     added_dirs = {d["path"] for d in sys_part["add_dirs"]}
     for req_dir in ("second_stage_resources", "system/etc/bakasu", "system/etc/tools"):
         assert req_dir in added_dirs
@@ -1510,6 +1510,7 @@ def test_a319_v031_config_and_bundle():
         "system/etc/tools/MTManager.apk",
         "system/etc/tools/WatchBackKey.apk",
         "system/etc/tools/WatchBezelTune.apk",
+        "system/etc/tools/WatchLogRecorder.apk",
         "system/bin/grab_hw_touch_logs.sh",
         "system/lib/libstagefright.so",
         "system/lib/libsensorservice.so",
@@ -1535,18 +1536,21 @@ def test_a319_v031_config_and_bundle():
     assert "preadapt_config_a319.json" in bundle_a319
     assert "gw_oww251_port_a319.rc" in bundle_a319
     assert "DONOR=oppo-watch-x2-cn-oww251-11-a.319" in bundle_a319
-    assert "VERSION=oww251-a319-stage2-v0.3.8" in bundle_a319
-    assert "TRUESCREENOFF_UEVENTCHARGE_BZF4CURRENT_TOUCH_ARBITER_HR_ECG_60S_HEALTHSYNC_ESIM_ZEROWIPE" in bundle_a319
+    assert "VERSION=oww251-a319-stage2-v0.3.9" in bundle_a319
+    assert "LOGRECORDER" in bundle_a319
     assert "--watch-back-apk" in bundle_a319
     assert "--watch-bezel-apk" in bundle_a319
+    assert "--watch-logrec-apk" in bundle_a319
     assert "WatchBackKey.apk" in bundle_a319
     assert "WatchBezelTune.apk" in bundle_a319
+    assert "WatchLogRecorder.apk" in bundle_a319
     assert "898cb340d3ed54637f7c49a79bca2e1d902a46229fd4cc6e2b874576674c6ff7" in bundle_a319
     assert "0e1916d83d6aca3f464888ac035e765fdbe3d07eb26469d6b1b96f5fcba98a77" in bundle_a319
     assert "44eb58584727b27161c502b9ced19166121877225ef3e8718904271ffa271058" in bundle_a319
     assert (PORT_DIR / "install.sh").is_file()
     install_txt = (PORT_DIR / "install.sh").read_text(encoding="utf-8")
-    assert "/sdcard/oww251_a319_stage2_v0.3.8" in install_txt
+    assert "/sdcard/oww251_a319_stage2_v0.3.9" in install_txt
+    assert install_txt.index("oww251_a319_stage2_v0.3.9") < install_txt.index("oww251_a319_stage2_v0.3.8")
     assert install_txt.index("oww251_a319_stage2_v0.3.8") < install_txt.index("oww251_a319_stage2_v0.3.7")
     assert install_txt.index("oww251_a319_stage2_v0.3.7") < install_txt.index("oww251_a319_stage2_v0.3.6")
     assert install_txt.index("oww251_a319_stage2_v0.3.6") < install_txt.index("oww251_a319_stage2_v0.3.5")
