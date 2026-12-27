@@ -29,9 +29,15 @@
 #define LOG_TAG "oww251-composer-drm"
 
 #include <android/hardware/graphics/common/1.0/types.h>
+#include <android/hardware/graphics/common/1.1/types.h>
+#include <android/hardware/graphics/common/1.2/types.h>
 #include <android/hardware/graphics/composer/2.1/IComposer.h>
 #include <android/hardware/graphics/composer/2.1/IComposerCallback.h>
 #include <android/hardware/graphics/composer/2.1/IComposerClient.h>
+#include <android/hardware/graphics/composer/2.2/IComposer.h>
+#include <android/hardware/graphics/composer/2.2/IComposerClient.h>
+#include <android/hardware/graphics/composer/2.3/IComposer.h>
+#include <android/hardware/graphics/composer/2.3/IComposerClient.h>
 #include <android/hardware/graphics/mapper/4.0/IMapper.h>
 #include <cutils/native_handle.h>
 #include <drm/drm.h>
@@ -66,6 +72,8 @@
 #include <vector>
 
 using android::sp;
+using android::hardware::hidl_array;
+using android::hardware::hidl_bitfield;
 using android::hardware::hidl_handle;
 using android::hardware::hidl_string;
 using android::hardware::hidl_vec;
@@ -78,6 +86,14 @@ using android::hardware::graphics::common::V1_0::ColorMode;
 using android::hardware::graphics::common::V1_0::Dataspace;
 using android::hardware::graphics::common::V1_0::Hdr;
 using android::hardware::graphics::common::V1_0::PixelFormat;
+using ColorMode11 = android::hardware::graphics::common::V1_1::ColorMode;
+using Dataspace11 = android::hardware::graphics::common::V1_1::Dataspace;
+using PixelFormat11 = android::hardware::graphics::common::V1_1::PixelFormat;
+using RenderIntent11 = android::hardware::graphics::common::V1_1::RenderIntent;
+using ColorMode12 = android::hardware::graphics::common::V1_2::ColorMode;
+using Dataspace12 = android::hardware::graphics::common::V1_2::Dataspace;
+using Hdr12 = android::hardware::graphics::common::V1_2::Hdr;
+using PixelFormat12 = android::hardware::graphics::common::V1_2::PixelFormat;
 using android::hardware::graphics::composer::V2_1::Config;
 using android::hardware::graphics::composer::V2_1::Display;
 using android::hardware::graphics::composer::V2_1::Error;
@@ -85,6 +101,10 @@ using android::hardware::graphics::composer::V2_1::IComposer;
 using android::hardware::graphics::composer::V2_1::IComposerCallback;
 using android::hardware::graphics::composer::V2_1::IComposerClient;
 using android::hardware::graphics::composer::V2_1::Layer;
+using IComposer22 = android::hardware::graphics::composer::V2_2::IComposer;
+using IComposerClient22 = android::hardware::graphics::composer::V2_2::IComposerClient;
+using IComposer23 = android::hardware::graphics::composer::V2_3::IComposer;
+using IComposerClient23 = android::hardware::graphics::composer::V2_3::IComposerClient;
 using Mapper4 = android::hardware::graphics::mapper::V4_0::IMapper;
 using Mapper4Error = android::hardware::graphics::mapper::V4_0::Error;
 
@@ -391,6 +411,51 @@ public:
                 return;
             }
         }
+    }
+
+    int readMaxBacklight() const {
+        static const char* kMaxPaths[] = {
+            "/sys/class/backlight/panel/max_brightness",
+            "/sys/class/backlight/panel0-backlight/max_brightness",
+        };
+        for (const char* p : kMaxPaths) {
+            std::ifstream ifs(p);
+            if (ifs) {
+                int val = 0;
+                if (ifs >> val && val > 0) return val;
+            }
+        }
+        return 599; /* SM-L705F SDC_408034 default max_brightness */
+    }
+
+    int lastBrightnessLevel() const {
+        std::lock_guard<std::mutex> lock(mLock);
+        return mSavedBacklight;
+    }
+
+    /* Map SurfaceFlinger / LightsService float brightness ([-1.0f] = off, [0.0f..1.0f] = level)
+     * to SM-L705F /sys/class/backlight/panel/brightness (0..599). Uses a smooth perceptual
+     * gamma curve (pow(b, 1.35)) so indoor low/mid levels remain finely adjustable while
+     * 1.0 reaches full outdoor HBM brightness. */
+    int setDisplayBrightnessFloat(float brightness) {
+        std::lock_guard<std::mutex> lock(mLock);
+        if (std::isnan(brightness)) {
+            return -1;
+        }
+        int level = 0;
+        if (brightness < 0.0f || brightness == 0.0f) {
+            level = 0;
+        } else {
+            const float clamped = std::min(1.0f, std::max(0.0f, brightness));
+            const int maxBl = readMaxBacklight();
+            const double scaled = std::pow(static_cast<double>(clamped), 1.35) * static_cast<double>(maxBl);
+            level = std::max(1, std::min(maxBl, static_cast<int>(std::lround(scaled))));
+            mSavedBacklight = level;
+        }
+        if (!mDisplayOff.load(std::memory_order_acquire) || level == 0) {
+            setBacklight(level);
+        }
+        return level;
     }
 
     void setBlPower(int blank) {
@@ -936,9 +1001,9 @@ static std::unique_ptr<ComposerCommandQueue> createCommandQueue(size_t numWords)
 }
 
 /* =========================================================================
- * HIDL IComposerClient@2.1 Implementation
+ * HIDL IComposerClient@2.3 Implementation (extends @2.2 and @2.1)
  * ========================================================================= */
-class ComposerDrmClient : public IComposerClient {
+class ComposerDrmClient : public IComposerClient23 {
 public:
     explicit ComposerDrmClient(std::shared_ptr<DrmDisplay> drm)
         : mDrm(std::move(drm)),
@@ -1121,11 +1186,14 @@ public:
         return (mode == ColorMode::NATIVE) ? Error::NONE : Error::UNSUPPORTED;
     }
 
-    Return<Error> setPowerMode(Display display, PowerMode mode) override {
+    Return<Error> setPowerMode(
+            Display display,
+            ::android::hardware::graphics::composer::V2_1::IComposerClient::PowerMode mode) override {
+        using PowerMode21 = ::android::hardware::graphics::composer::V2_1::IComposerClient::PowerMode;
         if (display != kPrimaryDisplay) return Error::BAD_DISPLAY;
-        if (mode == PowerMode::OFF) {
+        if (mode == PowerMode21::OFF) {
             mDrm->setPowerOff();
-        } else if (mode == PowerMode::DOZE || mode == PowerMode::DOZE_SUSPEND) {
+        } else if (mode == PowerMode21::DOZE || mode == PowerMode21::DOZE_SUSPEND) {
             mDrm->setPowerOn(true);
         } else {
             mDrm->setPowerOn(false);
@@ -1230,6 +1298,276 @@ public:
         }
         _hidl_cb(Error::NONE, outQueueChanged, outLength, hidlOutHandles);
         return Void();
+    }
+
+    /* ----- IComposerClient@2.2 methods ----- */
+    Return<void> getPerFrameMetadataKeys(Display display,
+                                         getPerFrameMetadataKeys_cb _hidl_cb) override {
+        if (display != kPrimaryDisplay) {
+            _hidl_cb(Error::BAD_DISPLAY, {});
+            return Void();
+        }
+        _hidl_cb(Error::UNSUPPORTED, {});
+        return Void();
+    }
+
+    Return<void> getReadbackBufferAttributes(Display display,
+                                             getReadbackBufferAttributes_cb _hidl_cb) override {
+        if (display != kPrimaryDisplay) {
+            _hidl_cb(Error::BAD_DISPLAY, PixelFormat11::RGBA_8888, Dataspace11::UNKNOWN);
+            return Void();
+        }
+        _hidl_cb(Error::UNSUPPORTED, PixelFormat11::RGBA_8888, Dataspace11::UNKNOWN);
+        return Void();
+    }
+
+    Return<void> getReadbackBufferFence(Display display,
+                                        getReadbackBufferFence_cb _hidl_cb) override {
+        if (display != kPrimaryDisplay) {
+            _hidl_cb(Error::BAD_DISPLAY, hidl_handle());
+            return Void();
+        }
+        _hidl_cb(Error::UNSUPPORTED, hidl_handle());
+        return Void();
+    }
+
+    Return<Error> setReadbackBuffer(Display display, const hidl_handle&,
+                                    const hidl_handle&) override {
+        return (display != kPrimaryDisplay) ? Error::BAD_DISPLAY : Error::UNSUPPORTED;
+    }
+
+    Return<void> createVirtualDisplay_2_2(uint32_t, uint32_t, PixelFormat11, uint32_t,
+                                          createVirtualDisplay_2_2_cb _hidl_cb) override {
+        _hidl_cb(Error::NO_RESOURCES, 0, PixelFormat11::RGBA_8888);
+        return Void();
+    }
+
+    Return<Error> getClientTargetSupport_2_2(Display display, uint32_t width, uint32_t height,
+                                             PixelFormat11 format, Dataspace11) override {
+        if (display != kPrimaryDisplay) return Error::BAD_DISPLAY;
+        if (width != mDrm->width() || height != mDrm->height()) return Error::UNSUPPORTED;
+        if (format != PixelFormat11::RGBA_8888 && format != PixelFormat11::RGBX_8888) {
+            return Error::UNSUPPORTED;
+        }
+        return Error::NONE;
+    }
+
+    Return<Error> setPowerMode_2_2(Display display, IComposerClient22::PowerMode mode) override {
+        if (display != kPrimaryDisplay) return Error::BAD_DISPLAY;
+        if (mode == IComposerClient22::PowerMode::OFF) {
+            mDrm->setPowerOff();
+        } else if (mode == IComposerClient22::PowerMode::DOZE ||
+                   mode == IComposerClient22::PowerMode::DOZE_SUSPEND) {
+            mDrm->setPowerOn(true);
+        } else {
+            mDrm->setPowerOn(false);
+        }
+        return Error::NONE;
+    }
+
+    Return<void> getColorModes_2_2(Display display, getColorModes_2_2_cb _hidl_cb) override {
+        if (display != kPrimaryDisplay) {
+            _hidl_cb(Error::BAD_DISPLAY, {});
+            return Void();
+        }
+        hidl_vec<ColorMode11> modes = {ColorMode11::NATIVE};
+        _hidl_cb(Error::NONE, modes);
+        return Void();
+    }
+
+    Return<void> getRenderIntents(Display display, ColorMode11 mode,
+                                  getRenderIntents_cb _hidl_cb) override {
+        if (display != kPrimaryDisplay) {
+            _hidl_cb(Error::BAD_DISPLAY, {});
+            return Void();
+        }
+        if (mode != ColorMode11::NATIVE) {
+            _hidl_cb(Error::UNSUPPORTED, {});
+            return Void();
+        }
+        hidl_vec<RenderIntent11> intents = {RenderIntent11::COLORIMETRIC};
+        _hidl_cb(Error::NONE, intents);
+        return Void();
+    }
+
+    Return<Error> setColorMode_2_2(Display display, ColorMode11 mode,
+                                   RenderIntent11 intent) override {
+        if (display != kPrimaryDisplay) return Error::BAD_DISPLAY;
+        if (mode != ColorMode11::NATIVE || intent != RenderIntent11::COLORIMETRIC) {
+            return Error::UNSUPPORTED;
+        }
+        return Error::NONE;
+    }
+
+    Return<void> getDataspaceSaturationMatrix(Dataspace11 dataspace,
+                                              getDataspaceSaturationMatrix_cb _hidl_cb) override {
+        hidl_array<float, 4, 4> mat;
+        for (size_t r = 0; r < 4; ++r) {
+            for (size_t c = 0; c < 4; ++c) {
+                mat[r][c] = (r == c) ? 1.0f : 0.0f;
+            }
+        }
+        if (dataspace != Dataspace11::SRGB_LINEAR) {
+            _hidl_cb(Error::BAD_PARAMETER, mat);
+            return Void();
+        }
+        _hidl_cb(Error::NONE, mat);
+        return Void();
+    }
+
+    Return<void> executeCommands_2_2(uint32_t inLength,
+                                     const hidl_vec<hidl_handle>& inHandles,
+                                     executeCommands_2_2_cb _hidl_cb) override {
+        return executeCommands(inLength, inHandles, _hidl_cb);
+    }
+
+    /* ----- IComposerClient@2.3 methods (native setDisplayBrightness for LightsService!) ----- */
+    Return<void> getDisplayIdentificationData(Display display,
+                                              getDisplayIdentificationData_cb _hidl_cb) override {
+        if (display != kPrimaryDisplay) {
+            _hidl_cb(Error::BAD_DISPLAY, 0, {});
+            return Void();
+        }
+        _hidl_cb(Error::UNSUPPORTED, 0, {});
+        return Void();
+    }
+
+    Return<void> getReadbackBufferAttributes_2_3(
+            Display display, getReadbackBufferAttributes_2_3_cb _hidl_cb) override {
+        if (display != kPrimaryDisplay) {
+            _hidl_cb(Error::BAD_DISPLAY, PixelFormat12::RGBA_8888, Dataspace12::UNKNOWN);
+            return Void();
+        }
+        _hidl_cb(Error::UNSUPPORTED, PixelFormat12::RGBA_8888, Dataspace12::UNKNOWN);
+        return Void();
+    }
+
+    Return<Error> getClientTargetSupport_2_3(Display display, uint32_t width, uint32_t height,
+                                             PixelFormat12 format, Dataspace12) override {
+        if (display != kPrimaryDisplay) return Error::BAD_DISPLAY;
+        if (width != mDrm->width() || height != mDrm->height()) return Error::UNSUPPORTED;
+        if (format != PixelFormat12::RGBA_8888 && format != PixelFormat12::RGBX_8888) {
+            return Error::UNSUPPORTED;
+        }
+        return Error::NONE;
+    }
+
+    Return<void> getDisplayedContentSamplingAttributes(
+            Display display, getDisplayedContentSamplingAttributes_cb _hidl_cb) override {
+        if (display != kPrimaryDisplay) {
+            _hidl_cb(Error::BAD_DISPLAY, PixelFormat12::RGBA_8888, Dataspace12::UNKNOWN, 0);
+            return Void();
+        }
+        _hidl_cb(Error::UNSUPPORTED, PixelFormat12::RGBA_8888, Dataspace12::UNKNOWN, 0);
+        return Void();
+    }
+
+    Return<Error> setDisplayedContentSamplingEnabled(
+            Display display, DisplayedContentSampling,
+            hidl_bitfield<FormatColorComponent>, uint64_t) override {
+        return (display != kPrimaryDisplay) ? Error::BAD_DISPLAY : Error::UNSUPPORTED;
+    }
+
+    Return<void> getDisplayedContentSample(Display display, uint64_t, uint64_t,
+                                           getDisplayedContentSample_cb _hidl_cb) override {
+        if (display != kPrimaryDisplay) {
+            _hidl_cb(Error::BAD_DISPLAY, 0, {}, {}, {}, {});
+            return Void();
+        }
+        _hidl_cb(Error::UNSUPPORTED, 0, {}, {}, {}, {});
+        return Void();
+    }
+
+    Return<void> executeCommands_2_3(uint32_t inLength,
+                                     const hidl_vec<hidl_handle>& inHandles,
+                                     executeCommands_2_3_cb _hidl_cb) override {
+        return executeCommands(inLength, inHandles, _hidl_cb);
+    }
+
+    Return<void> getRenderIntents_2_3(Display display, ColorMode12 mode,
+                                      getRenderIntents_2_3_cb _hidl_cb) override {
+        if (display != kPrimaryDisplay) {
+            _hidl_cb(Error::BAD_DISPLAY, {});
+            return Void();
+        }
+        if (mode != ColorMode12::NATIVE) {
+            _hidl_cb(Error::UNSUPPORTED, {});
+            return Void();
+        }
+        hidl_vec<RenderIntent11> intents = {RenderIntent11::COLORIMETRIC};
+        _hidl_cb(Error::NONE, intents);
+        return Void();
+    }
+
+    Return<void> getColorModes_2_3(Display display, getColorModes_2_3_cb _hidl_cb) override {
+        if (display != kPrimaryDisplay) {
+            _hidl_cb(Error::BAD_DISPLAY, {});
+            return Void();
+        }
+        hidl_vec<ColorMode12> modes = {ColorMode12::NATIVE};
+        _hidl_cb(Error::NONE, modes);
+        return Void();
+    }
+
+    Return<Error> setColorMode_2_3(Display display, ColorMode12 mode,
+                                   RenderIntent11 intent) override {
+        if (display != kPrimaryDisplay) return Error::BAD_DISPLAY;
+        if (mode != ColorMode12::NATIVE || intent != RenderIntent11::COLORIMETRIC) {
+            return Error::UNSUPPORTED;
+        }
+        return Error::NONE;
+    }
+
+    Return<void> getDisplayCapabilities(Display display,
+                                        getDisplayCapabilities_cb _hidl_cb) override {
+        if (display != kPrimaryDisplay) {
+            _hidl_cb(Error::BAD_DISPLAY, {});
+            return Void();
+        }
+        hidl_vec<DisplayCapability> caps = {DisplayCapability::BRIGHTNESS};
+        _hidl_cb(Error::NONE, caps);
+        return Void();
+    }
+
+    Return<void> getPerFrameMetadataKeys_2_3(
+            Display display, getPerFrameMetadataKeys_2_3_cb _hidl_cb) override {
+        if (display != kPrimaryDisplay) {
+            _hidl_cb(Error::BAD_DISPLAY, {});
+            return Void();
+        }
+        _hidl_cb(Error::UNSUPPORTED, {});
+        return Void();
+    }
+
+    Return<void> getHdrCapabilities_2_3(Display display,
+                                        getHdrCapabilities_2_3_cb _hidl_cb) override {
+        if (display != kPrimaryDisplay) {
+            _hidl_cb(Error::BAD_DISPLAY, {}, 0.0f, 0.0f, 0.0f);
+            return Void();
+        }
+        _hidl_cb(Error::NONE, hidl_vec<Hdr12>(), 500.0f, 500.0f, 0.0f);
+        return Void();
+    }
+
+    Return<void> getDisplayBrightnessSupport(
+            Display display, getDisplayBrightnessSupport_cb _hidl_cb) override {
+        if (display != kPrimaryDisplay) {
+            _hidl_cb(Error::BAD_DISPLAY, false);
+            return Void();
+        }
+        _hidl_cb(Error::NONE, true);
+        return Void();
+    }
+
+    Return<Error> setDisplayBrightness(Display display, float brightness) override {
+        if (display != kPrimaryDisplay) return Error::BAD_DISPLAY;
+        if (std::isnan(brightness) || (brightness < 0.0f && brightness != -1.0f) || brightness > 1.0f) {
+            return Error::BAD_PARAMETER;
+        }
+        const int level = mDrm->setDisplayBrightnessFloat(brightness);
+        ALOGD("setDisplayBrightness(%.3f) -> sysfs level=%d (off=%d)",
+              brightness, level, mDrm->isDisplayOff() ? 1 : 0);
+        return (level >= 0) ? Error::NONE : Error::BAD_PARAMETER;
     }
 
     uint64_t presentedFrames() const { return mPresentedFrames.load(); }
@@ -1659,9 +1997,9 @@ private:
 };
 
 /* =========================================================================
- * HIDL IComposer@2.1 Service Root
+ * HIDL IComposer@2.3 Service Root (registers @2.3, @2.2, and @2.1)
  * ========================================================================= */
-class ComposerDrmService : public IComposer {
+class ComposerDrmService : public IComposer23 {
 public:
     explicit ComposerDrmService(std::shared_ptr<DrmDisplay> drm) : mDrm(std::move(drm)) {}
 
@@ -1684,12 +2022,13 @@ public:
                 cpu_fb = c->usingCpuFallback();
             }
         }
-        char buf[352];
+        char buf[384];
         std::snprintf(buf, sizeof(buf),
-                      "oww251-composer-drm: %ux%u @ %d ns (Exynos W1000 /dev/dri/card0, fd=%d, "
-                      "power=%s, frames=%llu, failed=%llu, stride=%u, path=%s)\n",
+                      "oww251-composer-drm@2.3: %ux%u @ %d ns (Exynos W1000 /dev/dri/card0, fd=%d, "
+                      "power=%s, bl=%d, frames=%llu, failed=%llu, stride=%u, path=%s)\n",
                       mDrm->width(), mDrm->height(), mDrm->vsyncPeriodNs(), mDrm->fd(),
                       mDrm->isDisplayOff() ? "off" : "on",
+                      mDrm->lastBrightnessLevel(),
                       static_cast<unsigned long long>(ok_frames),
                       static_cast<unsigned long long>(fail_frames),
                       stride, cpu_fb ? "cpu-dumb" : "prime-zc");
@@ -1698,6 +2037,17 @@ public:
     }
 
     Return<void> createClient(createClient_cb _hidl_cb) override {
+        std::lock_guard<std::mutex> lock(mClientLock);
+        if (mDrm->fd() < 0) {
+            mDrm->init();
+        }
+        sp<ComposerDrmClient> client = new ComposerDrmClient(mDrm);
+        mClient = client;
+        _hidl_cb(Error::NONE, client);
+        return Void();
+    }
+
+    Return<void> createClient_2_3(createClient_2_3_cb _hidl_cb) override {
         std::lock_guard<std::mutex> lock(mClientLock);
         if (mDrm->fd() < 0) {
             mDrm->init();
@@ -1954,6 +2304,50 @@ static int runFmqProtocolSelfTest(const std::shared_ptr<DrmDisplay>& drm) {
         std::fprintf(stderr, "[FAIL] setPowerMode(OFF->ON) round-trip failed\n");
         return 1;
     }
+
+    /* Step 4: Verify composer@2.3 brightness capability & calibrated setDisplayBrightness */
+    bool brSupport = false;
+    Error brErr = Error::UNSUPPORTED;
+    client->getDisplayBrightnessSupport(kPrimaryDisplay, [&](Error e, bool sup) {
+        brErr = e;
+        brSupport = sup;
+    });
+    if (brErr != Error::NONE || !brSupport) {
+        std::fprintf(stderr, "[FAIL] getDisplayBrightnessSupport err=%d sup=%d\n",
+                     static_cast<int>(brErr), brSupport ? 1 : 0);
+        return 1;
+    }
+    bool hasBrCap = false;
+    client->getDisplayCapabilities(
+        kPrimaryDisplay,
+        [&](Error e, const hidl_vec<IComposerClient23::DisplayCapability>& caps) {
+            if (e == Error::NONE) {
+                for (auto c : caps) {
+                    if (c == IComposerClient23::DisplayCapability::BRIGHTNESS) hasBrCap = true;
+                }
+            }
+        });
+    if (!hasBrCap) {
+        std::fprintf(stderr, "[FAIL] getDisplayCapabilities missing BRIGHTNESS\n");
+        return 1;
+    }
+    if (client->setDisplayBrightness(kPrimaryDisplay, 0.5f) != Error::NONE ||
+        drm->lastBrightnessLevel() <= 100 || drm->lastBrightnessLevel() >= 500) {
+        std::fprintf(stderr, "[FAIL] setDisplayBrightness(0.5) unexpected level=%d\n",
+                     drm->lastBrightnessLevel());
+        return 1;
+    }
+    if (client->setDisplayBrightness(kPrimaryDisplay, 1.0f) != Error::NONE ||
+        drm->lastBrightnessLevel() != 599) {
+        std::fprintf(stderr, "[FAIL] setDisplayBrightness(1.0) unexpected level=%d\n",
+                     drm->lastBrightnessLevel());
+        return 1;
+    }
+    if (client->setDisplayBrightness(kPrimaryDisplay, -1.0f) != Error::NONE ||
+        client->setDisplayBrightness(kPrimaryDisplay, 2.0f) != Error::BAD_PARAMETER) {
+        std::fprintf(stderr, "[FAIL] setDisplayBrightness(-1.0 / 2.0) edge case failed\n");
+        return 1;
+    }
     return 0;
 }
 
@@ -1969,9 +2363,9 @@ int main(int argc, char** argv) {
         if (runFmqProtocolSelfTest(drm) != 0) {
             return 1;
         }
-        sp<IComposer> svc = new ComposerDrmService(drm);
-        std::printf("[PASS] oww251 composer@2.1 DRM/KMS bridge instantiated (%p, %ux%u @ %d ns, "
-                    "Gralloc4 PLANE_LAYOUTS stride=2048 + FMQ + DRM PowerMode OFF/DOZE/ON OK)\n",
+        sp<IComposer23> svc = new ComposerDrmService(drm);
+        std::printf("[PASS] oww251 composer@2.3 DRM/KMS bridge instantiated (%p, %ux%u @ %d ns, "
+                    "Gralloc4 PLANE_LAYOUTS stride=2048 + FMQ + PowerMode + Brightness@2.3 OK)\n",
                     svc.get(), drm->width(), drm->height(), drm->vsyncPeriodNs());
         return 0;
     }
@@ -1990,19 +2384,19 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    ALOGI("Starting OWW251 HIDL composer@2.1 DRM/KMS bridge for SM-L705F");
+    ALOGI("Starting OWW251 HIDL composer@2.3 DRM/KMS bridge for SM-L705F");
     if (!drm->init()) {
         ALOGW("Initial /dev/dri/card0 open failed; will retry lazily on createClient/present");
     }
 
     android::hardware::configureRpcThreadpool(4, true);
-    sp<IComposer> service = new ComposerDrmService(drm);
+    sp<IComposer23> service = new ComposerDrmService(drm);
     android::status_t st = service->registerAsService("default");
     if (st != android::OK) {
-        ALOGE("Failed to register android.hardware.graphics.composer@2.1::IComposer/default: %d", st);
+        ALOGE("Failed to register android.hardware.graphics.composer@2.3::IComposer/default: %d", st);
         return 1;
     }
-    ALOGI("Registered android.hardware.graphics.composer@2.1::IComposer/default");
+    ALOGI("Registered android.hardware.graphics.composer@2.3::IComposer/default");
     android::hardware::joinRpcThreadpool();
     return 0;
 }

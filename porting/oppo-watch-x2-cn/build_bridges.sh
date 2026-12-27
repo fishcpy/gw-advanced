@@ -110,6 +110,8 @@ LINK_LIBS=(
     android.hardware.graphics.mapper@3.0.so
     android.hardware.graphics.mapper@4.0.so
     android.hardware.graphics.composer@2.1.so
+    android.hardware.graphics.composer@2.2.so
+    android.hardware.graphics.composer@2.3.so
     android.hardware.graphics.common@1.0.so
     android.hardware.graphics.common@1.1.so
     android.hardware.graphics.common@1.2.so
@@ -178,6 +180,8 @@ for pkg in \
     android.hardware.graphics.allocator@4.0 \
     android.hardware.graphics.mapper@4.0 \
     android.hardware.graphics.composer@2.1 \
+    android.hardware.graphics.composer@2.2 \
+    android.hardware.graphics.composer@2.3 \
     android.hardware.keymaster@4.0 \
     android.hardware.health@1.0 \
     android.hardware.health@2.0 \
@@ -376,7 +380,11 @@ link_exe "$OBJ/allocator_bridge.o" "$BIN_OUT/android.hardware.graphics.allocator
 
 "$CLANGPP" "${CXX_BASE_FLAGS[@]}" -c "$SCRIPT_DIR/hal_bridges/composer_drm_bridge/composer_drm_bridge.cpp" -o "$OBJ/composer_drm_bridge.o"
 link_exe "$OBJ/composer_drm_bridge.o" "$BIN_OUT/android.hardware.graphics.composer@2.1-service.bridge" \
+    -l:android.hardware.graphics.composer@2.3.so \
+    -l:android.hardware.graphics.composer@2.2.so \
     -l:android.hardware.graphics.composer@2.1.so \
+    -l:android.hardware.graphics.common@1.2.so \
+    -l:android.hardware.graphics.common@1.1.so \
     -l:android.hardware.graphics.common@1.0.so \
     -l:android.hardware.graphics.mapper@4.0.so \
     -lhidlbase -lfmq -ldrm -lsync -lcutils -lutils -llog
@@ -488,11 +496,16 @@ link_exe "$OBJ/supplicant13_bridge.o" "$BIN_OUT/android.hardware.wifi.supplicant
     -l:android.hardware.wifi.supplicant@1.0.so \
     -lhidlbase -lbinder_ndk -lcutils -lutils -llog
 
-echo "=== Built Artifacts (3 shims + 13 bridge binaries) ==="
+# 14. Virtual bezel enhancer daemon (right-semicircle filter + global uinput scroll/rotary + UDP 47321)
+"$CLANGPP" "${CXX_BASE_FLAGS[@]}" -c "$SCRIPT_DIR/hal_bridges/bezel_daemon/gw_bezel_daemon.cpp" -o "$OBJ/gw_bezel_daemon.o"
+link_exe "$OBJ/gw_bezel_daemon.o" "$BIN_OUT/gw_bezel_daemon" \
+    -llog
+
+echo "=== Built Artifacts (shims + 14 bridge/daemon binaries) ==="
 ls -lh "$LIB_OUT" "$BIN_OUT"
 
 if [ "$RUN_QEMU_TESTS" -eq 1 ] && command -v qemu-arm-static >/dev/null 2>&1; then
-    echo "=== [4/5] Running ARM32 --self-test verification on all 13 bridges under qemu-arm-static ==="
+    echo "=== [4/5] Running ARM32 --self-test verification on all 14 bridges/daemons under qemu-arm-static ==="
     QROOT="$WORK/qemu_test_root"
     rm -rf "$QROOT"
     mkdir -p "$QROOT/system/bin" "$QROOT/system/lib" "$QROOT/tmp"
@@ -581,7 +594,8 @@ EOF
         android.hardware.sensors@2.1-service.bridge \
         android.hardware.audio@6.0-service.bridge \
         android.hardware.wifi@1.4-service.bridge \
-        android.hardware.wifi.supplicant@1.3-service.bridge; do
+        android.hardware.wifi.supplicant@1.3-service.bridge \
+        gw_bezel_daemon; do
         PRELOAD_ARGS=()
         if [ "$exe" = "android.hardware.graphics.allocator@4.0-service.bridge" ] || \
            [ "$exe" = "android.hardware.sensors@2.1-service.bridge" ]; then
@@ -592,7 +606,7 @@ EOF
         unshare -Urpf env LD_LIBRARY_PATH=/system/lib "${PRELOAD_ARGS[@]}" \
             qemu-arm-static -L "$QROOT" "$BIN_OUT/$exe" --self-test
     done
-    echo "=== ALL 13/13 BRIDGE BINARIES PASSED ARM32 QEMU SELF-TEST ==="
+    echo "=== ALL 14/14 BRIDGE/DAEMON BINARIES PASSED ARM32 QEMU SELF-TEST ==="
 
     echo "=== [4b/5] Verifying libbacktrace.so bootconfig shim + libbacktrac0.so forwarding in QEMU ==="
     mkdir -p "$QROOT/proc"

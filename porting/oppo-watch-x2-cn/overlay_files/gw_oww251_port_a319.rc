@@ -133,6 +133,13 @@ service oww_thermal_bridge /system/bin/hw/android.hardware.thermal@2.0-service.b
     group system
     seclabel u:r:gw_oww251_bridge:s0
 
+# SM-L705F virtual bezel enhancer daemon (right-arc filter + global uinput touch/rotary + UDP 47321)
+service gw_bezel_daemon /system/bin/gw_bezel_daemon
+    class main
+    user root
+    group root input inet
+    seclabel u:r:gw_oww251_bridge:s0
+
 # -----------------------------------------------------------------------------
 # 4. Boot Triggers: Stage-1 Display/ADB :5555 + Stage-2 Audio/Memfd/Wi-Fi
 #    Note: ro.debuggable MUST remain 0 (init.s5e5535.rc:375 activates kgdboc on

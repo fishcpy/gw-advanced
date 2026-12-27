@@ -168,6 +168,9 @@ MT_DONE_FLAG="/dev/.oww251_mt_checked"
 MT_LOCK_DIR="/dev/.oww251_mt_lock"
 BACK_DONE_FLAG="/dev/.oww251_watchback_checked"
 BACK_LOCK_DIR="/dev/.oww251_watchback_lock"
+BEZEL_APP_DONE_FLAG="/dev/.oww251_watchbezel_checked"
+BEZEL_APP_LOCK_DIR="/dev/.oww251_watchbezel_lock"
+RTOS_PS_DONE_FLAG="/dev/.oww251_rtos_ps_disabled"
 BEZEL_DONE_FLAG="/dev/.oww251_bezel_enabled"
 HWLOG_STARTED_FLAG="/dev/.oww251_hwlog_started"
 HWLOG_PID=""
@@ -343,6 +346,48 @@ ensure_watch_back_app() {
     return "$rc"
 }
 
+disable_rtos_powersaver() {
+    [ -f "$RTOS_PS_DONE_FLAG" ] && return 0
+    # OPPO Long-Battery ("长续航模式") invokes EnterPowerSaverModeService ->
+    # PowerManager.shutdown("ENTER_WRIST_BAND_MODE") expecting BES2700 RTOS handoff,
+    # which hangs/freezes SM-L705F. Disabling this service component prevents accidental
+    # freezes when tapping Long-Battery in QuickCenter or Settings without affecting SystemUI.
+    if /system/bin/cmd package disable --user 0 \
+        com.heytap.wearable.systemui/com.heytap.wearable.systemui.powersaver.EnterPowerSaverModeService >/dev/null 2>&1; then
+        touch "$RTOS_PS_DONE_FLAG" 2>/dev/null || true
+        echo "--- [Power] Disabled BES2700 RTOS EnterPowerSaverModeService (prevents Long-Battery freeze) ---" >> "$LOG"
+        return 0
+    fi
+    return 1
+}
+
+ensure_watch_bezel_app() {
+    [ -f "$BEZEL_APP_DONE_FLAG" ] && return 0
+    [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || return 1
+    BEZEL_APK="/system/etc/tools/WatchBezelTune.apk"
+    [ -f "$BEZEL_APK" ] || { touch "$BEZEL_APP_DONE_FLAG" 2>/dev/null || true; return 0; }
+    mkdir "$BEZEL_APP_LOCK_DIR" 2>/dev/null || return 0
+    rc=1
+    if ! /system/bin/cmd package path com.gwadvanced.bezeltune 2>/dev/null | grep -q "^package:"; then
+        apk_sz="$(wc -c < "$BEZEL_APK" 2>/dev/null | tr -d ' ' || echo 0)"
+        inst_out=""
+        if [ "${apk_sz:-0}" -gt 0 ]; then
+            inst_out="$(/system/bin/cmd package install -r -S "$apk_sz" < "$BEZEL_APK" 2>&1 || true)"
+        fi
+        if ! echo "$inst_out" | grep -qi "Success"; then
+            inst_out="$(/system/bin/pm install -r "$BEZEL_APK" 2>&1 || true)"
+        fi
+        echo "--- [Tools] WatchBezelTune install (${apk_sz} B): ${inst_out} ---" >> "$LOG"
+    fi
+    if /system/bin/cmd package path com.gwadvanced.bezeltune 2>/dev/null | grep -q "^package:"; then
+        echo "--- [Tools] WatchBezelTune ready (com.gwadvanced.bezeltune) ---" >> "$LOG"
+        touch "$BEZEL_APP_DONE_FLAG" 2>/dev/null || true
+        rc=0
+    fi
+    rmdir "$BEZEL_APP_LOCK_DIR" 2>/dev/null || true
+    return "$rc"
+}
+
 start_auto_hw_touch_collector() {
     [ -f "$HWLOG_STARTED_FLAG" ] && return 0
     [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || return 1
@@ -410,19 +455,22 @@ ensure_virtual_bezel || true
 snapshot "T+0s (early core)"
 
 # Fast watcher: set oobe_skip_update_mcu=1, enable virtual bezel (bezel_enable,1),
-# silence NfcNci BES-eRPC storm, install BakaSU-Wear.apk, MTManager.apk & WatchBackKey.apk,
+# silence NfcNci BES-eRPC storm, disable BES2700 RTOS EnterPowerSaverModeService,
+# install BakaSU-Wear.apk, MTManager.apk, WatchBackKey.apk & WatchBezelTune.apk,
 # and mirror /system/bin/grab_hw_touch_logs.sh -> /sdcard/grab_hw_touch_logs.sh on boot_completed.
 (
     i=0
     while [ "$i" -lt 120 ]; do
         enable_oobe_skip_mcu || true
+        disable_rtos_powersaver || true
         ensure_virtual_bezel || true
         ensure_bakasu_manager || true
         ensure_mt_manager_and_script || true
         ensure_watch_back_app || true
-        if [ -f "$NFC_DONE_FLAG" ] && [ -f "$BEZEL_DONE_FLAG" ] && \
+        ensure_watch_bezel_app || true
+        if [ -f "$NFC_DONE_FLAG" ] && [ -f "$RTOS_PS_DONE_FLAG" ] && [ -f "$BEZEL_DONE_FLAG" ] && \
            [ -f "$BAKASU_DONE_FLAG" ] && [ -f "$MT_DONE_FLAG" ] && \
-           [ -f "$BACK_DONE_FLAG" ] && \
+           [ -f "$BACK_DONE_FLAG" ] && [ -f "$BEZEL_APP_DONE_FLAG" ] && \
            [ "$(/system/bin/cmd settings get global oobe_skip_update_mcu 2>/dev/null | tr -d '\r\n' || true)" = "1" ]; then
             break
         fi
@@ -437,9 +485,11 @@ for delay in 5 10 15 30 60; do
     ensure_wifi_modules || true
     ensure_virtual_bezel || true
     enable_oobe_skip_mcu || true
+    disable_rtos_powersaver || true
     ensure_bakasu_manager || true
     ensure_mt_manager_and_script || true
     ensure_watch_back_app || true
+    ensure_watch_bezel_app || true
     start_auto_hw_touch_collector || true
     snapshot "T+${delay}s step"
 done

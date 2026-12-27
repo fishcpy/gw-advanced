@@ -36,7 +36,7 @@ EXPECTED_STAGE2_BINS = [
 
 EXPECTED_MANIFEST_HALS = {
     ("android.hardware.graphics.allocator", "4.0", "IAllocator"),
-    ("android.hardware.graphics.composer", "2.1", "IComposer"),
+    ("android.hardware.graphics.composer", "2.3", "IComposer"),
     ("android.hardware.keymaster", "4.0", "IKeymasterDevice"),
     ("android.hardware.health", "2.1", "IHealth"),
     ("android.hardware.sensors", "2.1", "ISensors"),
@@ -1485,13 +1485,13 @@ def test_a319_v031_config_and_bundle():
         assert sk["persist.sys.oaf.support"] == "true"
         assert sk["ro.gw_port.donor"] == "oppo-watch-x2-cn-oww251-11-a.319"
         assert sk["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
-        assert sk["ro.gw_port.patch"] == "v0.3.5"
+        assert sk["ro.gw_port.patch"] == "v0.3.6"
 
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
     assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
     assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
 
-    # Retain all v0.2.25..v0.3.5 files/dirs
+    # Retain all v0.2.25..v0.3.6 files/dirs
     added_dirs = {d["path"] for d in sys_part["add_dirs"]}
     for req_dir in ("second_stage_resources", "system/etc/bakasu", "system/etc/tools"):
         assert req_dir in added_dirs
@@ -1501,12 +1501,16 @@ def test_a319_v031_config_and_bundle():
         "system/usr/keylayout/s2mpw05-power-keys.kl",
         "system/usr/keylayout/gpio_keys.kl",
         "system/usr/idc/detent_bezel.idc",
+        "system/usr/idc/gw_bezel_touch.idc",
+        "system/usr/idc/gw_bezel_rotary.idc",
+        "system/bin/gw_bezel_daemon",
         "system/etc/permissions/android.hardware.wifi.direct.xml",
         "system/bin/gw_seed_reserve.sh",
         "system/etc/bakasu/BakaSU-Wear.apk",
         "system/etc/bakasu/ksud",
         "system/etc/tools/MTManager.apk",
         "system/etc/tools/WatchBackKey.apk",
+        "system/etc/tools/WatchBezelTune.apk",
         "system/bin/grab_hw_touch_logs.sh",
         "system/lib/libstagefright.so",
         "system/lib/libsensorservice.so",
@@ -1523,16 +1527,19 @@ def test_a319_v031_config_and_bundle():
     assert "OWW251_11_A.125" not in rc_a319
     assert rc_a319.count("setprop sys.build.display.id OWW251_11_A.319") == 2
     assert "exec u:r:gw_oww251_bridge:s0 root root -- /system/bin/gw_seed_reserve.sh" in rc_a319
+    assert "service gw_bezel_daemon /system/bin/gw_bezel_daemon" in rc_a319
 
     # Bundle builder invariants
     bundle_a319 = (PORT_DIR / "build_dsu_bundle_a319.sh").read_text(encoding="utf-8")
     assert "preadapt_config_a319.json" in bundle_a319
     assert "gw_oww251_port_a319.rc" in bundle_a319
     assert "DONOR=oppo-watch-x2-cn-oww251-11-a.319" in bundle_a319
-    assert "VERSION=oww251-a319-stage2-v0.3.5" in bundle_a319
-    assert "WATCHBACK_DRM_POWEROFF_NAVIF1_ANCS_OOBE_HEALTHSYNC" in bundle_a319
+    assert "VERSION=oww251-a319-stage2-v0.3.6" in bundle_a319
+    assert "BRIGHTNESS_AUTOLUX_GLOBALBEZEL_SLEEPMODE_POWERSAVERGUARD" in bundle_a319
     assert "--watch-back-apk" in bundle_a319
+    assert "--watch-bezel-apk" in bundle_a319
     assert "WatchBackKey.apk" in bundle_a319
+    assert "WatchBezelTune.apk" in bundle_a319
     assert "898cb340d3ed54637f7c49a79bca2e1d902a46229fd4cc6e2b874576674c6ff7" in bundle_a319
     assert "0e1916d83d6aca3f464888ac035e765fdbe3d07eb26469d6b1b96f5fcba98a77" in bundle_a319
     assert "44eb58584727b27161c502b9ced19166121877225ef3e8718904271ffa271058" in bundle_a319
@@ -1749,4 +1756,54 @@ def test_v031_sensorhub_bridge_and_fusionlight_patch(tmp_path):
     assert "(allow gw_oww251_bridge power_service (service_manager (find)))" in se_py
     assert "(allow gw_oww251_bridge system_server (fd (use)))" in se_py
     assert "(allow system_server gw_oww251_bridge (fd (use)))" in se_py
+
+
+def test_a319_v036_brightness_bezel_sleep_powersaver() -> None:
+    """Verify v0.3.6 fixes: composer@2.3 brightness, LIGHT auto-lux sentinel, Sleep/DND MCU echo, powersaver guard, and global right-arc bezel daemon + WatchBezelTune app."""
+    # 1. Composer@2.3 native setDisplayBrightness + VINTF + SELinux sysfs_lcd_writable
+    comp_cpp = (BRIDGES_DIR / "composer_drm_bridge" / "composer_drm_bridge.cpp").read_text(encoding="utf-8")
+    for sym in (
+        "getDisplayBrightnessSupport",
+        "getDisplayCapabilities",
+        "DisplayCapability::BRIGHTNESS",
+        "setDisplayBrightness",
+        "setDisplayBrightnessFloat",
+    ):
+        assert sym in comp_cpp, f"Missing {sym} in composer_drm_bridge.cpp"
+
+    # 2. Sensors@2.1 LIGHT event valid-light sentinel (values[5]=-1.0f, values[9]=0.0f)
+    sens_cpp = (BRIDGES_DIR / "sensors_bridge" / "sensors21_bridge_service.cpp").read_text(encoding="utf-8")
+    assert "dst->u.data[5] = -1.0f" in sens_cpp
+    assert "dst->u.data[9] = 0.0f" in sens_cpp
+
+    # 3. DCC stub Sleep Mode (3329 id=5 -> 3383) & DND (3329 id=23 -> 3407)
+    dcc_cpp = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
+    for sym in ("3329", "3383", "3407", "mSleepSyncCnt"):
+        assert sym in dcc_cpp, f"Missing {sym} in dccservice_stub.cpp"
+
+    # 4. Powersaver RTOS freeze guard + WatchBezelTune auto-installer in gw_oww251_diag.sh
+    diag_sh = (OVERLAY_DIR / "gw_oww251_diag.sh").read_text(encoding="utf-8")
+    assert "disable_rtos_powersaver" in diag_sh
+    assert "EnterPowerSaverModeService" in diag_sh
+    assert "ensure_watch_bezel_app" in diag_sh
+    assert "WatchBezelTune.apk" in diag_sh
+    assert "com.gwadvanced.bezeltune" in diag_sh
+
+    # 5. Virtual bezel enhancer daemon + uinput .idc + standalone WatchBezelTune source
+    bezel_cpp = (BRIDGES_DIR / "bezel_daemon" / "gw_bezel_daemon.cpp").read_text(encoding="utf-8")
+    for sym in ("EVIOCGRAB", "detent_bezel", "gw_bezel_touch", "gw_bezel_rotary", "isAngleInArc", "47321"):
+        assert sym in bezel_cpp, f"Missing {sym} in gw_bezel_daemon.cpp"
+    assert (OVERLAY_DIR / "gw_bezel_touch.idc").is_file()
+    assert (OVERLAY_DIR / "gw_bezel_rotary.idc").is_file()
+    assert (PORT_DIR / "apps" / "watch_bezel_tune" / "AndroidManifest.xml").is_file()
+    assert (PORT_DIR / "apps" / "watch_bezel_tune" / "build_apk.sh").is_file()
+    bezel_java = (PORT_DIR / "apps" / "watch_bezel_tune" / "src" / "com" / "gwadvanced" / "bezeltune" / "MainActivity.java").read_text(encoding="utf-8")
+    assert "47321" in bezel_java and "right_only" in bezel_java
+
+    # 6. SELinux allow rules for backlight sysfs_lcd_writable and bezel daemon uinput/input/UDP/conf
+    se_py = SELINUX_SCRIPT.read_text(encoding="utf-8")
+    assert "sysfs_lcd_writable" in se_py
+    assert "uhid_device" in se_py
+    assert "/system/bin/gw_bezel_daemon" in se_py
+
 

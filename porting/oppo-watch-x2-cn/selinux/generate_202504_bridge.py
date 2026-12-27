@@ -343,6 +343,21 @@ def generate_bridge(
     )
 
     all_known_types = existing_types | {"gw_oww251_bridge"}
+    if "sysfs_lcd_writable" in all_known_types:
+        lines.append("(allow gw_oww251_bridge sysfs_lcd_writable (file (open read write getattr)))")
+    if "input_device" in all_known_types:
+        lines.append("(allow gw_oww251_bridge input_device (dir (search read open getattr)))")
+        lines.append("(allow gw_oww251_bridge input_device (chr_file (ioctl read open getattr)))")
+    if "uhid_device" in all_known_types:
+        lines.append("(allow gw_oww251_bridge uhid_device (chr_file (ioctl read write open getattr)))")
+    if "system_data_file" in all_known_types:
+        lines.append("(allow gw_oww251_bridge system_data_file (dir (add_name remove_name write search open read getattr)))")
+        lines.append("(allow gw_oww251_bridge system_data_file (file (create read write unlink rename getattr setattr open)))")
+    lines.append("(allow gw_oww251_bridge self (udp_socket (create ioctl read write getattr setattr bind connect getopt setopt shutdown)))")
+    if "node" in all_known_types:
+        lines.append("(allow gw_oww251_bridge node (udp_socket (node_bind)))")
+    if "port" in all_known_types:
+        lines.append("(allow gw_oww251_bridge port (udp_socket (name_bind)))")
     if "deamonserver_service" in all_known_types:
         lines.append("(allow gw_oww251_bridge deamonserver_service (service_manager (add find)))")
         if "system_server" in all_known_types:
@@ -509,6 +524,7 @@ def main() -> None:
                 "/system/bin/hw/android\\.hardware\\.nfc@1\\.2-service\\.bridge                   u:object_r:gw_oww251_bridge_exec:s0",
                 "/system/bin/hw/android\\.hardware\\.thermal@2\\.0-service\\.bridge               u:object_r:gw_oww251_bridge_exec:s0",
                 "/system/bin/dccservice_stub                                                      u:object_r:gw_oww251_bridge_exec:s0",
+                "/system/bin/gw_bezel_daemon                                                      u:object_r:gw_oww251_bridge_exec:s0",
                 "/system/bin/gw_oww251_diag\\.sh                                                  u:object_r:gw_oww251_bridge_exec:s0",
                 "/system/bin/gw_seed_reserve\\.sh                                                 u:object_r:gw_oww251_bridge_exec:s0",
                 "# --- Linux 6.1 DMA-BUF heaps (SM-L705F mediacodec / gralloc4 / surfaceflinger) ---",

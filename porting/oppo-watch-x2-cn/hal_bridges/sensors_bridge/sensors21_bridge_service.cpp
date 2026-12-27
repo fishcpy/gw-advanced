@@ -651,6 +651,20 @@ static void convertAidlEventToHidl(const AidlSensorEvent& src, V2_1::Event* dst)
             std::memcpy(dst->u.data.data(), src.payload.u.data.values, 16 * sizeof(float));
             break;
     }
+
+    /* OWW251 A.319 AutomaticBrightnessController$6.onSensorChanged drops the first 3
+     * SENSOR_TYPE_LIGHT events whenever values[9] > 0.0f || values[5] >= 0.0f (OPPO's
+     * under-display FusionLight sets values[5] < 0.0f when valid). On SM-L705F, STK31E15
+     * Light is an ON_CHANGE sensor providing standard lux in u.data[0] with u.data[5]==0,
+     * causing auto-brightness to discard the initial lux reading and stall at ambientLux=-1.
+     * OWW251 libsensorservice::convertToSensorEvent copies all 16 floats for TYPE_LIGHT, so
+     * setting u.data[5] = -1.0f and u.data[9] = 0.0f feeds real calibrated lux straight through. */
+    if (src.sensorType == static_cast<int32_t>(V2_1::SensorType::LIGHT)) {
+        const float lux = dst->u.scalar;
+        dst->u.data[0] = lux;
+        dst->u.data[5] = -1.0f;
+        dst->u.data[9] = 0.0f;
+    }
 }
 
 static void convertHidlEventToAidl(const V2_1::Event& src, AidlSensorEvent* dst) {

@@ -39,22 +39,24 @@ MT_APK="${MT_MANAGER_APK:-}"
 MT_APK_URL="https://pan.mt2.cn/apk/26122081"
 MT_APK_SHA256="44eb58584727b27161c502b9ced19166121877225ef3e8718904271ffa271058"
 WATCH_BACK_APK="${WATCH_BACK_KEY_APK:-}"
+WATCH_BEZEL_APK="${WATCH_BEZEL_TUNE_APK:-}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --oww-parts)      OWW_PARTS="$2"; shift 2 ;;
-        --vendor-selinux) VENDOR_SELINUX="$2"; shift 2 ;;
-        --odm-selinux)    ODM_SELINUX="$2"; shift 2 ;;
-        --vendor-root)    VENDOR_ROOT="$2"; shift 2 ;;
-        --out-dir)        OUT_DIR="$2"; shift 2 ;;
-        --aosp-src)       AOSP_SRC="$2"; shift 2 ;;
-        --work-dir)       WORK_DIR="$2"; shift 2 ;;
-        --erofs-bin-dir)  EROFS_BIN_DIR="$2"; shift 2 ;;
-        --aosp-bt-lib)    AOSP_BT_LIB="$2"; shift 2 ;;
-        --bakasu-apk)     BAKASU_APK="$2"; shift 2 ;;
-        --mt-manager-apk) MT_APK="$2"; shift 2 ;;
-        --watch-back-apk) WATCH_BACK_APK="$2"; shift 2 ;;
-        --run-full-qemu)  RUN_FULL_QEMU=1; shift ;;
+        --oww-parts)       OWW_PARTS="$2"; shift 2 ;;
+        --vendor-selinux)  VENDOR_SELINUX="$2"; shift 2 ;;
+        --odm-selinux)     ODM_SELINUX="$2"; shift 2 ;;
+        --vendor-root)     VENDOR_ROOT="$2"; shift 2 ;;
+        --out-dir)         OUT_DIR="$2"; shift 2 ;;
+        --aosp-src)        AOSP_SRC="$2"; shift 2 ;;
+        --work-dir)        WORK_DIR="$2"; shift 2 ;;
+        --erofs-bin-dir)   EROFS_BIN_DIR="$2"; shift 2 ;;
+        --aosp-bt-lib)     AOSP_BT_LIB="$2"; shift 2 ;;
+        --bakasu-apk)      BAKASU_APK="$2"; shift 2 ;;
+        --mt-manager-apk)  MT_APK="$2"; shift 2 ;;
+        --watch-back-apk)  WATCH_BACK_APK="$2"; shift 2 ;;
+        --watch-bezel-apk) WATCH_BEZEL_APK="$2"; shift 2 ;;
+        --run-full-qemu)   RUN_FULL_QEMU=1; shift ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
 done
@@ -207,8 +209,32 @@ fi
 GOT_BACK_SHA="$(sha256sum "${TOOLS_STAGE_DIR}/WatchBackKey.apk" | awk '{print $1}')"
 echo "[PASS] Staged WatchBackKey.apk (sha256=${GOT_BACK_SHA:0:16}...)"
 
+# Stage standalone WatchBezelTune.apk ("表圈调节" Wear companion app; built from pure source)
+if [ -z "$WATCH_BEZEL_APK" ]; then
+    for cand in \
+        "${TOOLS_STAGE_DIR}/WatchBezelTune.apk" \
+        "${WORK_DIR}/../tools_apks/WatchBezelTune.apk" \
+        "${WORK_DIR}/../../tools_apks/WatchBezelTune.apk"; do
+        if [ -f "$cand" ]; then
+            WATCH_BEZEL_APK="$cand"
+            break
+        fi
+    done
+fi
+if [ -z "$WATCH_BEZEL_APK" ] || [ ! -f "$WATCH_BEZEL_APK" ]; then
+    WATCH_BEZEL_APK="${TOOLS_STAGE_DIR}/WatchBezelTune.apk"
+    echo "[INFO] Building WatchBezelTune.apk from pure source..."
+    bash "${SCRIPT_DIR}/apps/watch_bezel_tune/build_apk.sh" \
+        --out "$WATCH_BEZEL_APK" \
+        --keystore "${WORK_DIR}/watchback.jks"
+elif [ "$(readlink -f "$WATCH_BEZEL_APK")" != "$(readlink -f "${TOOLS_STAGE_DIR}/WatchBezelTune.apk")" ]; then
+    cp -f "$WATCH_BEZEL_APK" "${TOOLS_STAGE_DIR}/WatchBezelTune.apk"
+fi
+GOT_BEZEL_SHA="$(sha256sum "${TOOLS_STAGE_DIR}/WatchBezelTune.apk" | awk '{print $1}')"
+echo "[PASS] Staged WatchBezelTune.apk (sha256=${GOT_BEZEL_SHA:0:16}...)"
+
 echo "========================================================================"
-echo "STEP 2/6: Focused checks (xmllint + composer/dcc QEMU --self-test)"
+echo "STEP 2/6: Focused checks (xmllint + composer/sensors/dcc/bezel QEMU --self-test)"
 echo "========================================================================"
 if command -v xmllint >/dev/null 2>&1; then
     xmllint --noout "${SCRIPT_DIR}/overlay_files/oww251_bridges.xml"
@@ -231,6 +257,35 @@ if [ "$RUN_FULL_QEMU" -eq 0 ] && command -v qemu-arm-static >/dev/null 2>&1; the
     cp "$SYSROOT/bin/linker" "$QROOT/system/bin/linker"
     cp "$SYSROOT/lib/"*.so "$QROOT/system/lib/"
     cp "$BRIDGES_DIR/lib/"*.so "$QROOT/system/lib/"
+
+    cat > "${BRIDGES_DIR}/work/qemu_mock_procstate.cpp" <<'EOF'
+namespace android {
+class ProcessState {
+public:
+    struct SpNull {
+        void* m_ptr;
+        SpNull() : m_ptr(nullptr) {}
+        ~SpNull() {}
+    };
+    static SpNull self();
+};
+ProcessState::SpNull ProcessState::self() { return SpNull(); }
+}
+EOF
+    "$CLANGPP" --target=armv7a-linux-androideabi30 -march=armv7-a -mfpu=neon -mfloat-abi=softfp \
+        -std=c++17 -fPIC -O2 -fno-exceptions -fno-rtti -nostdinc++ -nostdinc \
+        -isystem "$AOSP_SRC/external/libcxx/include" \
+        -isystem "$AOSP_SRC/bionic/libc/include" \
+        -isystem "$AOSP_SRC/bionic/libc/kernel/uapi" \
+        -isystem "$AOSP_SRC/bionic/libc/kernel/uapi/asm-arm" \
+        -isystem "$AOSP_SRC/bionic/libc/kernel/android/uapi" \
+        -isystem "$CLANG_INC" \
+        -c "${BRIDGES_DIR}/work/qemu_mock_procstate.cpp" -o "$OBJ/qemu_mock_procstate.o"
+    "$CLANGPP" --target=armv7a-linux-androideabi30 -fuse-ld=lld -nostdlib -shared \
+        -Wl,-soname,libqemu_mock_procstate.so -Wl,--hash-style=gnu -Wl,--no-undefined \
+        "$CRT_SO_BEG" "$OBJ/qemu_mock_procstate.o" \
+        -L"$SYSROOT/lib" -lc++ -lc -ldl -lm "$RT_BUILTINS" "$CRT_SO_END" \
+        -o "$QROOT/system/lib/libqemu_mock_procstate.so"
 
     cat > "${BRIDGES_DIR}/work/qemu_mock_dcc_ps.cpp" <<'EOF'
 #include <stdint.h>
@@ -280,9 +335,13 @@ EOF
         -o "$QROOT/system/lib/libqemu_mock_dcc_ps.so"
     unshare -Urpf env LD_LIBRARY_PATH=/system/lib \
         qemu-arm-static -L "$QROOT" "$BRIDGES_DIR/bin/android.hardware.graphics.composer@2.1-service.bridge" --self-test
+    unshare -Urpf env LD_LIBRARY_PATH=/system/lib LD_PRELOAD=/system/lib/libqemu_mock_procstate.so \
+        qemu-arm-static -L "$QROOT" "$BRIDGES_DIR/bin/android.hardware.sensors@2.1-service.bridge" --self-test
     unshare -Urpf env LD_LIBRARY_PATH=/system/lib LD_PRELOAD=/system/lib/libqemu_mock_dcc_ps.so \
         qemu-arm-static -L "$QROOT" "$BRIDGES_DIR/bin/dccservice_stub" --self-test
-    echo "[PASS] Focused ARM32 QEMU composer + dccservice_stub --self-test OK"
+    unshare -Urpf env LD_LIBRARY_PATH=/system/lib \
+        qemu-arm-static -L "$QROOT" "$BRIDGES_DIR/bin/gw_bezel_daemon" --self-test
+    echo "[PASS] Focused ARM32 QEMU composer + sensors + dccservice_stub + gw_bezel_daemon --self-test OK"
 fi
 
 echo "========================================================================"
@@ -462,9 +521,9 @@ fi
     cat > MANIFEST.env <<EOF
 DONOR=oppo-watch-x2-cn-oww251-11-a.319
 TARGET=sm-l705f-l705fxxs3bzf4
-VERSION=oww251-a319-stage2-v0.3.5
-MILESTONE=STAGE2_COLOROS17_A319_FULL_HARDWARE_BEZEL_OTA_BAKASU_MTMANAGER_WATCHBACK_DRM_POWEROFF_NAVIF1_ANCS_OOBE_HEALTHSYNC
-STATUS=STAGE2_A319_V035_VERIFIED
+VERSION=oww251-a319-stage2-v0.3.6
+MILESTONE=STAGE2_COLOROS17_A319_FULL_HARDWARE_BRIGHTNESS_AUTOLUX_GLOBALBEZEL_SLEEPMODE_POWERSAVERGUARD_WATCHBACK_WATCHBEZEL
+STATUS=STAGE2_A319_V036_VERIFIED
 FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-fec2-rsa4096
 SYSTEM_BYTES=$(stat -c%s system.img)
 SYSTEM_EXT_BYTES=$(stat -c%s system_ext.img)

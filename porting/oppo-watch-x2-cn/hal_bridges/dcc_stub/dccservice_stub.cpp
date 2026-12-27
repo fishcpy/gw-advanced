@@ -1073,7 +1073,25 @@ public:
                             scheduleAncsIdentityResyncAsync("SystemInfo(1038)", 1200u);
                         }
                     }
-                    if (!handleSensorHubRequest(msgId, payloadBytes)) {
+                    if (msgId == 3329 /* classId=13, msgId=1: McuSystemSettingsPb.sync_switch_info_t */) {
+                        uint64_t swId = 0;
+                        uint64_t swState = 0;
+                        if (pbFindVarintField(payloadBytes.data(), payloadBytes.size(), 1u, &swId)) {
+                            (void)pbFindVarintField(payloadBytes.data(), payloadBytes.size(), 2u, &swState);
+                            if (swId == 5u || swId == 23u) {
+                                const int32_t respId = (swId == 5u) ? 3383 /* 13:55 SleepMode */
+                                                                    : 3407 /* 13:79 DisturbMode */;
+                                const uint32_t stVal = (swState != 0u) ? 1u : 0u;
+                                const uint32_t cntVal = mSleepSyncCnt.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                                std::vector<uint8_t> respBuf;
+                                pbAppendUInt32(&respBuf, 1u, stVal, true);  // sync_sleep_mode_t.state
+                                pbAppendUInt32(&respBuf, 2u, cntVal, true); // sync_sleep_mode_t.cnt
+                                ALOGI("SystemSettings switch loopback: id=%llu state=%u -> respMsgId=%d (cnt=%u)",
+                                      static_cast<unsigned long long>(swId), stVal, respId, cntVal);
+                                scheduleDynamicResponseAsync(msgId, respId, std::move(respBuf), 10u);
+                            }
+                        }
+                    } else if (!handleSensorHubRequest(msgId, payloadBytes)) {
                         if (const McuAutoResponse* resp = lookupResponse(msgId)) {
                             if (msgId == 7215) {
                                 const bool ancsOn = mAncsConnected.load(std::memory_order_acquire);
@@ -2377,6 +2395,7 @@ private:
 
     // SensorHubBridge state
     std::atomic<int> mWakeEventFd{-1};
+    std::atomic<uint32_t> mSleepSyncCnt{0};
 
     std::mutex mSensorLock;
     bool mSensorConfigDirty = false;
@@ -2987,7 +3006,40 @@ int runSelfTest() {
         }
     }
 
-    std::printf("[PASS] oww251 dccservice_stub self-test: KSC(389/391), ANCS(7215/7216 3-field+MAC-preserve), GuideUnlock, OAF(DM/health/sports/oobe), DetailFetchers(17/17), SensorHubBridge(Offbody 405/407, Wrist 410/412, HR 2317/2318/2311/2312, Baro/Alt 15105/15106/15109, Steps 1795/1796, SkinTemp 15877/15878, CombinedStats 7943/7944) OK\n");
+    // 12. Verify Sleep Mode (3329 id=5 -> 3383) and Do-Not-Disturb (3329 id=23 -> 3407) MCU loopback.
+    {
+        svc->addListener(listener, 3383);
+        svc->addListener(listener, 3407);
+        const size_t before = listener->snapshot().size();
+        const uint8_t sleepOn[]  = {0x08, 0x05, 0x10, 0x01};  // id=5, state=1
+        const uint8_t sleepOff[] = {0x08, 0x05};              // id=5, state=0 (proto3 default omitted)
+        const uint8_t dndOn[]    = {0x08, 0x17, 0x10, 0x01};  // id=23, state=1
+        if (!callSendInfo(3329, sleepOn, sizeof(sleepOn)) ||
+            !callSendInfo(3329, sleepOff, sizeof(sleepOff)) ||
+            !callSendInfo(3329, dndOn, sizeof(dndOn)) ||
+            !listener->waitForCount(before + 3, 1500)) {
+            std::fprintf(stderr, "[FAIL] SleepMode/DND loopback did not emit 3 responses\n");
+            return 1;
+        }
+        auto evs = listener->snapshot();
+        bool sawSleepOn = false, sawSleepOff = false, sawDndOn = false;
+        for (size_t i = before; i < evs.size(); ++i) {
+            uint64_t st = 99;
+            if (pbFindVarintField(evs[i].bytes.data(), evs[i].bytes.size(), 1u, &st)) {
+                if (evs[i].msgType == 3383 && st == 1u) sawSleepOn = true;
+                if (evs[i].msgType == 3383 && st == 0u) sawSleepOff = true;
+                if (evs[i].msgType == 3407 && st == 1u) sawDndOn = true;
+            }
+        }
+        if (!sawSleepOn || !sawSleepOff || !sawDndOn) {
+            std::fprintf(stderr, "[FAIL] SleepMode/DND loopback mismatch (on=%d off=%d dnd=%d)\n",
+                         sawSleepOn ? 1 : 0, sawSleepOff ? 1 : 0, sawDndOn ? 1 : 0);
+            return 1;
+        }
+        svc->removeListener(listener, "self-test sleep/dnd cleanup");
+    }
+
+    std::printf("[PASS] oww251 dccservice_stub self-test: KSC(389/391), ANCS(7215/7216 3-field+MAC-preserve), GuideUnlock, OAF(DM/health/sports/oobe), DetailFetchers(17/17), Sleep/DND(3329->3383/3407), SensorHubBridge(Offbody 405/407, Wrist 410/412, HR 2317/2318/2311/2312, Baro/Alt 15105/15106/15109, Steps 1795/1796, SkinTemp 15877/15878, CombinedStats 7943/7944) OK\n");
     return 0;
 }
 
