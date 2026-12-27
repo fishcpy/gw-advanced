@@ -136,6 +136,7 @@
 #define GW_OAF_BRIDGE_CHAN_DM               0u
 #define GW_OAF_BRIDGE_CHAN_HEALTH           1u
 #define GW_OAF_BRIDGE_CHAN_SPORTS           2u
+#define GW_OAF_BRIDGE_CHAN_OOBE             3u
 
 typedef struct {
     int type;
@@ -350,6 +351,8 @@ static int g_a319_adv_workers = 0;
 static struct {
     int in_use;
     int conn_id;
+    int has_bda;
+    uint8_t bda[6];
 } g_aa15_live_conns[GW_MAX_BB15_CONNS];
 static unsigned g_aa15_live_conn_cursor = 0;
 
@@ -455,7 +458,11 @@ static uint16_t g_aa15_health_session_id = 0;
 static int g_aa15_health_conn_id = -1;
 static uint16_t g_aa15_sports_session_id = 0;
 static int g_aa15_sports_conn_id = -1;
+static uint16_t g_aa15_oobe_session_id = 0;
+static int g_aa15_oobe_conn_id = -1;
 static int g_aa15_ancs_conn_id = -1;
+static uint8_t g_aa15_ancs_ble_bda[6];
+static int g_aa15_ancs_has_ble = 0;
 static int g_dm_bridge_started = 0;
 
 static struct {
@@ -1429,7 +1436,28 @@ static size_t build_oaf_dm_data_frame(uint8_t* out, size_t out_cap, uint16_t ses
     return oaf_wrap_frame(out, body, 4u + payload_len);
 }
 
+static int aa15_live_conn_get_bda_locked(int conn_id, uint8_t out_bda[6]) {
+    for (unsigned i = 0; i < GW_MAX_BB15_CONNS; ++i) {
+        if (g_aa15_live_conns[i].in_use && g_aa15_live_conns[i].conn_id == conn_id &&
+            g_aa15_live_conns[i].has_bda) {
+            memcpy(out_bda, g_aa15_live_conns[i].bda, 6);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void notify_dcc_ancs_state(int connected) {
+    uint8_t ble_bda[6];
+    int has_ble = 0;
+    memset(ble_bda, 0, sizeof(ble_bda));
+    pthread_mutex_lock(&g_shim_lock);
+    if (g_aa15_ancs_has_ble) {
+        memcpy(ble_bda, g_aa15_ancs_ble_bda, 6);
+        has_ble = 1;
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+
     int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         ALOGE("ANCS event socket() failed errno=%d", errno);
@@ -1443,10 +1471,19 @@ static void notify_dcc_ancs_state(int connected) {
     memcpy(addr.sun_path + 1, GW_DCC_EVENTS_SOCK_NAME, name_len);
     const socklen_t addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1u + name_len);
 
-    const uint8_t pkt[6] = {
-        (uint8_t)'G', (uint8_t)'W', (uint8_t)'E', (uint8_t)'V',
-        1u, (uint8_t)(connected ? 1u : 0u),
-    };
+    /* v2 18B GWEV packet: [0..3]='GWEV', [4]=type(1=ANCS), [5]=val(0/1),
+     * [6..11]=ble_bda (or zeros), [12..17]=bt_bda (zeros -> resolved in dccservice_stub). */
+    uint8_t pkt[18];
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = (uint8_t)'G';
+    pkt[1] = (uint8_t)'W';
+    pkt[2] = (uint8_t)'E';
+    pkt[3] = (uint8_t)'V';
+    pkt[4] = 1u;
+    pkt[5] = (uint8_t)(connected ? 1u : 0u);
+    if (has_ble) {
+        memcpy(pkt + 6, ble_bda, 6);
+    }
     ssize_t rc = sendto(fd, pkt, sizeof(pkt), MSG_DONTWAIT,
                         (const struct sockaddr*)&addr, addr_len);
     int saved_err = errno;
@@ -1454,6 +1491,12 @@ static void notify_dcc_ancs_state(int connected) {
     if (rc < 0) {
         ALOGI("ANCS event sendto(@%s, state=%d) deferred errno=%d",
               GW_DCC_EVENTS_SOCK_NAME, connected ? 1 : 0, saved_err);
+    } else if (has_ble) {
+        ALOGI("Notified dccservice_stub ANCS=%d (ble=%02X:%02X:%02X:%02X:%02X:%02X) over @%s",
+              connected ? 1 : 0,
+              (unsigned)ble_bda[0], (unsigned)ble_bda[1], (unsigned)ble_bda[2],
+              (unsigned)ble_bda[3], (unsigned)ble_bda[4], (unsigned)ble_bda[5],
+              GW_DCC_EVENTS_SOCK_NAME);
     } else {
         ALOGI("Notified dccservice_stub ANCS=%d over @%s",
               connected ? 1 : 0, GW_DCC_EVENTS_SOCK_NAME);
@@ -1477,6 +1520,7 @@ static const char* oaf_bridge_channel_name(uint8_t channel) {
         case GW_OAF_BRIDGE_CHAN_DM:     return "wear:devicemanager";
         case GW_OAF_BRIDGE_CHAN_HEALTH: return "wear:health";
         case GW_OAF_BRIDGE_CHAN_SPORTS: return "wear:sports";
+        case GW_OAF_BRIDGE_CHAN_OOBE:   return "wear:oobe";
         default:                        return "unknown";
     }
 }
@@ -1523,6 +1567,11 @@ static void snoop_aa15_oaf_locked(int conn_id, const gw_byte_vec_t* vec, const c
     /* Any accepted 0000aa15 SC rsp means AP OAF + KSC is LIVE -> push ANCS=1 once per conn_id. */
     if (msg_type == 0x02u && (size_t)frame_len >= semi + 4u && body[semi + 1u] == 0x00u) {
         if (g_aa15_ancs_conn_id != conn_id) {
+            uint8_t peer_bda[6];
+            if (aa15_live_conn_get_bda_locked(conn_id, peer_bda)) {
+                memcpy(g_aa15_ancs_ble_bda, peer_bda, 6);
+                g_aa15_ancs_has_ble = 1;
+            }
             g_aa15_ancs_conn_id = conn_id;
             if (out_ancs_notify) {
                 *out_ancs_notify = 1;
@@ -1548,6 +1597,10 @@ static void snoop_aa15_oaf_locked(int conn_id, const gw_byte_vec_t* vec, const c
         slot_sess = &g_aa15_sports_session_id;
         slot_conn = &g_aa15_sports_conn_id;
         chan_name = "wear:sports";
+    } else if (oaf_profile_matches(prof, plen, "wear:oobe")) {
+        slot_sess = &g_aa15_oobe_session_id;
+        slot_conn = &g_aa15_oobe_conn_id;
+        chan_name = "wear:oobe";
     } else {
         return;
     }
@@ -1593,11 +1646,15 @@ static void snoop_aa15_oaf_locked(int conn_id, const gw_byte_vec_t* vec, const c
  * 0000bb15 is ready and no BLE GATT client is connected.
  * ============================================================================ */
 
-static void aa15_live_conn_set_locked(int conn_id, int connected) {
+static void aa15_live_conn_set_locked(int conn_id, int connected, const uint8_t* bda) {
     if (connected) {
         int free_slot = -1;
         for (unsigned i = 0; i < GW_MAX_BB15_CONNS; ++i) {
             if (g_aa15_live_conns[i].in_use && g_aa15_live_conns[i].conn_id == conn_id) {
+                if (bda) {
+                    memcpy(g_aa15_live_conns[i].bda, bda, 6);
+                    g_aa15_live_conns[i].has_bda = 1;
+                }
                 return;
             }
             if (!g_aa15_live_conns[i].in_use && free_slot < 0) {
@@ -1608,11 +1665,20 @@ static void aa15_live_conn_set_locked(int conn_id, int connected) {
                                          : (g_aa15_live_conn_cursor++ % GW_MAX_BB15_CONNS);
         g_aa15_live_conns[slot].in_use = 1;
         g_aa15_live_conns[slot].conn_id = conn_id;
+        if (bda) {
+            memcpy(g_aa15_live_conns[slot].bda, bda, 6);
+            g_aa15_live_conns[slot].has_bda = 1;
+        } else {
+            memset(g_aa15_live_conns[slot].bda, 0, 6);
+            g_aa15_live_conns[slot].has_bda = 0;
+        }
     } else {
         for (unsigned i = 0; i < GW_MAX_BB15_CONNS; ++i) {
             if (g_aa15_live_conns[i].in_use && g_aa15_live_conns[i].conn_id == conn_id) {
                 g_aa15_live_conns[i].in_use = 0;
                 g_aa15_live_conns[i].conn_id = 0;
+                g_aa15_live_conns[i].has_bda = 0;
+                memset(g_aa15_live_conns[i].bda, 0, 6);
             }
         }
     }
@@ -2090,6 +2156,8 @@ static void reset_bb15_shadow_locked(void) {
     g_aa15_health_conn_id = -1;
     g_aa15_sports_session_id = 0;
     g_aa15_sports_conn_id = -1;
+    g_aa15_oobe_session_id = 0;
+    g_aa15_oobe_conn_id = -1;
     g_aa15_ancs_conn_id = -1;
     clear_bb15_oaf_state_locked(-1);
     g_bb15_conn_gen++;
@@ -2389,7 +2457,7 @@ static void shim_gatts_connection_cb(int conn_id, int server_if, int connected, 
     }
     if (connected) {
         if (server_if == g_aa15_server_if) {
-            aa15_live_conn_set_locked(conn_id, 1);
+            aa15_live_conn_set_locked(conn_id, 1, bda);
             g_a319_adv_gen++;
             g_a319_adv_in_flight = 0;
             if (g_a319_adv_id >= 0) {
@@ -2405,7 +2473,7 @@ static void shim_gatts_connection_cb(int conn_id, int server_if, int connected, 
         int was_bb15 = conn_uses_bb15_locked(conn_id);
         int was_handed_off = conn_handed_off_locked(conn_id);
         if (server_if == g_aa15_server_if) {
-            aa15_live_conn_set_locked(conn_id, 0);
+            aa15_live_conn_set_locked(conn_id, 0, NULL);
             if (aa15_live_conn_count_locked() == 0u && g_bt_state_on &&
                 g_bb15_shadow_ready && g_has_bdaddr) {
                 need_restart_adv = 1;
@@ -2425,6 +2493,10 @@ static void shim_gatts_connection_cb(int conn_id, int server_if, int connected, 
         if (g_aa15_sports_conn_id == conn_id) {
             g_aa15_sports_session_id = 0;
             g_aa15_sports_conn_id = -1;
+        }
+        if (g_aa15_oobe_conn_id == conn_id) {
+            g_aa15_oobe_session_id = 0;
+            g_aa15_oobe_conn_id = -1;
         }
         if (g_aa15_ancs_conn_id == conn_id) {
             g_aa15_ancs_conn_id = -1;
@@ -2852,7 +2924,7 @@ static int gw_parse_dm_bridge_packet(const uint8_t* pkt, size_t n, uint8_t* out_
         pkt[2] != (uint8_t)'D' || pkt[3] != (uint8_t)'M') {
         return 0;
     }
-    if (pkt[5] > GW_OAF_BRIDGE_CHAN_SPORTS) {
+    if (pkt[5] > GW_OAF_BRIDGE_CHAN_OOBE) {
         return 0;
     }
     uint16_t plen = read_be16(pkt + 6);
@@ -2907,6 +2979,16 @@ static int lookup_aa15_channel_locked(uint8_t channel, int* out_conn_id,
         }
         return 0;
     }
+    if (channel == GW_OAF_BRIDGE_CHAN_OOBE) {
+        if (g_aa15_oobe_session_id != 0u && g_aa15_oobe_conn_id >= 0 &&
+            g_aa15_handles[1] != 0u) {
+            *out_conn_id = g_aa15_oobe_conn_id;
+            *out_sess = g_aa15_oobe_session_id;
+            *out_is_bb15 = 0;
+            return 1;
+        }
+        return 0;
+    }
     return 0;
 }
 
@@ -2928,6 +3010,9 @@ static int is_oaf_channel_alive_locked(uint8_t channel, int conn_id, uint16_t se
     }
     if (channel == GW_OAF_BRIDGE_CHAN_SPORTS) {
         return (g_aa15_sports_session_id == sess && g_aa15_sports_conn_id == conn_id);
+    }
+    if (channel == GW_OAF_BRIDGE_CHAN_OOBE) {
+        return (g_aa15_oobe_session_id == sess && g_aa15_oobe_conn_id == conn_id);
     }
     return 0;
 }
@@ -3529,6 +3614,9 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
             } else if (slot == BT_GATTS_CB_SLOT_REQ_WRITE_CHAR &&
                        attr_handle == (int)g_aa15_handles[4] &&
                        !is_prep && offset == 0 && value_vec != NULL) {
+                if (bda) {
+                    aa15_live_conn_set_locked(conn_id, 1, bda);
+                }
                 snoop_aa15_oaf_locked(conn_id, (const gw_byte_vec_t*)value_vec, "rx", &ancs_notify);
                 if (is_coloros17_multilink_dm() &&
                     g_aa15_dm_session_id != 0u && g_aa15_dm_conn_id == conn_id) {
@@ -3548,6 +3636,9 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
                 }
             }
             if (is_sub || is_unsub) {
+                if (is_sub && bda) {
+                    aa15_live_conn_set_locked(conn_id, 1, bda);
+                }
                 if (g_aa15_dm_conn_id == conn_id) {
                     g_aa15_dm_session_id = 0;
                     g_aa15_dm_conn_id = -1;
@@ -3559,6 +3650,10 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
                 if (g_aa15_sports_conn_id == conn_id) {
                     g_aa15_sports_session_id = 0;
                     g_aa15_sports_conn_id = -1;
+                }
+                if (g_aa15_oobe_conn_id == conn_id) {
+                    g_aa15_oobe_session_id = 0;
+                    g_aa15_oobe_conn_id = -1;
                 }
                 if (g_aa15_ancs_conn_id == conn_id) {
                     g_aa15_ancs_conn_id = -1;

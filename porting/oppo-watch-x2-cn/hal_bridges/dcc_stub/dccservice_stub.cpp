@@ -59,11 +59,13 @@
 #include <binder/IServiceManager.h>
 #include <binder/Parcel.h>
 #include <binder/ProcessState.h>
+#include <fcntl.h>
 #include <log/log.h>
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <utils/RefBase.h>
@@ -103,6 +105,7 @@ public:
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -113,6 +116,7 @@ public:
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -135,6 +139,7 @@ static constexpr uint8_t kDccEventTypeAncs = 1u;
 static constexpr uint8_t kOafBridgeChanDm = 0u;
 static constexpr uint8_t kOafBridgeChanHealth = 1u;
 static constexpr uint8_t kOafBridgeChanSports = 2u;
+static constexpr uint8_t kOafBridgeChanOobe = 3u;
 static constexpr size_t kMaxListeners = 64;
 static constexpr uint32_t kDefaultResponseDelayMs = 30;
 static constexpr uint32_t kLogFirstN = 200;
@@ -475,13 +480,41 @@ struct McuAutoResponse {
 static constexpr uint8_t kKscSuccessProto[] = {0x08, 0x01};
 // HeyAccessory AncsManager / HeyDeviceCompanion DmMcuDataService (7216): field 1 (status) = 0/1.
 static constexpr uint8_t kAncsDisconnectedProto[] = {0x08, 0x00};
-static constexpr uint8_t kAncsConnectedProto[] = {0x08, 0x01};
+// HeyHealthService DetailFetcher packet response (all 17 fetchers share proto3 schema:
+// field 1 = hasMore(bool), field 2 = startTime(uint32), field 3 = endTime(uint32), field 4 = data[]).
+// Sending hasMore=false immediately completes syncEnd(timeout=false, size=0) and releases WakeLock
+// without hanging 10 seconds per fetcher on SM-L705F (no BES2700 MCU history store).
+static constexpr uint8_t kHealthEmptyDoneProto[] = {0x08, 0x00};
+
+// Native HeySetupWizard CapabilitySynData$CapabilitySync for wear:oobe cmd=10
+// (WHAT_FROM_ACTIVITY_SYNC_END: e(f2)=11, c(f4)=12, b(f5)=9, a(f6)=10, f(f9)=true).
+static constexpr uint8_t kOobeFinishCapSyncProto[] = {
+    0x10, 0x0b, 0x20, 0x0c, 0x28, 0x09, 0x30, 0x0a, 0x48, 0x01
+};
 
 // Add additional static request->response entries here when future logs reveal required MCU ACKs.
 static constexpr McuAutoResponse kResponseTable[] = {
-    {389, 390, kKscSuccessProto, sizeof(kKscSuccessProto)},            // KscProto SaveRequest -> SaveResponse
-    {391, 392, kKscSuccessProto, sizeof(kKscSuccessProto)},            // KscProto RemoveRequest -> RemoveResponse
-    {7215, 7216, kAncsDisconnectedProto, sizeof(kAncsDisconnectedProto)},  // AncsManager status query (payload overridden dynamically by mAncsConnected)
+    {389, 390, kKscSuccessProto, sizeof(kKscSuccessProto)},               // KscProto SaveRequest -> SaveResponse
+    {391, 392, kKscSuccessProto, sizeof(kKscSuccessProto)},               // KscProto RemoveRequest -> RemoveResponse
+    {7215, 7216, kAncsDisconnectedProto, sizeof(kAncsDisconnectedProto)}, // AncsManager status query (payload built dynamically)
+    // HeyHealthService 17 DetailFetchers (verified against A.319 HeyHealthService classes2.dis La3/a;):
+    {1281, 1282, kHealthEmptyDoneProto, sizeof(kHealthEmptyDoneProto)},   // 5:1->2   HrvDetailFetcher
+    {1283, 1284, kHealthEmptyDoneProto, sizeof(kHealthEmptyDoneProto)},   // 5:3->4   StressStatsDetailFetcher
+    {1293, 1294, kHealthEmptyDoneProto, sizeof(kHealthEmptyDoneProto)},   // 5:13->14 RelaxDetailFetcher
+    {1537, 1538, kHealthEmptyDoneProto, sizeof(kHealthEmptyDoneProto)},   // 6:1->2   DailySpO2DetailFetcher
+    {1541, 1542, kHealthEmptyDoneProto, sizeof(kHealthEmptyDoneProto)},   // 6:5->6   SpO2WarnDetailFetcher
+    {1793, 1794, kHealthEmptyDoneProto, sizeof(kHealthEmptyDoneProto)},   // 7:1->2   ActivityDetailFetcher
+    {1835, 1836, kHealthEmptyDoneProto, sizeof(kHealthEmptyDoneProto)},   // 7:43->44 ActivityStatsDetailFetcher
+    {2305, 2306, kHealthEmptyDoneProto, sizeof(kHealthEmptyDoneProto)},   // 9:1->2   HeartRateDetailFetcher
+    {2307, 2308, kHealthEmptyDoneProto, sizeof(kHealthEmptyDoneProto)},   // 9:3->4   AFibDetailFetcher
+    {2309, 2310, kHealthEmptyDoneProto, sizeof(kHealthEmptyDoneProto)},   // 9:5->6   HeartRateWarnDetailFetcher
+    {2329, 2330, kHealthEmptyDoneProto, sizeof(kHealthEmptyDoneProto)},   // 9:25->26 HeartRateStatsDetailFetcher
+    {2561, 2562, kHealthEmptyDoneProto, sizeof(kHealthEmptyDoneProto)},   // 10:1->2  SleepDetailFetcher
+    {2563, 2564, kHealthEmptyDoneProto, sizeof(kHealthEmptyDoneProto)},   // 10:3->4  SleepBreathDetailFetcher
+    {2567, 2568, kHealthEmptyDoneProto, sizeof(kHealthEmptyDoneProto)},   // 10:7->8  SleepStatsDetailFetcher
+    {15875, 15876, kHealthEmptyDoneProto, sizeof(kHealthEmptyDoneProto)}, // 62:3->4  TemperatureStatsDetailFetcher
+    {29697, 29698, kHealthEmptyDoneProto, sizeof(kHealthEmptyDoneProto)}, // 116:1->2 SunlightDetailFetcher
+    {29699, 29700, kHealthEmptyDoneProto, sizeof(kHealthEmptyDoneProto)}, // 116:3->4 SunlightStatsDetailFetcher
 };
 
 const McuAutoResponse* lookupResponse(int32_t reqMsgId) {
@@ -498,12 +531,76 @@ const char* oafBridgeChannelName(uint8_t channel) {
         case kOafBridgeChanDm: return "wear:devicemanager";
         case kOafBridgeChanHealth: return "wear:health";
         case kOafBridgeChanSports: return "wear:sports";
+        case kOafBridgeChanOobe: return "wear:oobe";
         default: return "unknown";
     }
 }
 
-bool parseDccEventPacket(const uint8_t* pkt, size_t n, uint8_t* outType, uint8_t* outVal) {
-    if (!pkt || n != 6u || !outType || !outVal) {
+bool isValidMacString(const std::string& s) {
+    if (s.size() != 17u) return false;
+    for (size_t i = 0; i < 17u; ++i) {
+        if ((i % 3u) == 2u) {
+            if (s[i] != ':') return false;
+        } else if (!std::isxdigit(static_cast<unsigned char>(s[i]))) {
+            return false;
+        }
+    }
+    return s != "00:00:00:00:00:00";
+}
+
+std::string normalizeMacUpper(std::string s) {
+    for (char& c : s) {
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+    return isValidMacString(s) ? s : std::string();
+}
+
+std::string formatMacBytesUpper(const uint8_t bda[6]) {
+    if (!bda) return {};
+    bool nonZero = false;
+    for (int i = 0; i < 6; ++i) {
+        if (bda[i] != 0u) {
+            nonZero = true;
+            break;
+        }
+    }
+    if (!nonZero) return {};
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
+                  static_cast<unsigned>(bda[0]), static_cast<unsigned>(bda[1]),
+                  static_cast<unsigned>(bda[2]), static_cast<unsigned>(bda[3]),
+                  static_cast<unsigned>(bda[4]), static_cast<unsigned>(bda[5]));
+    return std::string(buf);
+}
+
+// Encodes A.319 HeyDeviceCompanion AncsStatusMessage$AncsStatus (MCU 7216):
+//   field 1 (0x08, uint32): status (1=connected, 0=disconnected)
+//   field 2 (0x12, string): btAddress  (matched against Settings.Secure primary_device_ios_bt_address)
+//   field 3 (0x1a, string): bleAddress (matched against Settings.Secure multiple_link_primary_address)
+std::vector<uint8_t> encodeAncsStatusProto(bool connected,
+                                           const std::string& btAddr,
+                                           const std::string& bleAddr) {
+    std::vector<uint8_t> out;
+    out.reserve(2u + (btAddr.empty() ? 0u : (2u + btAddr.size())) +
+                (bleAddr.empty() ? 0u : (2u + bleAddr.size())));
+    out.push_back(0x08u);
+    out.push_back(connected ? 0x01u : 0x00u);
+    if (!btAddr.empty() && btAddr.size() < 128u) {
+        out.push_back(0x12u);
+        out.push_back(static_cast<uint8_t>(btAddr.size()));
+        out.insert(out.end(), btAddr.begin(), btAddr.end());
+    }
+    if (!bleAddr.empty() && bleAddr.size() < 128u) {
+        out.push_back(0x1au);
+        out.push_back(static_cast<uint8_t>(bleAddr.size()));
+        out.insert(out.end(), bleAddr.begin(), bleAddr.end());
+    }
+    return out;
+}
+
+bool parseDccEventPacket(const uint8_t* pkt, size_t n, uint8_t* outType, uint8_t* outVal,
+                         std::string* outBleMac = nullptr, std::string* outBtMac = nullptr) {
+    if (!pkt || (n != 6u && n != 18u) || !outType || !outVal) {
         return false;
     }
     if (std::memcmp(pkt, kDccEventMagic, sizeof(kDccEventMagic)) != 0) {
@@ -511,7 +608,140 @@ bool parseDccEventPacket(const uint8_t* pkt, size_t n, uint8_t* outType, uint8_t
     }
     *outType = pkt[4];
     *outVal = pkt[5];
+    if (outBleMac) {
+        *outBleMac = (n == 18u) ? formatMacBytesUpper(pkt + 6) : std::string();
+    }
+    if (outBtMac) {
+        *outBtMac = (n == 18u) ? formatMacBytesUpper(pkt + 12) : std::string();
+    }
     return true;
+}
+
+// Safe argv-only subprocess execution (no shell) with stdout capture for Android settings/pm/am.
+int runToolCapture(const std::vector<std::string>& args, std::string* outStdout = nullptr) {
+    if (args.empty()) return -1;
+    int pipefd[2] = {-1, -1};
+    if (outStdout) {
+        outStdout->clear();
+        if (pipe2(pipefd, O_CLOEXEC) != 0) {
+            return -1;
+        }
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        if (pipefd[0] >= 0) close(pipefd[0]);
+        if (pipefd[1] >= 0) close(pipefd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (!outStdout) dup2(devnull, STDOUT_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        if (outStdout) {
+            dup2(pipefd[1], STDOUT_FILENO);
+            close(pipefd[0]);
+            close(pipefd[1]);
+        }
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1u);
+        for (const auto& s : args) {
+            argv.push_back(const_cast<char*>(s.c_str()));
+        }
+        argv.push_back(nullptr);
+        execv(argv[0], argv.data());
+        _exit(127);
+    }
+    if (outStdout) {
+        close(pipefd[1]);
+        char buf[256];
+        for (;;) {
+            ssize_t r = read(pipefd[0], buf, sizeof(buf));
+            if (r > 0) {
+                if (outStdout->size() < 4096u) {
+                    outStdout->append(buf, static_cast<size_t>(r));
+                }
+            } else if (r < 0 && errno == EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        close(pipefd[0]);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+std::string trimCopy(std::string s) {
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) {
+        s.pop_back();
+    }
+    size_t start = 0;
+    while (start < s.size() && (s[start] == ' ' || s[start] == '\t' || s[start] == '\n' || s[start] == '\r')) {
+        ++start;
+    }
+    return s.substr(start);
+}
+
+std::string readAndroidSetting(const char* ns, const char* key) {
+    std::string out;
+    int rc = runToolCapture({"/system/bin/settings", "get", ns, key}, &out);
+    if (rc != 0) return {};
+    out = trimCopy(out);
+    if (out == "null") return {};
+    return out;
+}
+
+bool writeAndroidSetting(const char* ns, const char* key, const std::string& val) {
+    return runToolCapture({"/system/bin/settings", "put", ns, key, val}, nullptr) == 0;
+}
+
+// Inspects Fluoride /data/misc/bluedroid/bt_config.conf for a bonded iPhone/dual-mode identity
+// BT address (the [xx:xx:xx:xx:xx:xx] section holding LE_KEY_PID / LinkKey) when distinct from
+// the current BLE RPA. Returns empty string if unreadable or not present.
+std::string lookupBtIdentityFromConfig(const std::string& bleMacUpper,
+                                       const char* cfgPath = "/data/misc/bluedroid/bt_config.conf") {
+    std::ifstream in(cfgPath);
+    if (!in.is_open()) return {};
+    std::string curSection;
+    bool hasLePid = false;
+    bool hasLinkKey = false;
+    std::string bestPidMac;
+    std::string bestAnyMac;
+    auto flushSection = [&]() {
+        if (isValidMacString(curSection) && curSection != bleMacUpper) {
+            if (hasLePid && bestPidMac.empty()) {
+                bestPidMac = curSection;
+            }
+            if ((hasLePid || hasLinkKey) && bestAnyMac.empty()) {
+                bestAnyMac = curSection;
+            }
+        }
+    };
+    std::string line;
+    while (std::getline(in, line)) {
+        line = trimCopy(line);
+        if (line.empty()) continue;
+        if (line.front() == '[' && line.back() == ']') {
+            flushSection();
+            curSection = normalizeMacUpper(line.substr(1, line.size() - 2));
+            hasLePid = false;
+            hasLinkKey = false;
+        } else if (!curSection.empty()) {
+            if (line.rfind("LE_KEY_PID", 0) == 0) {
+                hasLePid = true;
+            } else if (line.rfind("LinkKey", 0) == 0) {
+                hasLinkKey = true;
+            }
+        }
+    }
+    flushSection();
+    return !bestPidMac.empty() ? bestPidMac : bestAnyMac;
 }
 
 // HeyDeviceCompanion routes 5 wear:devicemanager responses through BES2700 MCU
@@ -785,7 +1015,7 @@ public:
                         uint8_t ch = 0, cmd = 0;
                         const bool allowNullBytes =
                             mapMcuMsgToOafBridge(msgId, 0u, &ch, &cmd) ||
-                            msgId == 7215 ||
+                            lookupResponse(msgId) != nullptr ||
                             msgId == kMcuMsgOwSwitchReq ||
                             msgId == kMcuMsgOwStatusReq ||
                             msgId == kMcuMsgDailyStatsReq ||
@@ -835,14 +1065,21 @@ public:
                                                           fwdLen,
                                                           nullptr,
                                                           oafChan);
+                        // After SystemInfo (1038 -> cmd 7) updates phone_linkage_capacity=2 (iOS),
+                        // schedule one delayed 3-field MCU 7216 re-sync so HeyDeviceCompanion,
+                        // HeyLauncher (mIsPrimaryLinkIOS=true), and HeySystemUI all converge to connected=1.
+                        if (msgId == 1038 && mAncsConnected.load(std::memory_order_acquire) &&
+                            mRuntimeHelpersEnabled.load(std::memory_order_acquire)) {
+                            scheduleAncsIdentityResyncAsync("SystemInfo(1038)", 1200u);
+                        }
                     }
                     if (!handleSensorHubRequest(msgId, payloadBytes)) {
                         if (const McuAutoResponse* resp = lookupResponse(msgId)) {
                             if (msgId == 7215) {
                                 const bool ancsOn = mAncsConnected.load(std::memory_order_acquire);
-                                const uint8_t* p = ancsOn ? kAncsConnectedProto : kAncsDisconnectedProto;
-                                scheduleResponseAsync(msgId, resp->respMsgId, p, sizeof(kAncsDisconnectedProto),
-                                                      kDefaultResponseDelayMs);
+                                std::vector<uint8_t> buf = buildCurrentAncsProto(ancsOn);
+                                scheduleDynamicResponseAsync(msgId, resp->respMsgId, std::move(buf),
+                                                             kDefaultResponseDelayMs);
                             } else {
                                 scheduleResponseAsync(msgId, resp->respMsgId, resp->payload, resp->payloadLen,
                                                       kDefaultResponseDelayMs);
@@ -925,20 +1162,130 @@ public:
         return mAncsConnected.load(std::memory_order_acquire);
     }
 
+    void enableRuntimeHelpers(bool enabled) {
+        mRuntimeHelpersEnabled.store(enabled, std::memory_order_release);
+    }
+
+    std::vector<uint8_t> buildCurrentAncsProto(bool connected) {
+        std::string btAddr, bleAddr;
+        {
+            std::lock_guard<std::mutex> lk(mAncsAddrLock);
+            btAddr = mAncsBtAddr;
+            bleAddr = mAncsBleAddr;
+        }
+        return encodeAncsStatusProto(connected, btAddr, bleAddr);
+    }
+
+    // Populates missing A.319 Settings.Secure primary iOS device address keys
+    // (multiple_link_primary_address & primary_device_ios_bt_address) so A.319
+    // HeyDeviceCompanion McuDataServiceClient.saveAncsStatus, Bluetooth HeadsetClientService,
+    // and HeyAccessory DataTransUtil match the connected iPhone cleanly.
+    // Must only be called on background worker threads (never on Binder threads).
+    void syncPrimaryIosAddressesFromSettings(const std::string& hintBle, const std::string& hintBt) {
+        std::string curBle = normalizeMacUpper(readAndroidSetting("secure", "multiple_link_primary_address"));
+        std::string curBt = normalizeMacUpper(readAndroidSetting("secure", "primary_device_ios_bt_address"));
+
+        std::string ble = normalizeMacUpper(hintBle);
+        if (ble.empty()) ble = curBle;
+        if (ble.empty()) ble = normalizeMacUpper(readAndroidSetting("global", "ios_device_mac"));
+        if (ble.empty()) ble = normalizeMacUpper(readAndroidSetting("global", "oobe_mac"));
+
+        std::string bt = normalizeMacUpper(hintBt);
+        if (bt.empty()) bt = curBt;
+        if (bt.empty() && !ble.empty()) {
+            std::string cfgId = lookupBtIdentityFromConfig(ble);
+            bt = !cfgId.empty() ? cfgId : ble;
+        }
+
+        if (curBle.empty() && !ble.empty()) {
+            if (writeAndroidSetting("secure", "multiple_link_primary_address", ble)) {
+                ALOGI("Populated Settings.Secure multiple_link_primary_address=%s", ble.c_str());
+            }
+        }
+        if (curBt.empty() && !bt.empty()) {
+            if (writeAndroidSetting("secure", "primary_device_ios_bt_address", bt)) {
+                ALOGI("Populated Settings.Secure primary_device_ios_bt_address=%s", bt.c_str());
+            }
+        }
+
+        if (!ble.empty() || !bt.empty()) {
+            std::lock_guard<std::mutex> lk(mAncsAddrLock);
+            if (!ble.empty()) mAncsBleAddr = ble;
+            if (!bt.empty()) mAncsBtAddr = bt;
+            else if (!ble.empty() && mAncsBtAddr.empty()) mAncsBtAddr = ble;
+        }
+    }
+
+    void scheduleAncsIdentityResyncAsync(const char* reason, uint32_t delayMs) {
+        android::sp<DccStubService> self(this);
+        std::string why(reason ? reason : "resync");
+        std::thread([self, why, delayMs]() {
+            if (delayMs > 0u) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+            }
+            if (!self->isAncsConnected()) {
+                return;
+            }
+            std::string bleCopy, btCopy;
+            {
+                std::lock_guard<std::mutex> lk(self->mAncsAddrLock);
+                bleCopy = self->mAncsBleAddr;
+                btCopy = self->mAncsBtAddr;
+            }
+            self->syncPrimaryIosAddressesFromSettings(bleCopy, btCopy);
+            if (!self->isAncsConnected()) {
+                return;
+            }
+            std::vector<uint8_t> buf = self->buildCurrentAncsProto(true);
+            ALOGI("ANCS 7216 identity re-sync (%s): %zu B", why.c_str(), buf.size());
+            self->scheduleDynamicResponseAsync(7215, 7216, std::move(buf), 0);
+        }).detach();
+    }
+
     // Updates ANCS state from libbluetooth_shim (@gw_oww251_dcc_events) and broadcasts
-    // MCU 7216 ONLY on state transitions (prev != connected). DmMcuDataService toggles
-    // Settings.Global.ancs_connect 1->0->1 on duplicate 1->1 events, so deduping is essential.
-    void onAncsStateEvent(bool connected) {
+    // full 3-field MCU 7216 {status, btAddress, bleAddress} on transitions (or when peer
+    // address newly arrives). Dedupes identical state+address notifications.
+    void onAncsStateEvent(bool connected,
+                          const std::string& bleMac = std::string(),
+                          const std::string& btMac = std::string(),
+                          bool syncSettings = false) {
+        std::string normBle = normalizeMacUpper(bleMac);
+        std::string normBt = normalizeMacUpper(btMac);
+        if (normBt.empty() && !normBle.empty()) {
+            normBt = normBle;
+        }
+        bool addrChanged = false;
+        {
+            std::lock_guard<std::mutex> lk(mAncsAddrLock);
+            if (!normBle.empty() && mAncsBleAddr != normBle) {
+                mAncsBleAddr = normBle;
+                addrChanged = true;
+            }
+            if (!normBt.empty() && mAncsBtAddr != normBt) {
+                mAncsBtAddr = normBt;
+                addrChanged = true;
+            }
+        }
         const bool prev = mAncsConnected.exchange(connected, std::memory_order_acq_rel);
-        if (prev == connected) {
+        if (prev == connected && !addrChanged) {
             ALOGI("ANCS state unchanged (%d); skipping duplicate 7216 broadcast",
                   connected ? 1 : 0);
             return;
         }
-        ALOGI("ANCS state transition %d -> %d; broadcasting MCU 7216 {0x08, 0x%02x}",
-              prev ? 1 : 0, connected ? 1 : 0, connected ? 1u : 0u);
-        const uint8_t* p = connected ? kAncsConnectedProto : kAncsDisconnectedProto;
-        std::vector<uint8_t> buf(p, p + sizeof(kAncsDisconnectedProto));
+        if (connected && syncSettings && mRuntimeHelpersEnabled.load(std::memory_order_acquire)) {
+            syncPrimaryIosAddressesFromSettings(normBle, normBt);
+        }
+        std::vector<uint8_t> buf = buildCurrentAncsProto(connected);
+        std::string logBt, logBle;
+        {
+            std::lock_guard<std::mutex> lk(mAncsAddrLock);
+            logBt = mAncsBtAddr;
+            logBle = mAncsBleAddr;
+        }
+        ALOGI("ANCS state transition %d -> %d; broadcasting MCU 7216 (%zu B, bt=%s, ble=%s)",
+              prev ? 1 : 0, connected ? 1 : 0, buf.size(),
+              logBt.empty() ? "<empty>" : logBt.c_str(),
+              logBle.empty() ? "<empty>" : logBle.c_str());
         scheduleDynamicResponseAsync(7215, 7216, std::move(buf), 0);
     }
 
@@ -1428,7 +1775,7 @@ public:
                 return;
             }
             ALOGI("Started DCC event listener on @%s (fd=%d)", name.c_str(), fd);
-            uint8_t buf[32];
+            uint8_t buf[64];
             for (;;) {
                 ssize_t n = recv(fd, buf, sizeof(buf), 0);
                 if (n < 0) {
@@ -1438,12 +1785,87 @@ public:
                     continue;
                 }
                 uint8_t evType = 0, evVal = 0;
-                if (!parseDccEventPacket(buf, static_cast<size_t>(n), &evType, &evVal)) {
+                std::string bleMac, btMac;
+                if (!parseDccEventPacket(buf, static_cast<size_t>(n), &evType, &evVal,
+                                         &bleMac, &btMac)) {
                     ALOGW("DCC event listener ignored malformed datagram (n=%zd)", n);
                     continue;
                 }
                 if (evType == kDccEventTypeAncs) {
-                    self->onAncsStateEvent(evVal != 0u);
+                    self->onAncsStateEvent(evVal != 0u, bleMac, btMac, true);
+                }
+            }
+        }).detach();
+    }
+
+    // Native A.319 OOBE completion watchdog (preserves stock platform-signed HeySetupWizard.apk!).
+    // On A.319, ContinueAndSetSyncActivity.j() writes Settings.Global.device_provisioned=1 after
+    // real pairing + sync succeeds (action25), then waits for settings_success.mp4 onCompletion()
+    // before invoking d() -> k() + h() + La1/n.e(cr, false). When c2.android.avc.decoder stalls
+    // on SM-L705F, onCompletion() never fires and OOBE stays stuck forever (device_provisioned=1,
+    // user_setup_complete=0). If that exact post-sync state persists for >= 3s, emit native
+    // wear:oobe cmd=10 CapabilitySync and execute the exact native k()+h()+La1/n.e(cr, false)
+    // transition (setup_wizard_skip_state=0), then launch HeyLauncher and re-sync ANCS 7216.
+    void startOobeCompletionWatchdog() {
+        android::sp<DccStubService> self(this);
+        std::thread([self]() {
+            ALOGI("Started A.319 OOBE completion watchdog");
+            int stuckSeconds = 0;
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+                std::string setupComplete = readAndroidSetting("secure", "user_setup_complete");
+                if (setupComplete == "1") {
+                    ALOGI("OOBE watchdog: user_setup_complete=1; exiting cleanly");
+                    return;
+                }
+                std::string devProv = readAndroidSetting("global", "device_provisioned");
+                if (devProv == "1") {
+                    stuckSeconds++;
+                    if (stuckSeconds == 1) {
+                        ALOGI("OOBE watchdog: device_provisioned=1 while user_setup_complete=%s; awaiting native onCompletion",
+                              setupComplete.empty() ? "0" : setupComplete.c_str());
+                    }
+                    if (stuckSeconds >= 3) {
+                        ALOGI("OOBE watchdog: ContinueAndSetSyncActivity stalled %ds after device_provisioned=1; executing native k()+h() completion",
+                              stuckSeconds);
+                        // 1. Send native wear:oobe cmd=10 (CapabilitySync WHAT_FROM_ACTIVITY_SYNC_END)
+                        //    to iPhone over live 0000aa15 OAF session if open.
+                        (void)forwardDmPayloadToOafBridge(0, 10u,
+                                                          kOobeFinishCapSyncProto,
+                                                          sizeof(kOobeFinishCapSyncProto),
+                                                          nullptr,
+                                                          kOafBridgeChanOobe);
+
+                        // 2. Exact native ContinueAndSetSyncActivity.k() + h() + La1/n.e(cr, false):
+                        const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch()).count();
+                        (void)writeAndroidSetting("global", "user_setup_click", "1");
+                        (void)writeAndroidSetting("global", "oobe_complete_time", std::to_string(nowMs));
+                        (void)writeAndroidSetting("secure", "user_setup_complete", "1");
+                        (void)writeAndroidSetting("secure", "tv_user_setup_complete", "1");
+                        (void)writeAndroidSetting("secure", "setup_wizard_skip_state", "0");
+
+                        // 3. Disable SplashActivity + OOBE app (matching h() setComponentEnabledSetting
+                        //    + setApplicationEnabledSetting) and launch HeyLauncher with extra_show_watch=true.
+                        (void)runToolCapture({"/system/bin/pm", "disable",
+                                              "com.heytap.wearable.oobe/com.heytap.wearable.oobe.activity.SplashActivity"});
+                        (void)runToolCapture({"/system/bin/pm", "disable", "com.heytap.wearable.oobe"});
+                        (void)runToolCapture({"/system/bin/am", "start",
+                                              "-n", "com.heytap.wearable.launcher/com.heytap.wearable.launcher.Launcher",
+                                              "-f", "0x10000000",
+                                              "--ez", "extra_show_watch", "true"});
+                        ALOGI("OOBE watchdog: completed native exit to HeyLauncher (oobe_complete_time=%lld)",
+                              static_cast<long long>(nowMs));
+
+                        // 4. Re-sync primary iOS addresses + 3-field MCU 7216 so Launcher/SystemUI
+                        //    immediately observe ancs_connect=1 & WatchFaceView handles sync.
+                        if (self->isAncsConnected()) {
+                            self->scheduleAncsIdentityResyncAsync("OobeComplete", 1500u);
+                        }
+                        return;
+                    }
+                } else {
+                    stuckSeconds = 0;
                 }
             }
         }).detach();
@@ -1839,6 +2261,10 @@ private:
 
     std::atomic<uint32_t> mSendSeq{0};
     std::atomic<bool> mAncsConnected{false};
+    std::atomic<bool> mRuntimeHelpersEnabled{false};
+    std::mutex mAncsAddrLock;
+    std::string mAncsBleAddr;
+    std::string mAncsBtAddr;
     std::mutex mDispatchLock;
     std::condition_variable mDispatchCv;
     size_t mPendingDispatches = 0;
@@ -2231,13 +2657,22 @@ int runSelfTest() {
         }
     }
 
-    // 8. Verify dynamic ANCS event parser + 0->1->1(deduped)->7215(1)->0->7215(0) transitions.
+    // 8. Verify dynamic ANCS event parser (6B legacy + 18B v2 with peer BLE/BT MACs)
+    //    and 3-field AncsStatusMessage$AncsStatus (7216) transitions.
     {
         const uint8_t goodEv[6] = {'G', 'W', 'E', 'V', kDccEventTypeAncs, 1u};
+        const uint8_t goodEvV2[18] = {
+            'G', 'W', 'E', 'V', kDccEventTypeAncs, 1u,
+            0x6Eu, 0xC4u, 0x12u, 0x87u, 0xF5u, 0x5Fu,
+            0xD4u, 0x68u, 0xAAu, 0x14u, 0xEDu, 0x11u,
+        };
         const uint8_t badEv[5] = {'G', 'W', 'E', 'V', 1u};
         uint8_t evType = 0, evVal = 0;
-        if (!parseDccEventPacket(goodEv, sizeof(goodEv), &evType, &evVal) ||
-            evType != kDccEventTypeAncs || evVal != 1u ||
+        std::string bleMac, btMac;
+        if (!parseDccEventPacket(goodEv, sizeof(goodEv), &evType, &evVal, &bleMac, &btMac) ||
+            evType != kDccEventTypeAncs || evVal != 1u || !bleMac.empty() || !btMac.empty() ||
+            !parseDccEventPacket(goodEvV2, sizeof(goodEvV2), &evType, &evVal, &bleMac, &btMac) ||
+            bleMac != "6E:C4:12:87:F5:5F" || btMac != "D4:68:AA:14:ED:11" ||
             parseDccEventPacket(badEv, sizeof(badEv), &evType, &evVal)) {
             std::fprintf(stderr, "[FAIL] parseDccEventPacket validation failed\n");
             return 1;
@@ -2247,20 +2682,27 @@ int runSelfTest() {
         const size_t baseCount = listener->snapshot().size();
         svc->onAncsStateEvent(true);
         if (!listener->waitForCount(baseCount + 1, 500) || !svc->waitForPendingDispatches(500)) return 1;
-        svc->onAncsStateEvent(true);  // deduped
+        svc->onAncsStateEvent(true);  // deduped (same state + same empty addr)
         if (!svc->waitForPendingDispatches(500) || listener->snapshot().size() != baseCount + 1) return 1;
         if (!callSendInfo(7215, fakeSaveReq, 0) ||
             !listener->waitForCount(baseCount + 2, 500) || !svc->waitForPendingDispatches(500)) return 1;
-        svc->onAncsStateEvent(false);
+        // Now supply v2 peer BLE/BT MACs -> triggers updated 3-field 7216 (40 B: 2 + 19 + 19).
+        svc->onAncsStateEvent(true, bleMac, btMac, false);
         if (!listener->waitForCount(baseCount + 3, 500) || !svc->waitForPendingDispatches(500)) return 1;
+        svc->onAncsStateEvent(false);
+        if (!listener->waitForCount(baseCount + 4, 500) || !svc->waitForPendingDispatches(500)) return 1;
         if (!callSendInfo(7215, fakeSaveReq, 0) ||
-            !listener->waitForCount(baseCount + 4, 500) || !svc->waitForPendingDispatches(500)) return 1;
+            !listener->waitForCount(baseCount + 5, 500) || !svc->waitForPendingDispatches(500)) return 1;
+        const std::vector<uint8_t> wantOn3 = encodeAncsStatusProto(true, btMac, bleMac);
+        const std::vector<uint8_t> wantOff3 = encodeAncsStatusProto(false, btMac, bleMac);
         auto evs = listener->snapshot();
-        if (evs[baseCount + 0].msgType != 7216 || evs[baseCount + 0].bytes != std::vector<uint8_t>({0x08, 0x01}) ||
+        if (wantOn3.size() != 40u || wantOff3.size() != 40u ||
+            evs[baseCount + 0].msgType != 7216 || evs[baseCount + 0].bytes != std::vector<uint8_t>({0x08, 0x01}) ||
             evs[baseCount + 1].msgType != 7216 || evs[baseCount + 1].bytes != std::vector<uint8_t>({0x08, 0x01}) ||
-            evs[baseCount + 2].msgType != 7216 || evs[baseCount + 2].bytes != std::vector<uint8_t>({0x08, 0x00}) ||
-            evs[baseCount + 3].msgType != 7216 || evs[baseCount + 3].bytes != std::vector<uint8_t>({0x08, 0x00})) {
-            std::fprintf(stderr, "[FAIL] dynamic ANCS 7216 sequence mismatch\n");
+            evs[baseCount + 2].msgType != 7216 || evs[baseCount + 2].bytes != wantOn3 ||
+            evs[baseCount + 3].msgType != 7216 || evs[baseCount + 3].bytes != wantOff3 ||
+            evs[baseCount + 4].msgType != 7216 || evs[baseCount + 4].bytes != wantOff3) {
+            std::fprintf(stderr, "[FAIL] dynamic ANCS 7216 3-field sequence mismatch\n");
             return 1;
         }
     }
@@ -2362,7 +2804,53 @@ int runSelfTest() {
         svc->removeListener(listener, "self-test final cleanup");
     }
 
-    std::printf("[PASS] oww251 dccservice_stub self-test: KSC(389/391), ANCS(7215/7216), OAF(DM/health/sports), SensorHubBridge(Offbody 405/407, Wrist 410/412, HR 2317/2318/2311/2312, Baro/Alt 15105/15106/15109, Steps 1795/1796, SkinTemp 15877/15878, CombinedStats 7943/7944) OK\n");
+    // 10. Verify all 17 HeyHealthService DetailFetcher responses (hasMore=false {0x08, 0x00})
+    //     and wear:oobe channel 3 name + CapabilitySync cmd=10 payload.
+    {
+        if (std::strcmp(oafBridgeChannelName(kOafBridgeChanOobe), "wear:oobe") != 0 ||
+            sizeof(kOobeFinishCapSyncProto) != 10u) {
+            std::fprintf(stderr, "[FAIL] wear:oobe bridge channel or CapabilitySync proto mismatch\n");
+            return 1;
+        }
+        static constexpr int32_t kDetailReqs[] = {
+            1281, 1283, 1293, 1537, 1541, 1793, 1835,
+            2305, 2307, 2309, 2329, 2561, 2563, 2567,
+            15875, 29697, 29699,
+        };
+        svc->addListener(listener, -1);
+        const size_t baseCount = listener->snapshot().size();
+        const uint8_t req6[6] = {0x08, 0x00, 0x10, 0x80, 0x01, 0x00};
+        for (int32_t reqId : kDetailReqs) {
+            if (!callSendInfo(reqId, req6, sizeof(req6))) {
+                std::fprintf(stderr, "[FAIL] DetailFetcher sendInfo(%d) failed\n", reqId);
+                return 1;
+            }
+        }
+        const size_t nFetch = sizeof(kDetailReqs) / sizeof(kDetailReqs[0]);
+        if (!listener->waitForCount(baseCount + nFetch, 1500) || !svc->waitForPendingDispatches(1500)) {
+            std::fprintf(stderr, "[FAIL] DetailFetcher responses timed out\n");
+            return 1;
+        }
+        auto evs = listener->snapshot();
+        for (int32_t reqId : kDetailReqs) {
+            bool found = false;
+            for (size_t i = baseCount; i < evs.size(); ++i) {
+                if (evs[i].msgType == reqId + 1 &&
+                    evs[i].bytes == std::vector<uint8_t>({0x08, 0x00})) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                std::fprintf(stderr, "[FAIL] missing DetailFetcher response %d -> %d\n",
+                             reqId, reqId + 1);
+                return 1;
+            }
+        }
+        svc->removeListener(listener, "self-test detail fetcher cleanup");
+    }
+
+    std::printf("[PASS] oww251 dccservice_stub self-test: KSC(389/391), ANCS(7215/7216 3-field), OAF(DM/health/sports/oobe), DetailFetchers(17/17), SensorHubBridge(Offbody 405/407, Wrist 410/412, HR 2317/2318/2311/2312, Baro/Alt 15105/15106/15109, Steps 1795/1796, SkinTemp 15877/15878, CombinedStats 7943/7944) OK\n");
     return 0;
 }
 
@@ -2373,7 +2861,7 @@ int main(int argc, char** argv) {
         return runSelfTest();
     }
 
-    ALOGI("Starting OWW251 deamonserver/dccservice with KSC + dynamic ANCS + multi-channel OAF + SM-L705F SensorHubBridge");
+    ALOGI("Starting OWW251 deamonserver/dccservice with KSC + 3-field ANCS + OOBE watchdog + 17 DetailFetchers + multi-channel OAF + SM-L705F SensorHubBridge");
     android::sp<android::ProcessState> proc(android::ProcessState::self());
     android::sp<android::IServiceManager> sm = android::defaultServiceManager();
     if (!sm) {
@@ -2382,6 +2870,7 @@ int main(int argc, char** argv) {
     }
 
     android::sp<DccStubService> svc = new DccStubService();
+    svc->enableRuntimeHelpers(true);
     android::status_t st = sm->addService(android::String16("deamonserver"), svc);
     if (st != android::OK) {
         ALOGE("addService(deamonserver) failed: %d", st);
@@ -2397,6 +2886,7 @@ int main(int argc, char** argv) {
     }
 
     svc->startEventListener();
+    svc->startOobeCompletionWatchdog();
     svc->startSensorHubBridge();
 
     proc->startThreadPool();
