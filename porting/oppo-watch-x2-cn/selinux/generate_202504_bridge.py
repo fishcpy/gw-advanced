@@ -109,6 +109,20 @@ STAGE2_PERMISSIVE_DOMAINS = [
     "vendor_sensordebug",
     "emservice",
     "vendor_secril_config_svc",
+    # Domains missing from earlier bridge that caused enforcing crashes/denials on A.319:
+    # - permissioncontroller_app & radio: dmabuf_system_heap_device RenderThread SIGSEGV
+    #   (broke HeyHealthDaily, HeyBreeno/XiaoBu, Bilibili, MobileNetworkSettings)
+    # - system_suspend: 150+ sysfs wakeup_count denials blocking S2R deep-sleep accounting
+    "permissioncontroller_app",
+    "radio",
+    "system_suspend",
+    "isolated_app",
+    "webview_zygote",
+    "mediaprovider_app",
+    "network_stack",
+    "tombstoned",
+    "statsd",
+    "traced",
 ]
 
 
@@ -347,7 +361,7 @@ def generate_bridge(
         lines.append("(allow gw_oww251_bridge sysfs_lcd_writable (file (open read write getattr)))")
     if "input_device" in all_known_types:
         lines.append("(allow gw_oww251_bridge input_device (dir (search read open getattr)))")
-        lines.append("(allow gw_oww251_bridge input_device (chr_file (ioctl read open getattr)))")
+        lines.append("(allow gw_oww251_bridge input_device (chr_file (ioctl read write open getattr)))")
     if "uhid_device" in all_known_types:
         lines.append("(allow gw_oww251_bridge uhid_device (chr_file (ioctl read write open getattr)))")
     if "system_data_file" in all_known_types:
@@ -368,18 +382,49 @@ def generate_bridge(
         lines.append("(allow gw_oww251_bridge power_service (service_manager (find)))")
     if "hal_semsensor_service" in all_known_types:
         lines.append("(allow gw_oww251_bridge hal_semsensor_service (service_manager (find)))")
+    if "hal_vibrator_service" in all_known_types:
+        lines.append("(allow gw_oww251_bridge hal_vibrator_service (service_manager (find)))")
+    if "default_android_hwservice" in all_known_types:
+        lines.append("(allow gw_oww251_bridge default_android_hwservice (hwservice_manager (add find)))")
+        if "system_server" in all_known_types:
+            lines.append("(allow system_server default_android_hwservice (hwservice_manager (find)))")
+    if "linearmotor_service" in all_known_types:
+        for lm_dom in ("permissioncontroller_app", "radio", "platform_app", "priv_app", "system_app",
+                       "untrusted_app", "untrusted_app_29", "untrusted_app_27", "untrusted_app_25"):
+            if lm_dom in all_known_types:
+                lines.append(f"(allow {lm_dom} linearmotor_service (service_manager (find)))")
+    if "dmabuf_system_heap_device" in all_known_types:
+        # Defense-in-depth for Exynos Mali-G68 gralloc4 import_exynos_ion_handles() on Linux 6.1
+        # (fixes RenderThread SIGSEGV in permissioncontroller_app, radio, and all app domains).
+        for heap_dom in ("permissioncontroller_app", "radio", "platform_app", "priv_app", "system_app",
+                         "untrusted_app", "untrusted_app_29", "untrusted_app_27", "untrusted_app_25",
+                         "isolated_app", "mediaprovider_app", "network_stack", "bluetooth", "nfc",
+                         "surfaceflinger", "system_server", "bootanim", "mediacodec", "gw_oww251_bridge"):
+            if heap_dom in all_known_types:
+                lines.append(f"(allow {heap_dom} dmabuf_system_heap_device (chr_file (ioctl read write open getattr map)))")
     if "sysfs" in all_known_types:
         lines.append("(allow gw_oww251_bridge sysfs (file (read write open getattr)))")
         lines.append("(allow gw_oww251_bridge sysfs (dir (search read open getattr)))")
         lines.append("(allow gw_oww251_bridge sysfs (lnk_file (read getattr)))")
         if "system_suspend" in all_known_types:
             lines.append("(allow system_suspend sysfs (dir (read open search getattr)))")
+            lines.append("(allow system_suspend sysfs (file (read open getattr)))")
+            lines.append("(allow system_suspend sysfs (lnk_file (read getattr)))")
+    if "sysfs_wakeup" in all_known_types and "system_suspend" in all_known_types:
+        lines.append("(allow system_suspend sysfs_wakeup (dir (read open search getattr)))")
+        lines.append("(allow system_suspend sysfs_wakeup (file (read open getattr)))")
     lines.append("(allow gw_oww251_bridge self (netlink_kobject_uevent_socket (create bind getattr setopt read)))")
-    for sysfs_t in ("sysfs_battery", "sysfs_batteryinfo", "sysfs_power", "sysfs_sec_tsp", "sysfs_sensors"):
+    for sysfs_t in ("sysfs_battery", "sysfs_batteryinfo", "sysfs_power", "sysfs_sec_tsp",
+                    "sysfs_sensors", "sysfs_sensor_writable", "sysfs_ski_display_writable",
+                    "sysfs_vibrator", "sysfs_vib", "sysfs_leds"):
         if sysfs_t in all_known_types:
             lines.append(f"(allow gw_oww251_bridge {sysfs_t} (dir (search read open getattr)))")
             lines.append(f"(allow gw_oww251_bridge {sysfs_t} (file (read write open getattr)))")
             lines.append(f"(allow gw_oww251_bridge {sysfs_t} (lnk_file (read getattr)))")
+    for fd_dom in ("platform_app", "priv_app", "system_app", "untrusted_app", "untrusted_app_29",
+                   "untrusted_app_27", "untrusted_app_25", "permissioncontroller_app", "radio"):
+        if fd_dom in all_known_types:
+            lines.append(f"(allow gw_oww251_bridge {fd_dom} (fd (use)))")
     for exec_t in ("toolbox_exec", "shell_exec", "system_file"):
         if exec_t in all_known_types:
             lines.append(f"(allow gw_oww251_bridge {exec_t} (file (read open getattr map execute execute_no_trans)))")
@@ -513,6 +558,7 @@ def main() -> None:
     ap.add_argument("--secilc", type=Path, help="Optional host secilc path to compile-verify")
     ap.add_argument("--checkfc", type=Path, help="Optional host checkfc path to verify file_contexts")
     ap.add_argument("--oww-plat-fc", type=Path, help="Optional OWW251 plat_file_contexts for checkfc")
+    ap.add_argument("--oww-plat-sc", type=Path, help="Optional OWW251 plat_service_contexts to patch with linearmotor_service")
     ap.add_argument("--oww-sext-fc", type=Path, help="Optional OWW251 system_ext_file_contexts to clean & checkfc")
     ap.add_argument("--oww-prod-fc", type=Path, help="Optional OWW251 product_file_contexts for 5-partition checkfc")
     args = ap.parse_args()
@@ -665,6 +711,27 @@ def main() -> None:
                 f"[PASS] checkfc verified {len(part_names)}-partition file_contexts "
                 f"({'+'.join(part_names)}: 0 invalid, 0 duplicate)"
             )
+
+            if args.oww_plat_sc and args.oww_plat_sc.exists():
+                sc_lines = args.oww_plat_sc.read_text(encoding="utf-8").splitlines()
+                has_lm = any(
+                    (ln.strip().split()[0] == "linearmotor")
+                    for ln in sc_lines
+                    if ln.strip() and not ln.strip().startswith("#")
+                )
+                if not has_lm:
+                    sc_lines.append("linearmotor                               u:object_r:linearmotor_service:s0")
+                out_plat_sc = args.out_dir / "plat_service_contexts"
+                out_plat_sc.write_text("\n".join(sc_lines) + "\n", encoding="utf-8")
+                rc_psc = subprocess.run(
+                    [str(args.checkfc), "-s", str(out_bin), str(out_plat_sc)],
+                    capture_output=True,
+                    text=True,
+                )
+                if rc_psc.returncode != 0:
+                    sys.stderr.write(f"[FAIL] checkfc -s plat_service_contexts (rc={rc_psc.returncode}):\n{rc_psc.stderr}\n{rc_psc.stdout}\n")
+                    sys.exit(rc_psc.returncode)
+                print("[PASS] checkfc -s verified patched plat_service_contexts (linearmotor -> linearmotor_service, 0 errors)")
 
             vsc = args.vendor_selinux / "vendor_service_contexts"
             if vsc.exists() and vsc.stat().st_size > 0:

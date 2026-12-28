@@ -1,0 +1,18 @@
+package vendor.oppo.hardware.lmvibrator@1.0;
+
+/**
+ * Minimal wire-accurate HIDL definition matching OWW251 A.319 services.jar
+ * (vendor.oppo.hardware.lmvibrator.V1_0.ILinearMotorVibrator$Proxy / $Stub).
+ *
+ * Verified transaction table:
+ *   tx 1: linearmotorVibratorOn(int32_t, int16_t, bool, int32_t)
+ *   tx 2: voltageLinearmotorVibratorOn(int32_t, int32_t, int32_t, int32_t, int16_t, bool, bool)
+ *   tx 3: linearmotorVibratorOff()
+ *   tx 4: setGain(int32_t)
+ */
+interface ILinearMotorVibrator {
+    linearmotorVibratorOn(int32_t waveformId, int16_t effectStrength, bool isLoop, int32_t loopDuration);
+    voltageLinearmotorVibratorOn(int32_t index, int32_t duration, int32_t loopNum, int32_t waveformType, int16_t effectStrength, bool isLoop, bool voltageMode);
+    linearmotorVibratorOff();
+    setGain(int32_t gain);
+};

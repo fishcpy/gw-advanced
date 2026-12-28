@@ -30,6 +30,8 @@ AOSP_SRC="/home/antigravity/twrp_build/src"
 WORK_DIR=""
 EROFS_BIN_DIR=""
 AOSP_BT_LIB="${AOSP_LIBBLUETOOTH:-}"
+AOSP_NFC_JNI="${AOSP_LIBNFC_JNI:-}"
+AOSP_NFC_APK="${AOSP_NFC_NCI_APK:-}"
 RUN_FULL_QEMU=0
 BAKASU_APK="${BAKASU_WEAR_APK:-}"
 BAKASU_APK_URL="https://github.com/Baka-SU/BakaSU/releases/download/v1.0.0/BakaSU_v1.0.0_35341-wear-armeabi-v7a-release.apk"
@@ -41,6 +43,7 @@ MT_APK_SHA256="44eb58584727b27161c502b9ced19166121877225ef3e8718904271ffa271058"
 WATCH_BACK_APK="${WATCH_BACK_KEY_APK:-}"
 WATCH_BEZEL_APK="${WATCH_BEZEL_TUNE_APK:-}"
 WATCH_LOGREC_APK="${WATCH_LOG_RECORDER_APK:-}"
+WATCH_ENGMENU_APK="${WATCH_ENG_MENU_APK:-}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -53,11 +56,14 @@ while [ $# -gt 0 ]; do
         --work-dir)         WORK_DIR="$2"; shift 2 ;;
         --erofs-bin-dir)    EROFS_BIN_DIR="$2"; shift 2 ;;
         --aosp-bt-lib)      AOSP_BT_LIB="$2"; shift 2 ;;
+        --aosp-nfc-jni)     AOSP_NFC_JNI="$2"; shift 2 ;;
+        --aosp-nfc-apk)     AOSP_NFC_APK="$2"; shift 2 ;;
         --bakasu-apk)       BAKASU_APK="$2"; shift 2 ;;
         --mt-manager-apk)   MT_APK="$2"; shift 2 ;;
         --watch-back-apk)   WATCH_BACK_APK="$2"; shift 2 ;;
         --watch-bezel-apk)  WATCH_BEZEL_APK="$2"; shift 2 ;;
         --watch-logrec-apk) WATCH_LOGREC_APK="$2"; shift 2 ;;
+        --watch-engmenu-apk) WATCH_ENGMENU_APK="$2"; shift 2 ;;
         --run-full-qemu)    RUN_FULL_QEMU=1; shift ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
@@ -259,37 +265,113 @@ fi
 GOT_LOGREC_SHA="$(sha256sum "${TOOLS_STAGE_DIR}/WatchLogRecorder.apk" | awk '{print $1}')"
 echo "[PASS] Staged WatchLogRecorder.apk (sha256=${GOT_LOGREC_SHA:0:16}...)"
 
-# Pre-extract ARM32 JNI .so libs from reserve health APKs (HeyEcg, HeyHealthAssessment,
-# HeyResearch, HeyStress) into /system/reserve/<App>/lib/arm/ so gw_seed_reserve.sh
-# mirrors them into /data/app/<App>/lib/arm/ (prevents UnsatisfiedLinkError crash on open).
+# Stage standalone WatchEngMenu.apk ("工程菜单" all-in-one OPPO/Android engineering menu launcher; pure source)
+if [ -z "$WATCH_ENGMENU_APK" ]; then
+    for cand in \
+        "${WORK_DIR}/../tools_apks/WatchEngMenu.apk" \
+        "${WORK_DIR}/../../tools_apks/WatchEngMenu.apk" \
+        "${TOOLS_STAGE_DIR}/WatchEngMenu.apk"; do
+        if [ -f "$cand" ]; then
+            WATCH_ENGMENU_APK="$cand"
+            break
+        fi
+    done
+fi
+if [ -z "$WATCH_ENGMENU_APK" ] || [ ! -f "$WATCH_ENGMENU_APK" ]; then
+    WATCH_ENGMENU_APK="${TOOLS_STAGE_DIR}/WatchEngMenu.apk"
+    echo "[INFO] Building WatchEngMenu.apk from pure source..."
+    bash "${SCRIPT_DIR}/apps/watch_eng_menu/build_apk.sh" \
+        --out "$WATCH_ENGMENU_APK" \
+        --keystore "${WORK_DIR}/watchback.jks"
+elif [ "$(readlink -f "$WATCH_ENGMENU_APK")" != "$(readlink -f "${TOOLS_STAGE_DIR}/WatchEngMenu.apk")" ]; then
+    cp -f "$WATCH_ENGMENU_APK" "${TOOLS_STAGE_DIR}/WatchEngMenu.apk"
+fi
+GOT_ENGMENU_SHA="$(sha256sum "${TOOLS_STAGE_DIR}/WatchEngMenu.apk" | awk '{print $1}')"
+echo "[PASS] Staged WatchEngMenu.apk (sha256=${GOT_ENGMENU_SHA:0:16}...)"
+
+# Auto-discover optional clean AOSP 11 ARM32 libnfc_nci_jni.so (and NfcNci.apk) next to --aosp-bt-lib
+if [ -z "$AOSP_NFC_JNI" ] && [ -n "$AOSP_BT_LIB" ]; then
+    BT_DIR="$(dirname "$AOSP_BT_LIB")"
+    for cand in \
+        "${BT_DIR}/libnfc_nci_jni.so" \
+        "${BT_DIR}/libnfc_nci_jni_aosp11.so"; do
+        if [ -f "$cand" ]; then
+            AOSP_NFC_JNI="$cand"
+            break
+        fi
+    done
+fi
+if [ -z "$AOSP_NFC_APK" ] && [ -n "$AOSP_NFC_JNI" ]; then
+    NFC_DIR="$(dirname "$AOSP_NFC_JNI")"
+    for cand in "${NFC_DIR}/NfcNci.apk" "${NFC_DIR}/NfcNci_aosp11.apk"; do
+        if [ -f "$cand" ]; then
+            AOSP_NFC_APK="$cand"
+            break
+        fi
+    done
+fi
+
+# Pre-extract ALL ARM32 JNI .so libs from EVERY /system/reserve/*/*.apk (HeySports 超燃脂,
+# HeyWallet, HeyEcg, HeyHealthAssessment, HeyResearch, HeyStress, HeyCalendar, HeyClock,
+# HeyWeather, AliPay, CloudMusic, QQMusic, etc.) into /system/reserve/<App>/lib/arm/ so
+# gw_seed_reserve.sh mirrors them into /data/app/<App>/lib/arm/ (prevents UnsatisfiedLinkError).
 RESERVE_LIBS_DIR="${BRIDGES_DIR}/reserve_libs"
+rm -rf "$RESERVE_LIBS_DIR"
 mkdir -p "$RESERVE_LIBS_DIR"
 python3 - "$SYS_SRC" "$RESERVE_LIBS_DIR" <<'PY'
-import os, subprocess, sys, tempfile, zipfile
+import os, re, subprocess, sys, tempfile, zipfile
+
 sys_img, out_root = sys.argv[1:3]
-targets = {
-    "HeyEcg": ["libecglib.so", "libecgprocess.so"],
-    "HeyHealthAssessment": ["libopluslog.so"],
-    "HeyResearch": ["libbpLib.so", "libecglib.so", "libpwvLib.so", "libpwvOfflineLib.so", "libsqlcipher.so"],
-    "HeyStress": ["libgdx.so", "libgdx-box2d.so"],
-}
+ls_out = subprocess.check_output(
+    ["debugfs", "-R", "ls -p system/reserve", sys_img],
+    text=True, stderr=subprocess.DEVNULL
+)
+reserve_apps = []
+for line in ls_out.splitlines():
+    parts = line.split("/")
+    if len(parts) >= 6:
+        name = parts[5]
+        if name and name not in (".", ".."):
+            reserve_apps.append(name)
+
 with tempfile.TemporaryDirectory() as td:
     total = 0
-    for app, want in targets.items():
+    apps_with_libs = []
+    manifest = []
+    for app in sorted(reserve_apps):
         apk_tmp = os.path.join(td, f"{app}.apk")
-        subprocess.run(["debugfs", "-R", f"dump system/reserve/{app}/{app}.apk {apk_tmp}", sys_img],
-                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        out_dir = os.path.join(out_root, app, "lib", "arm")
-        os.makedirs(out_dir, exist_ok=True)
-        with zipfile.ZipFile(apk_tmp, "r") as zf:
-            for so in want:
-                data = zf.read(f"lib/armeabi-v7a/{so}")
+        rc = subprocess.run(
+            ["debugfs", "-R", f"dump system/reserve/{app}/{app}.apk {apk_tmp}", sys_img],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        ).returncode
+        if rc != 0 or not os.path.isfile(apk_tmp) or os.path.getsize(apk_tmp) == 0:
+            continue
+        try:
+            zf = zipfile.ZipFile(apk_tmp, "r")
+        except zipfile.BadZipFile:
+            continue
+        with zf:
+            sos = sorted(
+                n for n in zf.namelist()
+                if n.startswith("lib/armeabi-v7a/") and n.endswith(".so") and "/" not in n[len("lib/armeabi-v7a/"):]
+            )
+            if not sos:
+                continue
+            out_dir = os.path.join(out_root, app, "lib", "arm")
+            os.makedirs(out_dir, exist_ok=True)
+            for member in sos:
+                so = os.path.basename(member)
                 dst = os.path.join(out_dir, so)
                 with open(dst, "wb") as fp:
-                    fp.write(data)
+                    fp.write(zf.read(member))
                 os.chmod(dst, 0o755)
+                manifest.append((app, so))
                 total += 1
-    print(f"[PASS] Extracted {total} reserve ARM32 JNI .so libs for {list(targets.keys())}")
+            apps_with_libs.append(app)
+    with open(os.path.join(out_root, "manifest.txt"), "w", encoding="utf-8") as fp:
+        for app, so in manifest:
+            fp.write(f"{app}\t{so}\n")
+    print(f"[PASS] Extracted {total} reserve ARM32 JNI .so libs across {len(apps_with_libs)} apps: {apps_with_libs}")
 PY
 
 echo "========================================================================"
@@ -400,7 +482,9 @@ EOF
         qemu-arm-static -L "$QROOT" "$BRIDGES_DIR/bin/dccservice_stub" --self-test
     unshare -Urpf env LD_LIBRARY_PATH=/system/lib \
         qemu-arm-static -L "$QROOT" "$BRIDGES_DIR/bin/gw_bezel_daemon" --self-test
-    echo "[PASS] Focused ARM32 QEMU composer + sensors + dccservice_stub + gw_bezel_daemon --self-test OK"
+    unshare -Urpf env LD_LIBRARY_PATH=/system/lib \
+        qemu-arm-static -L "$QROOT" "$BRIDGES_DIR/bin/android.hardware.light@2.0-service.bridge" --self-test
+    echo "[PASS] Focused ARM32 QEMU composer + sensors + dccservice_stub + gw_bezel_daemon + light/lmvibrator --self-test OK"
 fi
 
 echo "========================================================================"
@@ -408,6 +492,7 @@ echo "STEP 3/6: Generating & verifying A.319 Android 11 -> 202504 SELinux bridge
 echo "========================================================================"
 debugfs -R "dump /system/etc/selinux/plat_sepolicy.cil ${SELINUX_SRC}/plat_sepolicy.cil" "$SYS_SRC" >/dev/null
 debugfs -R "dump /system/etc/selinux/plat_file_contexts ${SELINUX_SRC}/plat_file_contexts" "$SYS_SRC" >/dev/null
+debugfs -R "dump /system/etc/selinux/plat_service_contexts ${SELINUX_SRC}/plat_service_contexts" "$SYS_SRC" >/dev/null
 debugfs -R "dump /etc/selinux/system_ext_sepolicy.cil ${SELINUX_SRC}/system_ext_sepolicy.cil" "$SEXT_SRC" >/dev/null
 debugfs -R "dump /etc/selinux/system_ext_file_contexts ${SELINUX_SRC}/system_ext_file_contexts" "$SEXT_SRC" >/dev/null
 debugfs -R "dump /etc/selinux/product_sepolicy.cil ${SELINUX_SRC}/product_sepolicy.cil" "$PROD_SRC" >/dev/null
@@ -425,6 +510,7 @@ python3 "${SCRIPT_DIR}/selinux/generate_202504_bridge.py" \
     --odm-selinux    "$ODM_SELINUX" \
     --out-dir        "$SELINUX_OUT" \
     --oww-plat-fc    "${SELINUX_SRC}/plat_file_contexts" \
+    --oww-plat-sc    "${SELINUX_SRC}/plat_service_contexts" \
     --oww-sext-fc    "${SELINUX_SRC}/system_ext_file_contexts" \
     --oww-prod-fc    "${SELINUX_SRC}/product_file_contexts" \
     "${SECILC_ARGS[@]}"
@@ -493,9 +579,9 @@ echo "========================================================================"
 echo "STEP 4/6: Resolving declarative preadapt_config_a319.json"
 echo "========================================================================"
 RESOLVED_CFG="${WORK_DIR}/preadapt_config_a319.resolved.json"
-python3 - "$SCRIPT_DIR/preadapt_config_a319.json" "$RESOLVED_CFG" "$SCRIPT_DIR" "$BRIDGES_DIR" "$SELINUX_OUT" <<'PY'
+python3 - "$SCRIPT_DIR/preadapt_config_a319.json" "$RESOLVED_CFG" "$SCRIPT_DIR" "$BRIDGES_DIR" "$SELINUX_OUT" "${AOSP_NFC_JNI:-}" "${AOSP_NFC_APK:-}" <<'PY'
 import json, os, sys
-src_cfg, dst_cfg, script_dir, bridges_dir, selinux_dir = sys.argv[1:6]
+src_cfg, dst_cfg, script_dir, bridges_dir, selinux_dir, aosp_nfc_jni, aosp_nfc_apk = sys.argv[1:8]
 cfg = json.load(open(src_cfg, "r", encoding="utf-8"))
 for part in cfg["partitions"].values():
     for f in part.get("add_files", []):
@@ -507,9 +593,94 @@ for part in cfg["partitions"].values():
         if not os.path.isfile(s):
             raise SystemExit(f"[ERROR] Resolved overlay file not found: {s}")
         f["source"] = s
+
+# Dynamically inject patched plat_service_contexts (maps linearmotor -> linearmotor_service)
+sys_part = cfg["partitions"]["system"]
+existing_dirs = {d["path"] for d in sys_part.get("add_dirs", [])}
+existing_files = {f["path"] for f in sys_part.get("add_files", [])}
+patched_psc = os.path.join(os.path.abspath(selinux_dir), "plat_service_contexts")
+if os.path.isfile(patched_psc) and "system/etc/selinux/plat_service_contexts" not in existing_files:
+    sys_part.setdefault("add_files", []).append({
+        "path": "system/etc/selinux/plat_service_contexts",
+        "source": patched_psc,
+        "mode": "0644",
+        "uid": 0,
+        "gid": 0,
+        "selinux": "u:object_r:service_contexts_file:s0",
+    })
+    existing_files.add("system/etc/selinux/plat_service_contexts")
+
+# Optional clean AOSP 11 ARM32 NFC JNI (replaces BES2700-eRPC libnfc_nci_jni.so so
+# com.android.nfc talks cleanly to oww_nfc_bridge -> SM-L705F NXP SNxxx AIDL INfc).
+nfc_mode = "disabled (pass --aosp-nfc-jni <libnfc_nci_jni.so> to enable)"
+if aosp_nfc_jni and os.path.isfile(aosp_nfc_jni):
+    sys_part["delete_paths"] = [p for p in sys_part.get("delete_paths", []) if p != "system/app/NfcNci"]
+    sys_part.setdefault("add_files", []).append({
+        "path": "system/lib/libnfc_nci_jni.so",
+        "source": os.path.abspath(aosp_nfc_jni),
+        "mode": "0644",
+        "uid": 0,
+        "gid": 0,
+        "selinux": "u:object_r:system_lib_file:s0",
+    })
+    if aosp_nfc_apk and os.path.isfile(aosp_nfc_apk):
+        sys_part.setdefault("add_files", []).append({
+            "path": "system/app/NfcNci/NfcNci.apk",
+            "source": os.path.abspath(aosp_nfc_apk),
+            "mode": "0644",
+            "uid": 0,
+            "gid": 0,
+            "selinux": "u:object_r:system_file:s0",
+        })
+    marker = os.path.join(os.path.abspath(bridges_dir), ".gw_nfc_clean_jni")
+    open(marker, "w", encoding="utf-8").write("clean_aosp11_nfc_jni=1\n")
+    sys_part.setdefault("add_files", []).append({
+        "path": "system/etc/.gw_nfc_clean_jni",
+        "source": marker,
+        "mode": "0644",
+        "uid": 0,
+        "gid": 0,
+        "selinux": "u:object_r:system_file:s0",
+    })
+    nfc_mode = f"ENABLED ({os.path.basename(aosp_nfc_jni)})"
+
+# Dynamically inject ALL pre-extracted /system/reserve/<App>/lib/arm/*.so (HeySports 超燃脂,
+# HeyWallet, HeyCalendar, HeyWeather, etc.) discovered in Step 1 so zero reserve apps miss JNI libs.
+manifest_path = os.path.join(os.path.abspath(bridges_dir), "reserve_libs", "manifest.txt")
+injected = 0
+if os.path.isfile(manifest_path):
+    for line in open(manifest_path, "r", encoding="utf-8"):
+        line = line.strip()
+        if not line or "\t" not in line:
+            continue
+        app, so = line.split("\t", 1)
+        for rel_d in (f"system/reserve/{app}/lib", f"system/reserve/{app}/lib/arm"):
+            if rel_d not in existing_dirs:
+                sys_part.setdefault("add_dirs", []).append({
+                    "path": rel_d,
+                    "mode": "0755",
+                    "uid": 0,
+                    "gid": 0,
+                    "selinux": "u:object_r:system_file:s0",
+                })
+                existing_dirs.add(rel_d)
+        rel_f = f"system/reserve/{app}/lib/arm/{so}"
+        src_f = os.path.join(os.path.abspath(bridges_dir), "reserve_libs", app, "lib", "arm", so)
+        if rel_f not in existing_files and os.path.isfile(src_f):
+            sys_part.setdefault("add_files", []).append({
+                "path": rel_f,
+                "source": src_f,
+                "mode": "0644",
+                "uid": 0,
+                "gid": 0,
+                "selinux": "u:object_r:system_file:s0",
+            })
+            existing_files.add(rel_f)
+            injected += 1
+
 with open(dst_cfg, "w", encoding="utf-8") as fp:
     json.dump(cfg, fp, indent=2)
-print(f"[OK] Wrote resolved config -> {dst_cfg}")
+print(f"[OK] Wrote resolved config -> {dst_cfg} (+{injected} reserve JNI .so, NFC={nfc_mode})")
 PY
 
 echo "========================================================================"
@@ -580,9 +751,9 @@ fi
     cat > MANIFEST.env <<EOF
 DONOR=oppo-watch-x2-cn-oww251-11-a.319
 TARGET=sm-l705f-l705fxxs3bzf4
-VERSION=oww251-a319-stage2-v0.3.9
-MILESTONE=STAGE2_COLOROS17_A319_TRUESCREENOFF_UEVENTCHARGE_BZF4CURRENT_TOUCH_ARBITER_HR_ECG_60S_HEALTHSYNC_ESIM_LOGRECORDER
-STATUS=STAGE2_A319_V039_VERIFIED
+VERSION=oww251-a319-stage2-v0.4.0
+MILESTONE=STAGE2_COLOROS17_A319_TRUESCREENOFF_S2R_LMVIBRATOR_BEZELHAPTIC_TOUCH_HR_ECG2S_PPG_ANDROIDBT_NFC_LOGRECORDER_ENGMENU
+STATUS=STAGE2_A319_V040_VERIFIED
 FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-fec2-rsa4096
 SYSTEM_BYTES=$(stat -c%s system.img)
 SYSTEM_EXT_BYTES=$(stat -c%s system_ext.img)

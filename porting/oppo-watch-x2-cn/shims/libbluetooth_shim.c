@@ -2431,12 +2431,12 @@ static void spawn_bb15_shadow_service(int server_if) {
 
     elems[3].type = BTGATT_DB_DESCRIPTOR;
     fill_bt_base_uuid16(elems[3].uuid, 0xbb18u);
-    elems[3].properties = 0x08u;
-    elems[3].permissions = 0x0010u;
+    elems[3].properties = 0x0au; /* READ | WRITE */
+    elems[3].permissions = 0x0011u; /* GATT_PERM_READ | GATT_PERM_WRITE */
 
     elems[4].type = BTGATT_DB_CHARACTERISTIC;
     fill_bt_base_uuid16(elems[4].uuid, 0xbb17u);
-    elems[4].properties = 0x04u;
+    elems[4].properties = 0x0cu; /* WRITE_NO_RESPONSE | WRITE */
     elems[4].permissions = 0x0010u;
 
     gw_btgatt_db_vec_t vec;
@@ -3622,15 +3622,24 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
         } else if (g_aa15_handles[0] != 0u &&
                    (map_aa_to_bb_locked((uint16_t)attr_handle) != 0u ||
                     attr_handle == (int)g_aa15_handles[2] ||
+                    attr_handle == (int)g_aa15_handles[3] ||
                     attr_handle == (int)g_aa15_handles[4])) {
             int is_sub = 0;
             int is_unsub = 0;
             if (slot == BT_GATTS_CB_SLOT_REQ_WRITE_DESC &&
-                attr_handle == (int)g_aa15_handles[2] &&
+                (attr_handle == (int)g_aa15_handles[2] ||
+                 attr_handle == (int)g_aa15_handles[3]) &&
                 !is_prep && offset == 0 && value_vec != NULL) {
                 const gw_byte_vec_t* bv = (const gw_byte_vec_t*)value_vec;
-                if (bv->begin && bv->end >= bv->begin + 2) {
-                    if (bv->begin[0] != 0u || bv->begin[1] != 0u) {
+                if (bv->begin && bv->end >= bv->begin + 1) {
+                    int any_nz = 0;
+                    for (const uint8_t* p = bv->begin; p < bv->end; ++p) {
+                        if (*p != 0u) {
+                            any_nz = 1;
+                            break;
+                        }
+                    }
+                    if (any_nz) {
                         is_sub = 1;
                     } else {
                         is_unsub = 1;

@@ -70,12 +70,14 @@ WORK="$OUT_DIR/work"
 SYSROOT="$WORK/sysroot"
 GEN="$WORK/gen_headers"
 GEN_AUDIO7="$WORK/gen_audio7_src"
+GEN_LMVIB="$WORK/gen_lmvib_src"
 OBJ="$WORK/obj"
 OBJ_AUDIO7="$OBJ/audio7"
+OBJ_LMVIB="$OBJ/lmvib"
 BIN_OUT="$OUT_DIR/bin"
 LIB_OUT="$OUT_DIR/lib"
 
-mkdir -p "$SYSROOT/lib" "$SYSROOT/bin" "$GEN" "$GEN_AUDIO7" "$OBJ" "$OBJ_AUDIO7" "$BIN_OUT" "$LIB_OUT"
+mkdir -p "$SYSROOT/lib" "$SYSROOT/bin" "$GEN" "$GEN_AUDIO7" "$GEN_LMVIB" "$OBJ" "$OBJ_AUDIO7" "$OBJ_LMVIB" "$BIN_OUT" "$LIB_OUT"
 
 echo "=== [1/5] Staging OWW251 ARM32 link sysroot from $OWW_SYSTEM ==="
 LINK_LIBS=(
@@ -220,6 +222,12 @@ done
 for pkg in android.hardware.audio.common@7.0 android.hardware.audio@7.0; do
     "$HIDL_GEN" -o "$GEN_AUDIO7" -L c++-sources $RFLAGS "$pkg"
 done
+
+# Generate C++ headers + stub sources for OPPO vendor.oppo.hardware.lmvibrator@1.0
+# so light20_bridge also hosts ILinearMotorVibrator/default -> SM-L705F CS40L26.
+LMVIB_RFLAGS="-r vendor.oppo.hardware:$SCRIPT_DIR/hal_bridges/light_bridge/hidl/vendor/oppo/hardware $RFLAGS"
+"$HIDL_GEN" -o "$GEN" -L c++-headers $LMVIB_RFLAGS vendor.oppo.hardware.lmvibrator@1.0
+"$HIDL_GEN" -o "$GEN_LMVIB" -L c++-sources $LMVIB_RFLAGS vendor.oppo.hardware.lmvibrator@1.0
 
 C_BASE_FLAGS=(
     --target=armv7a-linux-androideabi30
@@ -407,11 +415,20 @@ link_exe "$OBJ/dccservice_stub.o" "$BIN_OUT/dccservice_stub" \
 
 # --- Stage-2 Bridges (8) ---
 
-# 6. HIDL light@2.0 -> AIDL ILights V2 + sysfs fallback
+# 6. HIDL light@2.0 + vendor.oppo.hardware.lmvibrator@1.0 -> AIDL ILights V2 + CS40L26 IVibrator/ISehVibrator
+"$CLANGPP" "${CXX_BASE_FLAGS[@]}" -Wno-unused-parameter \
+    -c "$GEN_LMVIB/vendor/oppo/hardware/lmvibrator/1.0/LinearMotorVibratorAll.cpp" \
+    -o "$OBJ_LMVIB/LinearMotorVibratorAll.o"
 "$CLANGPP" "${CXX_BASE_FLAGS[@]}" -c "$SCRIPT_DIR/hal_bridges/light_bridge/light20_bridge_service.cpp" -o "$OBJ/light20_bridge.o"
-link_exe "$OBJ/light20_bridge.o" "$BIN_OUT/android.hardware.light@2.0-service.bridge" \
+"$CLANGPP" --target=armv7a-linux-androideabi30 -fuse-ld=lld -nostdlib -pie \
+    -Wl,--dynamic-linker=/system/bin/linker \
+    -Wl,--hash-style=gnu -Wl,--no-undefined \
+    "$CRT_EXE_BEG" "$OBJ/light20_bridge.o" "$OBJ_LMVIB/LinearMotorVibratorAll.o" \
+    -L"$LIB_OUT" -L"$SYSROOT/lib" \
     -l:android.hardware.light@2.0.so \
-    -lhidlbase -lbinder_ndk -lutils -llog
+    -lhidlbase -lbinder_ndk -lutils -llog \
+    -lc++ -lc -ldl -lm "$RT_BUILTINS" "$CRT_EXE_END" \
+    -o "$BIN_OUT/android.hardware.light@2.0-service.bridge"
 
 # 7. HIDL gatekeeper@1.0 -> AIDL IGatekeeper V1
 "$CLANGPP" "${CXX_BASE_FLAGS[@]}" -c "$SCRIPT_DIR/hal_bridges/gatekeeper_bridge/gatekeeper10_bridge_service.cpp" -o "$OBJ/gatekeeper10_bridge.o"

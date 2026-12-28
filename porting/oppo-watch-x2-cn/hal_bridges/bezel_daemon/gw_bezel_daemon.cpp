@@ -28,6 +28,7 @@
 #define LOG_TAG "gw-bezel-daemon"
 
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
@@ -44,16 +45,19 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cmath>
-#include <cstdint>
 #include <climits>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <sstream>
+#include <mutex>
 #include <set>
+#include <sstream>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -75,6 +79,7 @@ static constexpr int64_t kTouchIdleReleaseMs = 150;
 static constexpr int64_t kPacerIntervalMs = 8; // 125 Hz smooth optical-crown frame pacing
 static constexpr int64_t kAngleTrackMaxGapMs = 180;
 static constexpr int64_t kStreakMaxGapMs = 190;
+static constexpr int64_t kBezelHapticMinGapMs = 34; // Samsung Watch Ultra detent tick min gap
 
 static std::atomic<bool> gRunning{true};
 
@@ -103,11 +108,14 @@ struct BezelConfig {
     int arcMax = 30;          // 0..59 (30 = 6 o'clock; right semicircle = 0..30)
     bool invert = false;      // False: CW (slide down right edge) scrolls list down
     bool accel = true;        // Samsung-style speed acceleration on rapid flicks
+    bool haptic = true;       // Samsung One UI Watch CS40L26 detent haptic feedback
+    int hapticStrength = 55;  // 1..100 (55 => crisp Watch Ultra detent tick)
 
     void clamp() {
         sensitivity = std::max(1, std::min(100, sensitivity));
         arcMin = ((arcMin % 60) + 60) % 60;
         arcMax = ((arcMax % 60) + 60) % 60;
+        hapticStrength = std::max(1, std::min(100, hapticStrength));
     }
 
     const char* modeStr() const {
@@ -176,6 +184,20 @@ static int computeVelocityScaleX100(bool accelEnabled, int64_t dtMs, int streak,
     return std::min(210, scale);
 }
 
+// Samsung Watch Ultra CS40L26 speed-aware bezel detent intensity (ISehVibrator 1..10000).
+// Slow precision clicks get full crisp tactile click; fast spins tighten slightly so ticks stay distinct.
+static int computeBezelHapticIntensity(int hapticStrength, int64_t dtMs) {
+    const int s = std::max(1, std::min(100, hapticStrength));
+    const int base = 2200 + (s * 6800) / 100;  // 2268..9000 (default 55 => 5940)
+    int pct = 100;
+    if (dtMs >= 0 && dtMs < 60) {
+        pct = 74;
+    } else if (dtMs >= 60 && dtMs < 95) {
+        pct = 88;
+    }
+    return std::max(1500, std::min(10000, (base * pct) / 100));
+}
+
 // OPPO Watch X2 A.319 config_verticalScrollFactor = 0.125 dp = 0.265625 px/count.
 // Map sens 1..100 -> 104..560 micro-counts/detent (~28px..149px/detent; sens=55 => ~94px,
 // sens=85 => ~130px matching Samsung SM-L705F stock 64dp = 136px).
@@ -191,13 +213,14 @@ static int computeTouchStepPx(int sensitivity) {
 }
 
 static std::string serializeConfig(const BezelConfig& cfg) {
-    char buf[288];
+    char buf[352];
     std::snprintf(buf, sizeof(buf),
-                  "ver=%d enabled=%d mode=%s sens=%d right_only=%d arc_min=%d arc_max=%d invert=%d accel=%d",
+                  "ver=%d enabled=%d mode=%s sens=%d right_only=%d arc_min=%d arc_max=%d invert=%d accel=%d haptic=%d haptic_strength=%d",
                   kConfigVersion,
                   cfg.enabled ? 1 : 0, cfg.modeStr(), cfg.sensitivity,
                   cfg.rightOnly ? 1 : 0, cfg.arcMin, cfg.arcMax,
-                  cfg.invert ? 1 : 0, cfg.accel ? 1 : 0);
+                  cfg.invert ? 1 : 0, cfg.accel ? 1 : 0,
+                  cfg.haptic ? 1 : 0, cfg.hapticStrength);
     return std::string(buf);
 }
 
@@ -245,6 +268,12 @@ static bool applyKeyValues(const std::string& line, BezelConfig* cfg, int* parse
         } else if (k == "accel") {
             cfg->accel = (std::atoi(v.c_str()) != 0);
             any = true;
+        } else if (k == "haptic") {
+            cfg->haptic = (std::atoi(v.c_str()) != 0);
+            any = true;
+        } else if (k == "haptic_strength") {
+            cfg->hapticStrength = std::atoi(v.c_str());
+            any = true;
         }
     }
     if (parsedVersionOut) *parsedVersionOut = parsedVer;
@@ -284,6 +313,9 @@ static bool parseControlSet(const std::string& line, const BezelConfig& base,
             } else if (k == "sens") {
                 if (n < 1 || n > 100) return false;
                 next.sensitivity = n;
+            } else if (k == "haptic_strength") {
+                if (n < 1 || n > 100) return false;
+                next.hapticStrength = n;
             } else if (k == "arc_min" || k == "arc_max") {
                 if (n > 59) return false;
                 if (k == "arc_min") next.arcMin = n;
@@ -294,6 +326,7 @@ static bool parseControlSet(const std::string& line, const BezelConfig& base,
                 else if (k == "right_only") next.rightOnly = (n == 1);
                 else if (k == "invert") next.invert = (n == 1);
                 else if (k == "accel") next.accel = (n == 1);
+                else if (k == "haptic") next.haptic = (n == 1);
                 else return false;
             }
         }
@@ -338,6 +371,233 @@ static bool loadConfigFile(const char* path, const char* tmpPath, BezelConfig* c
     }
     return true;
 }
+
+/*
+ * Non-blocking Samsung CS40L26 bezel detent haptic client.
+ * Lazily dlopens libbinder_ndk.so on a background worker thread so haptic Binder IPC
+ * never blocks the 125 Hz input loop and never adds a hard DT_NEEDED link dependency.
+ * Verified against SM-L705F vendor.samsung.hardware.vibrator-service:
+ *   - android.hardware.vibrator.IVibrator/default: tx 3=on(ms, cb), tx 4=perform(effect, tier, cb)
+ *   - vendor.samsung.hardware.vibrator.ISehVibrator (extension):
+ *       tx 8=setAmplitude(int32 0..10000), tx 16=perform(Effect, int32 intensity, cb)
+ */
+class BezelHapticClient {
+public:
+    BezelHapticClient() = default;
+    ~BezelHapticClient() { stop(); }
+
+    void start() {
+        std::lock_guard<std::mutex> lock(mMutex);
+        if (mWorker.joinable()) return;
+        mStopping = false;
+        mWorker = std::thread([this]() { workerLoop(); });
+    }
+
+    void stop() {
+        std::thread w;
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            mStopping = true;
+            w = std::move(mWorker);
+            mCv.notify_all();
+        }
+        if (w.joinable()) w.join();
+    }
+
+    void triggerDetent(int intensity) {
+        std::lock_guard<std::mutex> lock(mMutex);
+        if (mStopping || !mWorker.joinable()) return;
+        mPendingIntensity = intensity;
+        mHasPending = true;
+        mCv.notify_one();
+    }
+
+private:
+    struct BinderApi {
+        void* dl = nullptr;
+        void* (*checkService)(const char*) = nullptr;
+        void* (*defineClass)(const char*, void* (*)(void*), void (*)(void*),
+                             int32_t (*)(void*, uint32_t, const void*, void*)) = nullptr;
+        bool (*associateClass)(void*, const void*) = nullptr;
+        int32_t (*getExtension)(void*, void**) = nullptr;
+        bool (*isAlive)(const void*) = nullptr;
+        void (*decStrong)(void*) = nullptr;
+        int32_t (*prepareTx)(void*, void**) = nullptr;
+        int32_t (*transact)(void*, uint32_t, void**, void**, uint32_t) = nullptr;
+        int32_t (*writeI32)(void*, int32_t) = nullptr;
+        int32_t (*writeByte)(void*, int8_t) = nullptr;
+        int32_t (*writeBinder)(void*, void*) = nullptr;
+        int32_t (*readStatus)(const void*, void**) = nullptr;
+        void (*delParcel)(void*) = nullptr;
+        bool (*statusIsOk)(const void*) = nullptr;
+        void (*delStatus)(void*) = nullptr;
+        bool loaded = false;
+        bool ok = false;
+
+        bool ensureLoaded() {
+            if (loaded) return ok;
+            loaded = true;
+            dl = dlopen("libbinder_ndk.so", RTLD_NOW | RTLD_LOCAL);
+            if (!dl) return false;
+            auto sym = [this](const char* name) { return dlsym(dl, name); };
+            checkService = reinterpret_cast<decltype(checkService)>(sym("AServiceManager_checkService"));
+            defineClass = reinterpret_cast<decltype(defineClass)>(sym("AIBinder_Class_define"));
+            associateClass = reinterpret_cast<decltype(associateClass)>(sym("AIBinder_associateClass"));
+            getExtension = reinterpret_cast<decltype(getExtension)>(sym("AIBinder_getExtension"));
+            isAlive = reinterpret_cast<decltype(isAlive)>(sym("AIBinder_isAlive"));
+            decStrong = reinterpret_cast<decltype(decStrong)>(sym("AIBinder_decStrong"));
+            prepareTx = reinterpret_cast<decltype(prepareTx)>(sym("AIBinder_prepareTransaction"));
+            transact = reinterpret_cast<decltype(transact)>(sym("AIBinder_transact"));
+            writeI32 = reinterpret_cast<decltype(writeI32)>(sym("AParcel_writeInt32"));
+            writeByte = reinterpret_cast<decltype(writeByte)>(sym("AParcel_writeByte"));
+            writeBinder = reinterpret_cast<decltype(writeBinder)>(sym("AParcel_writeStrongBinder"));
+            readStatus = reinterpret_cast<decltype(readStatus)>(sym("AParcel_readStatusHeader"));
+            delParcel = reinterpret_cast<decltype(delParcel)>(sym("AParcel_delete"));
+            statusIsOk = reinterpret_cast<decltype(statusIsOk)>(sym("AStatus_isOk"));
+            delStatus = reinterpret_cast<decltype(delStatus)>(sym("AStatus_delete"));
+            ok = (checkService && defineClass && associateClass && isAlive && decStrong &&
+                  prepareTx && transact && writeI32 && writeByte && writeBinder &&
+                  readStatus && delParcel && statusIsOk && delStatus);
+            return ok;
+        }
+    };
+
+    static void* nopCreate(void* a) { return a; }
+    static void nopDestroy(void*) {}
+    static int32_t nopTransact(void*, uint32_t, const void*, void*) { return -19; }
+
+    void releaseBinders() {
+        if (mSehBinder && mApi.decStrong) mApi.decStrong(mSehBinder);
+        if (mVibBinder && mApi.decStrong) mApi.decStrong(mVibBinder);
+        mSehBinder = nullptr;
+        mVibBinder = nullptr;
+    }
+
+    bool ensureBinders() {
+        if (!mApi.ensureLoaded()) return false;
+        if (mVibBinder && mApi.isAlive(mVibBinder)) return true;
+        releaseBinders();
+        void* b = mApi.checkService("android.hardware.vibrator.IVibrator/default");
+        if (!b) return false;
+        if (!mVibCls) {
+            mVibCls = mApi.defineClass("android.hardware.vibrator.IVibrator",
+                                       &nopCreate, &nopDestroy, &nopTransact);
+        }
+        if (mVibCls) mApi.associateClass(b, mVibCls);
+        mVibBinder = b;
+        if (mApi.getExtension) {
+            void* ext = nullptr;
+            if (mApi.getExtension(b, &ext) == 0 && ext) {
+                if (!mSehCls) {
+                    mSehCls = mApi.defineClass("vendor.samsung.hardware.vibrator.ISehVibrator",
+                                               &nopCreate, &nopDestroy, &nopTransact);
+                }
+                if (mSehCls) mApi.associateClass(ext, mSehCls);
+                mSehBinder = ext;
+            }
+        }
+        return true;
+    }
+
+    bool setSehAmplitude(int intensity) {
+        if (!mSehBinder) return false;
+        void* in = nullptr;
+        void* out = nullptr;
+        bool ok = false;
+        if (mApi.prepareTx(mSehBinder, &in) == 0 && in) {
+            if (mApi.writeI32(in, intensity) == 0 &&
+                mApi.transact(mSehBinder, 8 /*setAmplitude*/, &in, &out, 0) == 0 && out) {
+                void* st = nullptr;
+                ok = (mApi.readStatus(out, &st) == 0 && st && mApi.statusIsOk(st));
+                if (st) mApi.delStatus(st);
+            }
+            if (out) mApi.delParcel(out);
+        }
+        return ok;
+    }
+
+    void fireTick(int intensity) {
+        if (!ensureBinders()) return;
+        bool ok = false;
+        // 1. Preferred: Samsung ISehVibrator::perform(Effect::TICK=2, intensity, cb=null) [tx 16]
+        if (mSehBinder) {
+            void* in = nullptr;
+            void* out = nullptr;
+            if (mApi.prepareTx(mSehBinder, &in) == 0 && in) {
+                if (mApi.writeI32(in, 2 /*TICK*/) == 0 &&
+                    mApi.writeI32(in, intensity) == 0 &&
+                    mApi.writeBinder(in, nullptr) == 0 &&
+                    mApi.transact(mSehBinder, 16 /*perform*/, &in, &out, 0) == 0 && out) {
+                    void* st = nullptr;
+                    ok = (mApi.readStatus(out, &st) == 0 && st && mApi.statusIsOk(st));
+                    if (st) mApi.delStatus(st);
+                }
+                if (out) mApi.delParcel(out);
+            }
+        }
+        // 2. Fallback: AIDL IVibrator::perform(Effect::TICK=2, tier, cb=null) [tx 4]
+        if (!ok && mVibBinder) {
+            if (mSehBinder) (void)setSehAmplitude(intensity);
+            void* in = nullptr;
+            void* out = nullptr;
+            const int8_t tier = (intensity < 4500) ? 0 : ((intensity < 7500) ? 1 : 2);
+            if (mApi.prepareTx(mVibBinder, &in) == 0 && in) {
+                if (mApi.writeI32(in, 2 /*TICK*/) == 0 &&
+                    mApi.writeByte(in, tier) == 0 &&
+                    mApi.writeBinder(in, nullptr) == 0 &&
+                    mApi.transact(mVibBinder, 4 /*perform*/, &in, &out, 0) == 0 && out) {
+                    void* st = nullptr;
+                    ok = (mApi.readStatus(out, &st) == 0 && st && mApi.statusIsOk(st));
+                    if (st) mApi.delStatus(st);
+                }
+                if (out) mApi.delParcel(out);
+            }
+        }
+        // 3. Final fallback: ISehVibrator::setAmplitude + IVibrator::on(8ms, null) [tx 3]
+        if (!ok && mVibBinder) {
+            if (mSehBinder) (void)setSehAmplitude(intensity);
+            void* in = nullptr;
+            void* out = nullptr;
+            if (mApi.prepareTx(mVibBinder, &in) == 0 && in) {
+                if (mApi.writeI32(in, 8 /*ms*/) == 0 &&
+                    mApi.writeBinder(in, nullptr) == 0 &&
+                    mApi.transact(mVibBinder, 3 /*on*/, &in, &out, 0) == 0 && out) {
+                    void* st = nullptr;
+                    (void)(mApi.readStatus(out, &st) == 0 && st);
+                    if (st) mApi.delStatus(st);
+                }
+                if (out) mApi.delParcel(out);
+            }
+        }
+    }
+
+    void workerLoop() {
+        std::unique_lock<std::mutex> lock(mMutex);
+        while (!mStopping) {
+            mCv.wait(lock, [this]() { return mStopping || mHasPending; });
+            if (mStopping) break;
+            const int intensity = mPendingIntensity;
+            mHasPending = false;
+            lock.unlock();
+            fireTick(intensity);
+            lock.lock();
+        }
+        lock.unlock();
+        releaseBinders();
+    }
+
+    std::mutex mMutex;
+    std::condition_variable mCv;
+    std::thread mWorker;
+    bool mStopping = false;
+    bool mHasPending = false;
+    int mPendingIntensity = 5940;
+    BinderApi mApi;
+    void* mVibCls = nullptr;
+    void* mSehCls = nullptr;
+    void* mVibBinder = nullptr;
+    void* mSehBinder = nullptr;
+};
 
 static void emitEvent(int fd, uint16_t type, uint16_t code, int32_t value) {
     if (fd < 0) return;
@@ -396,6 +656,14 @@ static int createUinputTouchDevice() {
     return fd;
 }
 
+static void destroyUinputDevice(int* fd, const char* name) {
+    if (!fd || *fd < 0) return;
+    ioctl(*fd, UI_DEV_DESTROY);
+    close(*fd);
+    *fd = -1;
+    ALOGI("Destroyed /dev/uinput virtual device '%s'", name);
+}
+
 static int createUinputRotaryDevice() {
     int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
     if (fd < 0) {
@@ -422,9 +690,12 @@ static int createUinputRotaryDevice() {
     return fd;
 }
 
-static bool shouldGrabBezel(bool enabled, int touchFd, int rotaryFd) {
-    // Both existing output modes must be available before claiming stock input.
-    return enabled && touchFd >= 0 && rotaryFd >= 0;
+static bool shouldGrabBezel(bool enabled, BezelMode mode, int touchFd, int rotaryFd) {
+    // Only require the output virtual device needed for the active mode: in default
+    // ROTARY mode gw_bezel_touch is intentionally NOT created so sec_touchscreen stays
+    // the sole INPUT_PROP_DIRECT touchscreen (prevents multi-touchscreen interference).
+    if (!enabled) return false;
+    return (mode == BezelMode::ROTARY) ? (rotaryFd >= 0) : (touchFd >= 0);
 }
 
 static int accumulateWheel(int oldDelta, int32_t delta) {
@@ -489,8 +760,8 @@ static int findAndOpenTouchscreenDevice() {
 
 class BezelController {
 public:
-    BezelController(int touchFd, int rotaryFd)
-        : mTouchFd(touchFd), mRotaryFd(rotaryFd) {}
+    BezelController(int touchFd, int rotaryFd, BezelHapticClient* haptic = nullptr)
+        : mTouchFd(touchFd), mRotaryFd(rotaryFd), mHaptic(haptic) {}
 
     ~BezelController() {
         releaseTouchIfDown();
@@ -498,6 +769,13 @@ public:
 
     BezelConfig& config() { return mCfg; }
     const BezelConfig& config() const { return mCfg; }
+
+    void setTouchFd(int fd) {
+        if (fd < 0 && mTouchFd >= 0) {
+            releaseTouchIfDown();
+        }
+        mTouchFd = fd;
+    }
 
     void resetInputState() {
         mPendingRotaryCounts = 0;
@@ -633,6 +911,13 @@ public:
         mLastRawDir = rawDir;
         mLastDetentMs = nowMs;
 
+        // Samsung One UI Watch CS40L26 tactile detent feedback (speed-aware, rate-limited >=34ms)
+        if (mCfg.haptic && mHaptic &&
+            (mLastHapticMs == 0 || (nowMs - mLastHapticMs) >= kBezelHapticMinGapMs)) {
+            mLastHapticMs = nowMs;
+            mHaptic->triggerDetent(computeBezelHapticIntensity(mCfg.hapticStrength, dtMs));
+        }
+
         const int64_t angleDtMs = (prevAngleMs > 0) ? (nowMs - prevAngleMs) : -1;
         const int detents = computeEffectiveDetents(wheelDelta, prevAngle, mLastAngle,
                                                     angleDtMs, sameRawDir);
@@ -710,7 +995,7 @@ public:
         } else if (cmd != "GET") {
             return "ERR invalid-command\n";
         }
-        char buf[420];
+        char buf[480];
         std::snprintf(buf, sizeof(buf),
                       "OK %s angle=%d total=%llu passed=%llu filtered=%llu grabbed=%d\n",
                       serializeConfig(mCfg).c_str(),
@@ -817,6 +1102,7 @@ private:
 
     int mTouchFd = -1;
     int mRotaryFd = -1;
+    BezelHapticClient* mHaptic = nullptr;
     BezelConfig mCfg;
     bool mGrabbed = false;
     bool mTouchDown = false;
@@ -828,6 +1114,7 @@ private:
     int64_t mLastAngleMs = 0;
     int mLastRawDir = 0;
     int64_t mLastDetentMs = 0;
+    int64_t mLastHapticMs = 0;
     int mStreak = 0;
 
     int64_t mPendingRotaryCounts = 0;
@@ -882,6 +1169,19 @@ static int openControlUdpSocket(uint16_t port) {
     return fd;
 }
 
+static void syncLazyTouchDevice(BezelMode mode, int* touchFd, BezelController* ctrl) {
+    if (!touchFd || !ctrl) return;
+    if (mode == BezelMode::TOUCH) {
+        if (*touchFd < 0) {
+            *touchFd = createUinputTouchDevice();
+            ctrl->setTouchFd(*touchFd);
+        }
+    } else if (*touchFd >= 0) {
+        ctrl->setTouchFd(-1);
+        destroyUinputDevice(touchFd, "gw_bezel_touch");
+    }
+}
+
 static int runSelfTest() {
     // 1. Verify right-side semicircle arc filtering (0..30 = 12..6 o'clock, 31..59 = left half)
     for (int a = 0; a <= 30; ++a) {
@@ -903,7 +1203,7 @@ static int runSelfTest() {
         return 1;
     }
 
-    // 2. Verify 512x OPPO rotary count scale, wrap60 fast-swipe recovery, & Samsung velocity curve
+    // 2. Verify 512x OPPO rotary count scale, wrap60 fast-swipe recovery, velocity & CS40L26 haptic curve
     if (computeRotaryCounts(1) != 104 || computeRotaryCounts(55) != 353 ||
         computeRotaryCounts(85) != 491 || computeRotaryCounts(100) != 560) {
         std::fprintf(stderr, "[FAIL] OPPO 0.125dp rotary scaling mismatch\n");
@@ -920,6 +1220,18 @@ static int runSelfTest() {
         computeVelocityScaleX100(true, 35, 4, 2) < 190 ||
         computeVelocityScaleX100(false, 35, 4, 2) != 100) {
         std::fprintf(stderr, "[FAIL] velocity acceleration curve failed\n");
+        return 1;
+    }
+    const int slowH = computeBezelHapticIntensity(55, 140);
+    const int fastH = computeBezelHapticIntensity(55, 40);
+    if (slowH != 5940 || fastH >= slowH || fastH < 3000) {
+        std::fprintf(stderr, "[FAIL] Samsung bezel haptic intensity curve failed (slow=%d fast=%d)\n", slowH, fastH);
+        return 1;
+    }
+    if (!shouldGrabBezel(true, BezelMode::ROTARY, -1, 5) ||
+        shouldGrabBezel(true, BezelMode::TOUCH, -1, 5) ||
+        !shouldGrabBezel(true, BezelMode::TOUCH, 4, -1)) {
+        std::fprintf(stderr, "[FAIL] mode-aware lazy shouldGrabBezel check failed\n");
         return 1;
     }
 
@@ -949,13 +1261,13 @@ static int runSelfTest() {
         return 1;
     }
 
-    // 4. Verify UDP GET/SET/RESET + v1->v2 config migration
+    // 4. Verify UDP GET/SET/RESET + v1->v2 config migration + haptic fields
     BezelController ctrl2(-1, -1);
     ctrl2.setGrabbed(true);
     ctrl2.onRawDetent(1, 15, 1000);
     ctrl2.onRawDetent(1, 45, 1020);
     std::string r1 = ctrl2.handleControlCommand("GET", nullptr, nullptr);
-    if (r1.find("OK ver=2 enabled=1 mode=rotary sens=55 right_only=1 arc_min=0 arc_max=30 invert=0 accel=1 angle=45 total=2 passed=1 filtered=1 grabbed=1") == std::string::npos) {
+    if (r1.find("OK ver=2 enabled=1 mode=rotary sens=55 right_only=1 arc_min=0 arc_max=30 invert=0 accel=1 haptic=1 haptic_strength=55 angle=45 total=2 passed=1 filtered=1 grabbed=1") == std::string::npos) {
         std::fprintf(stderr, "[FAIL] GET reply mismatch: %s\n", r1.c_str());
         return 1;
     }
@@ -969,23 +1281,25 @@ static int runSelfTest() {
     BezelConfig migrated;
     if (!loadConfigFile(tmpCfg, tmpCfg2, &migrated) ||
         migrated.version != kConfigVersion || migrated.mode != BezelMode::ROTARY ||
-        migrated.arcMin != 5 || migrated.arcMax != 25 || !migrated.invert) {
+        migrated.arcMin != 5 || migrated.arcMax != 25 || !migrated.invert ||
+        !migrated.haptic || migrated.hapticStrength != 55) {
         std::fprintf(stderr, "[FAIL] legacy v1->v2 config migration failed\n");
         unlink(tmpCfg);
         return 1;
     }
-    // Test explicit v2 touch choice is preserved on reload
+    // Test explicit v2 touch + haptic choice is preserved on reload
     std::string r2 = ctrl2.handleControlCommand(
-        "SET enabled=1 mode=touch sens=85 right_only=1 arc_min=5 arc_max=25 invert=1 accel=0",
+        "SET enabled=1 mode=touch sens=85 right_only=1 arc_min=5 arc_max=25 invert=1 accel=0 haptic=1 haptic_strength=80",
         tmpCfg, tmpCfg2);
-    if (r2.find("ver=2 enabled=1 mode=touch sens=85 right_only=1 arc_min=5 arc_max=25 invert=1 accel=0") == std::string::npos) {
+    if (r2.find("ver=2 enabled=1 mode=touch sens=85 right_only=1 arc_min=5 arc_max=25 invert=1 accel=0 haptic=1 haptic_strength=80") == std::string::npos) {
         std::fprintf(stderr, "[FAIL] SET reply mismatch: %s\n", r2.c_str());
         unlink(tmpCfg);
         return 1;
     }
     BezelConfig reloaded;
     if (!loadConfigFile(tmpCfg, tmpCfg2, &reloaded) ||
-        reloaded.mode != BezelMode::TOUCH || reloaded.sensitivity != 85 || reloaded.accel) {
+        reloaded.mode != BezelMode::TOUCH || reloaded.sensitivity != 85 ||
+        reloaded.accel || !reloaded.haptic || reloaded.hapticStrength != 80) {
         std::fprintf(stderr, "[FAIL] v2 config file reload mismatch\n");
         unlink(tmpCfg);
         return 1;
@@ -1018,8 +1332,8 @@ static int runSelfTest() {
         return 1;
     }
 
-    std::printf("[PASS] gw_bezel_daemon v2 self-test: OPPO-512x rotary(104..560), ABS_MISC recovery, "
-                "Samsung velocity(1.0x..2.1x), 120Hz smooth drip, v1->v2 migration, zero-idle poll, UDP IPC OK\n");
+    std::printf("[PASS] gw_bezel_daemon v2 self-test: OPPO-512x rotary(104..560), lazy touch, "
+                "CS40L26 bezel haptics, velocity(1.0x..2.1x), 120Hz smooth drip, UDP IPC OK\n");
     return 0;
 }
 
@@ -1034,18 +1348,22 @@ int main(int argc, char** argv) {
     signal(SIGTERM, handleSignal);
     signal(SIGPIPE, SIG_IGN);
 
-    ALOGI("Starting gw_bezel_daemon v2 (SM-L705F Samsung-tuned rotary/touch bezel enhancer)");
+    ALOGI("Starting gw_bezel_daemon v2 (SM-L705F Samsung-tuned rotary/haptic bezel enhancer)");
 
-    int touchFd = createUinputTouchDevice();
+    int touchFd = -1; // Created lazily ONLY in TOUCH mode so sec_touchscreen stays sole touchscreen!
     int rotaryFd = createUinputRotaryDevice();
     int udpFd = openControlUdpSocket(kControlPort);
 
-    BezelController ctrl(touchFd, rotaryFd);
+    BezelHapticClient hapticClient;
+    hapticClient.start();
+
+    BezelController ctrl(touchFd, rotaryFd, &hapticClient);
     if (loadConfigFile(kConfigPath, kConfigTmpPath, &ctrl.config())) {
         ALOGI("Loaded saved config: %s", serializeConfig(ctrl.config()).c_str());
     } else {
         ALOGI("Using v2 Samsung-tuned default config: %s", serializeConfig(ctrl.config()).c_str());
     }
+    syncLazyTouchDevice(ctrl.config().mode, &touchFd, &ctrl);
 
     int bezelFd = -1;
     int touchScrFd = -1;
@@ -1066,7 +1384,9 @@ int main(int argc, char** argv) {
                 int initAngle = -1;
                 bool grabbed = false;
                 bezelFd = findAndOpenBezelDevice(&initAngle, &grabbed,
-                                                  shouldGrabBezel(ctrl.config().enabled, touchFd, rotaryFd));
+                                                  shouldGrabBezel(ctrl.config().enabled,
+                                                                  ctrl.config().mode,
+                                                                  touchFd, rotaryFd));
                 if (bezelFd >= 0) {
                     pendingWheel = 0;
                     pendingAngle = -1;
@@ -1246,7 +1566,12 @@ int main(int argc, char** argv) {
                 rx[n] = '\0';
                 const std::string command(rx, static_cast<size_t>(n));
                 std::string reply = ctrl.handleControlCommand(command, kConfigPath, kConfigTmpPath);
-                const bool desiredGrab = shouldGrabBezel(ctrl.config().enabled, touchFd, rotaryFd);
+                if (reply.rfind("OK ", 0) == 0 && command.rfind("GET", 0) != 0) {
+                    syncLazyTouchDevice(ctrl.config().mode, &touchFd, &ctrl);
+                }
+                const bool desiredGrab = shouldGrabBezel(ctrl.config().enabled,
+                                                         ctrl.config().mode,
+                                                         touchFd, rotaryFd);
                 // A successful settings mutation may release/reacquire the existing
                 // detent node only. Never open/grab the physical touchscreen.
                 if (reply.rfind("OK ", 0) == 0 && command.rfind("GET", 0) != 0 &&
@@ -1276,19 +1601,14 @@ int main(int argc, char** argv) {
         ctrl.tick(evNowMs);
     }
 
+    hapticClient.stop();
     if (touchScrFd >= 0) close(touchScrFd);
     if (bezelFd >= 0) {
         ioctl(bezelFd, EVIOCGRAB, 0);
         close(bezelFd);
     }
     if (udpFd >= 0) close(udpFd);
-    if (touchFd >= 0) {
-        ioctl(touchFd, UI_DEV_DESTROY);
-        close(touchFd);
-    }
-    if (rotaryFd >= 0) {
-        ioctl(rotaryFd, UI_DEV_DESTROY);
-        close(rotaryFd);
-    }
+    destroyUinputDevice(&touchFd, "gw_bezel_touch");
+    destroyUinputDevice(&rotaryFd, "gw_bezel_rotary");
     return 0;
 }

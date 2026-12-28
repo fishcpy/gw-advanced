@@ -189,6 +189,7 @@ static constexpr int32_t kMcuMsgAltitudePush = (59 << 8) | 5;     // 15109: Alti
 
 static constexpr int32_t kMcuMsgTempStatsReq = (62 << 8) | 5;     // 15877: TemperatureMcuDataFetcher
 static constexpr int32_t kMcuMsgTempStatsResp = (62 << 8) | 6;    // 15878: Temperature$McuTemperatureStatsRecord
+static constexpr int32_t kMcuMsgBmScreenshotTransfer = (110 << 8) | 49;  // 28209: BmSwitchProto$host_transfer_screenshot_info_t
 
 // SM-L705F hardware sensor types exposed by oww_sensors_bridge.
 static constexpr int32_t kSensorTypeLight = 5;
@@ -207,13 +208,14 @@ static constexpr int32_t kSemTypeSpo2Manual = 35;     // SPO2ManualSensor
 static constexpr int32_t kSemTypeHrVariability = 57;  // HRVariabilitySensor (lib_hrvariability)
 static constexpr int32_t kSemClientIdDcc = 0x4f57;    // Unique clientId for oww_dcc_stub
 static constexpr const char* kEcgLeadOffSysfsPath = "/sys/class/sensors/ecg_sensor/leadoff";
+static constexpr const char* kDisplayOffGuardPath = "/dev/.oww251_display_off";
 
 // Standard sensor timing/retention policy (strictly on-demand, zero idle drain).
 static constexpr int64_t kHrMeasureMaxDurationMs = 75000;   // Safety cap if HeyHeartRate dies without enable=0
 static constexpr int64_t kHrOneShotTimeoutMs = 15000;       // Brief on-demand HR read for stats/complications
 static constexpr int64_t kSpo2MeasureMaxDurationMs = 45000; // Safety cap + honest timeout for SpO2 manual measure
 static constexpr int64_t kHrvMeasureMaxDurationMs = 65000;  // Safety cap for HRV/Stress & 60s checkup
-static constexpr int64_t kAssessmentLeadWatchMaxMs = 70000; // On-demand ECG leadoff watcher during 60s checkup
+static constexpr int64_t kAssessmentLeadWatchMaxMs = 30000; // Capped 30s on-demand ECG leadoff watcher (also auto-cancels on screen-off)
 static constexpr int64_t kBaroSampleDurationMs = 15000;     // Keep barometer active 15s on Altitude app open
 static constexpr int64_t kTempSampleDurationMs = 10000;     // Keep MLX90632 skin temp active 10s on request
 static constexpr int64_t kGestureDebounceMs = 1200;
@@ -222,6 +224,15 @@ static constexpr int64_t kBaroPushMinIntervalMs = 2000;
 static constexpr size_t kMaxAltitudeHistory = 24;
 static constexpr float kSeaLevelHpa = 1013.25f;
 static constexpr float kWristSkinBaselineC = 33.5f;
+
+bool isDisplayOffGuardActive() {
+    int fd = open(kDisplayOffGuardPath, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char ch = '0';
+    ssize_t nr = read(fd, &ch, 1);
+    close(fd);
+    return (nr == 1 && ch == '1');
+}
 
 // ============================================================================
 // Minimal zero-dependency Proto3 wire encoder / decoder
@@ -349,7 +360,19 @@ std::vector<uint8_t> encodeSimpleStatusProto(uint32_t status) {
     return out;
 }
 
-// HeartRate$Heart (msgId 2318): 1=hr, 2=accuracy, 3=state (0=valid, 1=off-wrist, 2=measuring)
+// BmSwitchProto$host_transfer_screenshot_info_t (msgId 28209 = class 110, msg 49):
+//   field 1 = syncStatus (0=SYNC_BEGIN, 1=SYNC_ONGOING, 2=SYNC_END)
+//   field 2 = mcuReceiveState (0=RCV_SUCCESS -> sMcuReceiveScreenshotSuccess=true, 1=RCV_ERROR)
+std::vector<uint8_t> encodeBmScreenshotAckProto() {
+    std::vector<uint8_t> out;
+    pbAppendUInt32(&out, 1u, 2u /*SYNC_END*/, true);
+    pbAppendUInt32(&out, 2u, 0u /*RCV_SUCCESS*/, true);
+    return out;
+}
+
+// HeartRate$Heart (msgId 2318): 1=hr, 2=accuracy, 3=state
+// Verified in A.319 HeyHeartRate MeasureViewModel:
+//   0 = valid HR (40..220), 1 = measuring/retrying, 2 = OFF-WRIST ("请佩戴手表测量"), 3 = measuring/initial
 std::vector<uint8_t> encodeHeartRateRealtimeProto(uint32_t bpm, uint32_t accuracy, uint32_t state) {
     std::vector<uint8_t> out;
     pbAppendUInt32(&out, 1u, bpm, true);
@@ -1300,8 +1323,10 @@ public:
         AParcel* in = nullptr;
         AParcel* out = nullptr;
         if (mFn.prepareTx(mService, &in) != 0) return false;
-        mFn.writeInt32(in, semType);
+        // SM-L705F ISemSensorServices::enable(int clientId, int sensorType, optional<SensorConfig>):
+        // verified in sensors.default.so ("enable %d from SemSensorServices" logs arg1 = sensorType!).
         mFn.writeInt32(in, clientId);
+        mFn.writeInt32(in, semType);
         if (!withConfig) {
             mFn.writeInt32(in, 0);  // std::nullopt SensorConfig
         } else {
@@ -1326,8 +1351,8 @@ public:
             if (status) mFn.statusDelete(status);
         }
         if (out) mFn.parcelDelete(out);
-        ALOGI("SemSensorClient: enable(type=%d client=0x%x cfg=%d) -> %s (st=%d)",
-              semType, clientId, withConfig ? 1 : 0, ok ? "OK" : "FAIL", st);
+        ALOGI("SemSensorClient: enable(client=0x%x type=%d cfg=%d) -> %s (st=%d)",
+              clientId, semType, withConfig ? 1 : 0, ok ? "OK" : "FAIL", st);
         return ok;
     }
 
@@ -1337,8 +1362,9 @@ public:
         AParcel* in = nullptr;
         AParcel* out = nullptr;
         if (mFn.prepareTx(mService, &in) != 0) return false;
-        mFn.writeInt32(in, semType);
+        // SM-L705F ISemSensorServices::disable(int clientId, int sensorType)
         mFn.writeInt32(in, clientId);
+        mFn.writeInt32(in, semType);
         const int32_t st = mFn.transact(mService, 2u /*disable*/, &in, &out, 0u);
         bool ok = false;
         if (st == 0 && out) {
@@ -1349,8 +1375,8 @@ public:
             if (status) mFn.statusDelete(status);
         }
         if (out) mFn.parcelDelete(out);
-        ALOGI("SemSensorClient: disable(type=%d client=0x%x) -> %s (st=%d)",
-              semType, clientId, ok ? "OK" : "FAIL", st);
+        ALOGI("SemSensorClient: disable(client=0x%x type=%d) -> %s (st=%d)",
+              clientId, semType, ok ? "OK" : "FAIL", st);
         return ok;
     }
 
@@ -2151,7 +2177,7 @@ public:
                 const bool validBpm = (!noContact && bpmInt >= 30 && bpmInt <= 240);
                 bool pushRealtime = false;
                 bool pushStats = false;
-                uint32_t rtHr = 0u, rtAcc = 0u, rtState = 2u;
+                uint32_t rtHr = 0u, rtAcc = 0u, rtState = 3u;
                 std::vector<uint8_t> statsProto;
                 {
                     std::lock_guard<std::mutex> lk(mSensorLock);
@@ -2187,14 +2213,16 @@ public:
                     } else if (noContact) {
                         rtHr = 0u;
                         rtAcc = 0u;
-                        // During initial 4s PPG green-LED warmup while worn, treat transient NO_CONTACT as measuring (2).
+                        // Verified in A.319 HeyHeartRate MeasureViewModel:
+                        //   3 = measuring/acquiring (keepScreen=true), 2 = OFF-WRIST ("请佩戴手表测量")!
+                        // During initial 4s PPG green-LED warmup while worn, treat transient NO_CONTACT as measuring (3).
                         const bool inWarmup =
                             (mOnWristState == 1u && mHrMeasureStartMs > 0 && (nowMs - mHrMeasureStartMs) < 4000LL);
-                        rtState = inWarmup ? 2u : 1u;
+                        rtState = inWarmup ? 3u : 2u;
                     } else {
                         rtHr = 0u;
                         rtAcc = 0u;
-                        rtState = 2u;  // 2 = measuring / acquiring
+                        rtState = 3u;  // 3 = measuring / acquiring
                     }
                     if (mHrMeasureActive) {
                         pushRealtime = true;
@@ -2808,13 +2836,21 @@ public:
                         scheduleDynamicResponseAsync(kMcuMsgOwStatusReq, kMcuMsgOwStatusResp,
                                                      encodeSimpleStatusProto(1u), 0);
                     }
-                    // Emit immediate state=2 ("measuring") or fresh BPM so UI transitions smoothly.
+                    // Emit immediate state=3 ("measuring") or fresh BPM so HeyHeartRate never flashes "请佩戴手表测量" (state=2).
                     auto resp = hasFreshBpm
                         ? encodeHeartRateRealtimeProto(cachedBpm, 3u, 0u)
-                        : encodeHeartRateRealtimeProto(0u, 0u, 2u);
+                        : encodeHeartRateRealtimeProto(0u, 0u, 3u);
                     scheduleDynamicResponseAsync(msgId, kMcuMsgHrRealtimeResp,
                                                  std::move(resp), kDefaultResponseDelayMs);
                 }
+                return true;
+            }
+            case kMcuMsgBmScreenshotTransfer: {  // 28209 (class 110, msg 49): BmSwitchProto$host_transfer_screenshot_info_t
+                // HeyLauncher waits 200ms on BmSwitchToAndroidPassive.sScreenshotAckLock; without an immediate
+                // ACK carrying mcuReceiveState=0 (RCV_SUCCESS), AbsAllAppsBoardUnity force-stops the launched app
+                // (broke HeartRateBroadcast, Safety, Wallet, etc.). Reply synchronously (0ms delay).
+                scheduleDynamicResponseAsync(msgId, kMcuMsgBmScreenshotTransfer,
+                                             encodeBmScreenshotAckProto(), 0);
                 return true;
             }
             case kMcuMsgHrStatsReq: {  // 2311 -> 2312
@@ -3374,11 +3410,12 @@ private:
                         ALOGI("SensorHubBridge: HRV/Stress safety timeout expired (gotResult=%d); disabling SemSensors",
                               hrvTimeoutHadResult ? 1 : 0);
                     }
-                    if (mAssessmentLeadWatchActive && mAssessmentLeadWatchDeadlineMs > 0 &&
-                        nowMs >= mAssessmentLeadWatchDeadlineMs) {
+                    if (mAssessmentLeadWatchActive &&
+                        ((mAssessmentLeadWatchDeadlineMs > 0 && nowMs >= mAssessmentLeadWatchDeadlineMs) ||
+                         isDisplayOffGuardActive())) {
                         mAssessmentLeadWatchActive = false;
                         mAssessmentLeadWatchDeadlineMs = 0;
-                        ALOGI("SensorHubBridge: 60s Assessment ECG lead-on watch timeout expired");
+                        ALOGI("SensorHubBridge: 60s Assessment ECG lead-on watch stopped (timeout or screen-off)");
                     }
                     wantGestures = mLiftWristEnabled;
                     wantHr = mHrMeasureActive || mHrOneShotPending || mHrvMeasureActive;
@@ -3487,7 +3524,7 @@ private:
                 // Zero idle wakeups when no timed on-demand sensor is active (infinite poll(-1) on eventfd+qfd).
                 const bool anyTimed = enHr || enBaro || enTemp || enSpo2 || enHrv || enAssessmentLead;
                 const int pollTimeoutMs = enAssessmentLead
-                    ? 250
+                    ? 500
                     : (anyTimed ? 1000 : ((wakeFd >= 0) ? -1 : 5000));
                 struct pollfd pfds[2];
                 pfds[0].fd = qfd;
@@ -4165,13 +4202,17 @@ int runSelfTest() {
         const uint8_t liftOn[2] = {0x08, 0x01};
         if (!callSendInfo(kMcuMsgLiftWristSwitchReq, liftOn, 2)) return 1;
 
-        // 9c. HeartRate realtime measure: 2317(enable=1) -> 2318(state=2), then HW 76 BPM -> 2318(hr=76, acc=3, state=0), then 2311 -> 2312
+        // 9c. HeartRate realtime measure: 2317(enable=1) -> 2318(state=3 measuring), then HW 76 BPM -> 2318(hr=76, acc=3, state=0), then 2311 -> 2312
         const uint8_t hrStart[4] = {0x08, 0x01, 0x10, 0x01};
         if (!callSendInfo(kMcuMsgHrSwitchReq, hrStart, sizeof(hrStart))) return 1;
         svc->onHardwareSensorSample(kSensorTypeHeartRate, 76.0f, 3, 0, false);
         const uint8_t hrStop[2] = {0x08, 0x00};
         if (!callSendInfo(kMcuMsgHrSwitchReq, hrStop, sizeof(hrStop))) return 1;
         if (!callSendInfo(kMcuMsgHrStatsReq, nullptr, 0)) return 1;
+
+        // 9c2. BmSwitch screenshot transfer (28209) -> instant ACK with syncStatus=2, mcuReceiveState=0 (RCV_SUCCESS)
+        const uint8_t ssReq[2] = {0x08, 0x02};
+        if (!callSendInfo(kMcuMsgBmScreenshotTransfer, ssReq, sizeof(ssReq))) return 1;
 
         // 9d. Barometer 967.01 hPa -> live 15109 + request 15105 -> 15106 (pressure=967, altitude~392)
         svc->onHardwareSensorSample(kSensorTypePressure, 967.01f, 3, 0, false);
@@ -4196,20 +4237,29 @@ int runSelfTest() {
         }
         auto evs = listener->snapshot();
         bool saw405 = false, saw407Off = false, saw407On = false, saw410Drop = false, saw412On = false;
-        bool saw2318Valid = false, saw2312 = false, saw15106 = false, saw15109 = false;
-        bool saw1796 = false, saw15878 = false, saw7944 = false;
+        bool saw2318Meas = false, saw2318Valid = false, saw2312 = false, saw15106 = false, saw15109 = false;
+        bool saw1796 = false, saw15878 = false, saw7944 = false, saw28209Ack = false;
         for (size_t i = base; i < evs.size(); ++i) {
             const auto& e = evs[i];
-            uint64_t f1 = 0, f3 = 0, f13 = 0;
+            uint64_t f1 = 0, f2 = 0, f3 = 0, f13 = 0;
             if (e.msgType == kMcuMsgOwSwitchResp && e.bytes == std::vector<uint8_t>({0x08, 0x01})) saw405 = true;
             if (e.msgType == kMcuMsgOwStatusResp && e.bytes == std::vector<uint8_t>({0x08, 0x00})) saw407Off = true;
             if (e.msgType == kMcuMsgOwStatusResp && e.bytes == std::vector<uint8_t>({0x08, 0x01})) saw407On = true;
             if (e.msgType == kMcuMsgLiftWristUpdate && e.bytes == std::vector<uint8_t>({0x08, 0x00})) saw410Drop = true;
             if (e.msgType == kMcuMsgLiftWristSwitchResp && e.bytes == std::vector<uint8_t>({0x08, 0x01})) saw412On = true;
             if (e.msgType == kMcuMsgHrRealtimeResp &&
+                pbFindVarintField(e.bytes.data(), e.bytes.size(), 3u, &f3) && f3 == 3u) {
+                saw2318Meas = true;
+            }
+            if (e.msgType == kMcuMsgHrRealtimeResp &&
                 pbFindVarintField(e.bytes.data(), e.bytes.size(), 1u, &f1) && f1 == 76u &&
                 pbFindVarintField(e.bytes.data(), e.bytes.size(), 3u, &f3) && f3 == 0u) {
                 saw2318Valid = true;
+            }
+            if (e.msgType == kMcuMsgBmScreenshotTransfer &&
+                pbFindVarintField(e.bytes.data(), e.bytes.size(), 1u, &f1) && f1 == 2u &&
+                pbFindVarintField(e.bytes.data(), e.bytes.size(), 2u, &f2) && f2 == 0u) {
+                saw28209Ack = true;
             }
             if (e.msgType == kMcuMsgHrStatsResp && !e.bytes.empty()) saw2312 = true;
             if (e.msgType == kMcuMsgAltitudeResp &&
@@ -4225,13 +4275,13 @@ int runSelfTest() {
             if (e.msgType == kMcuMsgCombinedStatsResp && !e.bytes.empty()) saw7944 = true;
         }
         if (!(saw405 && saw407Off && saw407On && saw410Drop && saw412On &&
-              saw2318Valid && saw2312 && saw15106 && saw15109 &&
+              saw2318Meas && saw2318Valid && saw28209Ack && saw2312 && saw15106 && saw15109 &&
               saw1796 && saw15878 && saw7944)) {
             std::fprintf(stderr,
                          "[FAIL] SensorHubBridge self-test missing response(s): "
-                         "405=%d 407off=%d 407on=%d 410=%d 412=%d 2318=%d 2312=%d 15106=%d 15109=%d 1796=%d 15878=%d 7944=%d\n",
+                         "405=%d 407off=%d 407on=%d 410=%d 412=%d 2318m=%d 2318v=%d 28209=%d 2312=%d 15106=%d 15109=%d 1796=%d 15878=%d 7944=%d\n",
                          saw405, saw407Off, saw407On, saw410Drop, saw412On,
-                         saw2318Valid, saw2312, saw15106, saw15109,
+                         saw2318Meas, saw2318Valid, saw28209Ack, saw2312, saw15106, saw15109,
                          saw1796, saw15878, saw7944);
             return 1;
         }

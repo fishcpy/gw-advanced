@@ -48,10 +48,18 @@ log_hdr() {
     } >> "$LOG"
 }
 
-# Enable HeyTap / ColorOS Watch diagnostic logging early (v0.2.16)
-setprop persist.sys.assert.panic true 2>/dev/null || true
-setprop persist.sys.assert.enable true 2>/dev/null || true
-setprop persist.sys.oaflog.enable true 2>/dev/null || true
+# Only enable heavy continuous /cache logcat + HeyTap verbose assert/OAF logging when
+# explicitly requested via `touch /cache/.gw_want_boot_logcat` (saves major standby power
+# & flash wear on daily boots; WatchLogRecorder provides on-demand session capture).
+if [ -f /cache/.gw_want_boot_logcat ]; then
+    setprop persist.sys.assert.panic true 2>/dev/null || true
+    setprop persist.sys.assert.enable true 2>/dev/null || true
+    setprop persist.sys.oaflog.enable true 2>/dev/null || true
+else
+    setprop persist.sys.assert.panic false 2>/dev/null || true
+    setprop persist.sys.assert.enable false 2>/dev/null || true
+    setprop persist.sys.oaflog.enable false 2>/dev/null || true
+fi
 
 # Size continuous background logcat recorder to <= ~60% of /cache free space
 # Target: logcat -G 16M, -r 8192 -n 8 (~64 MiB rotated, 72 MiB max incl. active file)
@@ -103,15 +111,19 @@ choose_logcat_budget() {
 choose_logcat_budget "$CACHE_FREE_KNOWN" "$CACHE_FREE_KB"
 
 log_hdr "LOGCAT RECORDER CONFIG"
-echo "cache_free_known=${CACHE_FREE_KNOWN} cache_free_kb=${CACHE_FREE_KB} budget_60pct_kb=${CACHE_BUDGET_KB} chosen_r=${LOGCAT_R} chosen_n=${LOGCAT_N} max_total_kb=$(((LOGCAT_N + 1) * LOGCAT_R)) persist_ok=${LOGCAT_PERSIST_OK}" >> "$LOG"
+echo "cache_free_known=${CACHE_FREE_KNOWN} cache_free_kb=${CACHE_FREE_KB} budget_60pct_kb=${CACHE_BUDGET_KB} chosen_r=${LOGCAT_R} chosen_n=${LOGCAT_N} max_total_kb=$(((LOGCAT_N + 1) * LOGCAT_R)) persist_ok=${LOGCAT_PERSIST_OK} opt_in=$( [ -f /cache/.gw_want_boot_logcat ] && echo 1 || echo 0 )" >> "$LOG"
 
-# Keep existing platform buffer sizing and audit behavior; bound only the extra /cache copy.
+# Keep platform logd lean (2M) on daily boots; expand to 16M + /cache recorder only when opted in.
 if [ -x /system/bin/logcat ]; then
-    /system/bin/logcat -G 16M >/dev/null 2>&1 || true
-    if [ "$LOGCAT_PERSIST_OK" = "1" ]; then
-        /system/bin/logcat -b all -v threadtime -f "$LOGCAT" -r "$LOGCAT_R" -n "$LOGCAT_N" >/dev/null 2>&1 &
+    if [ -f /cache/.gw_want_boot_logcat ]; then
+        /system/bin/logcat -G 16M >/dev/null 2>&1 || true
+        if [ "$LOGCAT_PERSIST_OK" = "1" ]; then
+            /system/bin/logcat -b all -v threadtime -f "$LOGCAT" -r "$LOGCAT_R" -n "$LOGCAT_N" >/dev/null 2>&1 &
+        else
+            echo "WARN: extra cache log copy unavailable: insufficient space; platform logging retained" >> "$LOG"
+        fi
     else
-        echo "WARN: extra cache log copy unavailable: insufficient space; platform logging retained" >> "$LOG"
+        /system/bin/logcat -G 2M >/dev/null 2>&1 || true
     fi
 fi
 
@@ -216,6 +228,8 @@ BEZEL_APP_DONE_FLAG="/dev/.oww251_watchbezel_checked"
 BEZEL_APP_LOCK_DIR="/dev/.oww251_watchbezel_lock"
 LOGREC_APP_DONE_FLAG="/dev/.oww251_watchlogrec_checked"
 LOGREC_APP_LOCK_DIR="/dev/.oww251_watchlogrec_lock"
+ENGMENU_APP_DONE_FLAG="/dev/.oww251_watchengmenu_checked"
+ENGMENU_APP_LOCK_DIR="/dev/.oww251_watchengmenu_lock"
 RTOS_PS_DONE_FLAG="/dev/.oww251_rtos_ps_disabled"
 BT_KEEPALIVE_DONE_FLAG="/dev/.oww251_bt_keepalive_done"
 BEZEL_DONE_FLAG="/dev/.oww251_bezel_enabled"
@@ -441,21 +455,25 @@ ensure_bt_doze_keepalive() {
 
 sync_vibrator_intensity() {
     # Map ColorOS Settings.System.vibrator_level (0=weak, 1=medium, 2=strong) onto Android
-    # VibratorService intensity tiers (1=LOW, 2=MEDIUM, 3=HIGH; cap haptic at LOW/MED so
-    # SM-L705F cs40l26 never blasts 10000 full-gain buzz on routine UI taps).
+    # VibratorService intensity tiers (1=LOW, 2=MEDIUM, 3=HIGH) and ensure haptic feedback
+    # is enabled so SM-L705F CS40L26 vibrations feel crisp across UI, notifications & calls.
     lvl="$(/system/bin/cmd settings get system vibrator_level 2>/dev/null | tr -d '\r\n' || true)"
     case "$lvl" in
-        0) hi=1; ni=1; ri=1 ;;
-        1) hi=1; ni=2; ri=2 ;;
-        2) hi=2; ni=2; ri=3 ;;
-        *) hi=1; ni=2; ri=2 ;;
+        0) hi=1; ni=2; ri=2 ;;
+        1) hi=2; ni=2; ri=3 ;;
+        2) hi=2; ni=3; ri=3 ;;
+        *) hi=2; ni=2; ri=3 ;;
     esac
     cur_hi="$(/system/bin/cmd settings get system haptic_feedback_intensity 2>/dev/null | tr -d '\r\n' || true)"
     cur_ni="$(/system/bin/cmd settings get system notification_vibration_intensity 2>/dev/null | tr -d '\r\n' || true)"
     cur_ri="$(/system/bin/cmd settings get system ring_vibration_intensity 2>/dev/null | tr -d '\r\n' || true)"
+    cur_he="$(/system/bin/cmd settings get system haptic_feedback_enabled 2>/dev/null | tr -d '\r\n' || true)"
+    cur_vr="$(/system/bin/cmd settings get system vibrate_when_ringing 2>/dev/null | tr -d '\r\n' || true)"
     [ "$cur_hi" = "$hi" ] || /system/bin/cmd settings put system haptic_feedback_intensity "$hi" >/dev/null 2>&1 || true
     [ "$cur_ni" = "$ni" ] || /system/bin/cmd settings put system notification_vibration_intensity "$ni" >/dev/null 2>&1 || true
     [ "$cur_ri" = "$ri" ] || /system/bin/cmd settings put system ring_vibration_intensity "$ri" >/dev/null 2>&1 || true
+    [ "$cur_he" = "1" ] || /system/bin/cmd settings put system haptic_feedback_enabled 1 >/dev/null 2>&1 || true
+    [ "$cur_vr" = "1" ] || /system/bin/cmd settings put system vibrate_when_ringing 1 >/dev/null 2>&1 || true
 }
 
 mirror_crashes_to_cache() {
@@ -494,7 +512,7 @@ ensure_watch_bezel_app() {
     }
     mkdir "$BEZEL_APP_LOCK_DIR" 2>/dev/null || return 0
     rc=1
-    want_ver="3"
+    want_ver="4"
     cur_ver="$(/system/bin/dumpsys package com.gwadvanced.bezeltune 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/' || true)"
     if ! watch_bezel_version_ok "$cur_ver" "$want_ver"; then
         apk_sz="$(wc -c < "$BEZEL_APK" 2>/dev/null | tr -d ' ' || echo 0)"
@@ -555,6 +573,41 @@ ensure_watch_log_recorder_app() {
         rc=0
     fi
     rmdir "$LOGREC_APP_LOCK_DIR" 2>/dev/null || true
+    return "$rc"
+}
+
+ensure_watch_eng_menu_app() {
+    [ -f "$ENGMENU_APP_DONE_FLAG" ] && return 0
+    [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || return 1
+    ENGMENU_APK="/system/etc/tools/WatchEngMenu.apk"
+    [ -f "$ENGMENU_APK" ] || {
+        echo "--- [Tools] WatchEngMenu APK absent; optional update skipped ---" >> "$LOG"
+        touch "$ENGMENU_APP_DONE_FLAG" 2>/dev/null || true
+        return 0
+    }
+    mkdir "$ENGMENU_APP_LOCK_DIR" 2>/dev/null || return 0
+    rc=1
+    want_ver="1"
+    cur_ver="$(/system/bin/dumpsys package com.gwadvanced.engmenu 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/' || true)"
+    if ! watch_bezel_version_ok "$cur_ver" "$want_ver"; then
+        apk_sz="$(wc -c < "$ENGMENU_APK" 2>/dev/null | tr -d ' ' || echo 0)"
+        inst_out=""
+        if [ "${apk_sz:-0}" -gt 0 ]; then
+            inst_out="$(/system/bin/cmd package install -r -S "$apk_sz" < "$ENGMENU_APK" 2>&1 || true)"
+        fi
+        if ! echo "$inst_out" | grep -qi "Success"; then
+            inst_out="$(/system/bin/pm install -r "$ENGMENU_APK" 2>&1 || true)"
+        fi
+        echo "--- [Tools] WatchEngMenu install v${want_ver} (${apk_sz} B, prev=${cur_ver:-none}): ${inst_out} ---" >> "$LOG"
+    fi
+    cur_ver="$(/system/bin/dumpsys package com.gwadvanced.engmenu 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/' || true)"
+    if watch_bezel_version_ok "$cur_ver" "$want_ver" &&
+       /system/bin/cmd package path com.gwadvanced.engmenu 2>/dev/null | grep -q "^package:"; then
+        echo "--- [Tools] WatchEngMenu ready v${cur_ver} (com.gwadvanced.engmenu) ---" >> "$LOG"
+        touch "$ENGMENU_APP_DONE_FLAG" 2>/dev/null || true
+        rc=0
+    fi
+    rmdir "$ENGMENU_APP_LOCK_DIR" 2>/dev/null || true
     return "$rc"
 }
 
@@ -643,8 +696,8 @@ snapshot "T+0s (early core)"
 # Fast watcher: set oobe_skip_update_mcu=1, enable virtual bezel (bezel_enable,1),
 # whitelist HeyTap BT/OAF packages from Doze, unlock upper-key Home, enable clean NFC,
 # disable BES2700 RTOS EnterPowerSaverModeService, sync vibrator intensity, install
-# BakaSU-Wear.apk, MTManager.apk, WatchBackKey.apk, WatchBezelTune.apk & WatchLogRecorder.apk,
-# and mirror /system/bin/grab_hw_touch_logs.sh -> /sdcard/grab_hw_touch_logs.sh on boot_completed.
+# BakaSU-Wear.apk, MTManager.apk, WatchBackKey.apk, WatchBezelTune.apk,
+# WatchLogRecorder.apk & WatchEngMenu.apk, and mirror grab_hw_touch_logs.sh on boot_completed.
 (
     i=0
     while [ "$i" -lt 120 ]; do
@@ -657,10 +710,12 @@ snapshot "T+0s (early core)"
         ensure_watch_back_app || true
         ensure_watch_bezel_app || true
         ensure_watch_log_recorder_app || true
+        ensure_watch_eng_menu_app || true
         sync_vibrator_intensity || true
         if [ -f "$NFC_DONE_FLAG" ] && [ -f "$RTOS_PS_DONE_FLAG" ] && [ -f "$BT_KEEPALIVE_DONE_FLAG" ] && \
            [ -f "$BEZEL_DONE_FLAG" ] && [ -f "$BAKASU_DONE_FLAG" ] && [ -f "$MT_DONE_FLAG" ] && \
            [ -f "$BACK_DONE_FLAG" ] && [ -f "$BEZEL_APP_DONE_FLAG" ] && [ -f "$LOGREC_APP_DONE_FLAG" ] && \
+           [ -f "$ENGMENU_APP_DONE_FLAG" ] && \
            [ "$(/system/bin/cmd settings get global oobe_skip_update_mcu 2>/dev/null | tr -d '\r\n' || true)" = "1" ]; then
             break
         fi
@@ -682,6 +737,7 @@ for delay in 5 10 15 30 60; do
     ensure_watch_back_app || true
     ensure_watch_bezel_app || true
     ensure_watch_log_recorder_app || true
+    ensure_watch_eng_menu_app || true
     sync_vibrator_intensity || true
     start_auto_hw_touch_collector || true
     mirror_crashes_to_cache || true
@@ -693,10 +749,10 @@ if [ -n "$HWLOG_PID" ]; then
     wait "$HWLOG_PID" 2>/dev/null || true
 fi
 
-# Stay alive as a near-zero-CPU daemon so init never reaps our background /cache logcat recorder
-# and any later ECG/60s/app crashes in /data/system/dropbox or /data/tombstones are mirrored to /cache.
+# Stay alive as a near-zero-CPU daemon (10 min cadence) so AP enters deep sleep cleanly
+# while mirroring any unexpected crash tombstones to /cache.
 while true; do
-    sleep 180
+    sleep 600
     sync_vibrator_intensity || true
     mirror_crashes_to_cache || true
 done

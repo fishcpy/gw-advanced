@@ -604,12 +604,22 @@ public:
             std::ofstream lcd("/sys/class/power_supply/battery/lcd");
             if (lcd) lcd << (displayOn ? "1" : "0");
         }
+        {
+            /* Power-gate Samsung Zinitix ZTM730 touch IC on screen off (~15-20 mA
+             * saved + prevents stray palm/touch wakeups) and re-enable on wake. */
+            std::ofstream tsp("/sys/class/sec/tsp/input/enabled");
+            if (tsp) tsp << (displayOn ? "1" : "0");
+        }
     }
 
     /* Power off Samsung Exynos AMOLED panel via DRM atomic modeset (matches SM-L705F
-     * ExynosDisplayDrmInterface::setPowerMode(OFF): disable primary plane + CRTC ACTIVE=0).
+     * ExynosDisplayDrmInterface::setPowerMode(OFF): backlight=0 -> disable primary plane +
+     * CRTC ACTIVE=0 -> connector DPMS=OFF so exynos-drmdsim runs pm_relax and releases
+     * 138d0000.drmdsim wakeup source for true AP deep sleep).
      * On SDC_408034, brightness=0 only dims to 5 nits (minimum nit floor in brightness_table)
-     * and leaves the OLED scanning the last frame like AOD unless CRTC is powered down. */
+     * and leaves the OLED scanning the last frame like AOD unless CRTC is powered down.
+     * IMPORTANT: never write backlight brightness AFTER ACTIVE=0 — doing so re-invokes
+     * panel_bl_set_brightness(0) ~0.6ms after decon pm_relax and pins drmdsim awake! */
     bool setPowerOff() {
         std::lock_guard<std::mutex> lock(mLock);
         const bool alreadyRequested = mDisplayOff.exchange(true, std::memory_order_acq_rel);
@@ -635,6 +645,10 @@ public:
             mPowerOffConfirmed = true;
             return true;
         }
+
+        /* Dim backlight BEFORE DRM atomic disable so panel_bl_set_brightness(0)
+         * executes while decon/dsim is still active rather than waking dsim after pm_relax. */
+        setBacklight(0);
 
         bool atomicOff = false;
         bool crtcOff = false;
@@ -677,6 +691,10 @@ public:
                 int ret = drmModeSetCrtc(mFd, mCrtcId, 0, 0, 0, nullptr, 0, nullptr);
                 crtcOff = (ret == 0);
             }
+            if (mConnectorId && mPropConnDpms) {
+                /* Set connector DPMS=OFF (3) so exynos-drmdsim drops runtime PM & wakeup source. */
+                (void)drmModeConnectorSetProperty(mFd, mConnectorId, mPropConnDpms, DRM_MODE_DPMS_OFF);
+            }
             if (!atomicOff && !crtcOff) {
                 ALOGW("DRM CRTC power-off failed (%s); blanking OLED via pure black FB + bl_power=4",
                       strerror(errno));
@@ -690,10 +708,9 @@ public:
                 setBlPower(4); /* FB_BLANK_POWERDOWN */
             }
         }
-        setBacklight(0);
         mPowerOffConfirmed = atomicOff || crtcOff;
-        ALOGI("Display OFF request (fd=%d atomicOff=%d crtcOff=%d acknowledged=%d savedBl=%d)",
-              mFd, atomicOff ? 1 : 0, crtcOff ? 1 : 0, mPowerOffConfirmed ? 1 : 0,
+        ALOGI("Display OFF request (fd=%d atomicOff=%d crtcOff=%d dpmsProp=%u acknowledged=%d savedBl=%d)",
+              mFd, atomicOff ? 1 : 0, crtcOff ? 1 : 0, mPropConnDpms, mPowerOffConfirmed ? 1 : 0,
               mBacklightTargets.normal);
         // DRM acknowledgement is not proof of physical panel power-off.
         return mPowerOffConfirmed;
@@ -711,6 +728,9 @@ public:
         const int targetBl = mBacklightTargets.enterOn(isDoze, wasOff);
         mModesetDone = false;
         mRestoreBacklightAfterModeset = true;
+        if (mFd >= 0 && mConnectorId && mPropConnDpms) {
+            (void)drmModeConnectorSetProperty(mFd, mConnectorId, mPropConnDpms, DRM_MODE_DPMS_ON);
+        }
         setBlPower(0); /* FB_BLANK_UNBLANK */
         if (mFd >= 0 && mAtomicSupported && mCrtcId && mPropCrtcActive) {
             /* Kick panel wake synchronously if DPU allows plane-less CRTC enable;
@@ -896,6 +916,7 @@ private:
 
     void discoverAtomicProperties() {
         mPropConnCrtcId = findPropId(mConnectorId, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID");
+        mPropConnDpms = findPropId(mConnectorId, DRM_MODE_OBJECT_CONNECTOR, "DPMS");
         mPropCrtcActive = findPropId(mCrtcId, DRM_MODE_OBJECT_CRTC, "ACTIVE");
         mPropCrtcModeId = findPropId(mCrtcId, DRM_MODE_OBJECT_CRTC, "MODE_ID");
         drmModeCreatePropertyBlob(mFd, &mMode, sizeof(mMode), &mModeBlobId);
@@ -1108,6 +1129,7 @@ private:
     int32_t mVsyncPeriodNs = kVsyncPeriodNs;
 
     uint32_t mPropConnCrtcId = 0;
+    uint32_t mPropConnDpms = 0;
     uint32_t mPropCrtcActive = 0;
     uint32_t mPropCrtcModeId = 0;
     uint32_t mPropPlaneFbId = 0;

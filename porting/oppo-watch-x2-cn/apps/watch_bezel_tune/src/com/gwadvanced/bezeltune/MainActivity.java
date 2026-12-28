@@ -95,6 +95,10 @@ public class MainActivity extends Activity {
         final Map<String, String> fields;
         DaemonReply(Map<String, String> fields) { this.fields = fields; }
         int integer(String key) { return Integer.parseInt(fields.get(key)); }
+        int integerOrDefault(String key, int fallback) {
+            String raw = fields.get(key);
+            return raw == null ? fallback : Integer.parseInt(raw);
+        }
         long counter(String key) { return Long.parseLong(fields.get(key)); }
         String string(String key) { return fields.get(key); }
 
@@ -103,6 +107,10 @@ public class MainActivity extends Activity {
             if (raw == null) return false;
             int n = Integer.parseInt(raw);
             return n >= min && n <= max;
+        }
+
+        private static boolean optRange(Map<String, String> f, String key, int min, int max) {
+            return f.get(key) == null || range(f, key, min, max);
         }
 
         static DaemonReply parse(String reply) {
@@ -120,7 +128,9 @@ public class MainActivity extends Activity {
                         !range(f, "right_only", 0, 1) || !range(f, "arc_min", 0, 59) ||
                         !range(f, "arc_max", 0, 59) || !range(f, "invert", 0, 1) ||
                         !range(f, "accel", 0, 1) || !range(f, "angle", -1, 59) ||
-                        !range(f, "grabbed", 0, 1)) return null;
+                        !range(f, "grabbed", 0, 1) ||
+                        !optRange(f, "haptic", 0, 1) ||
+                        !optRange(f, "haptic_strength", 1, 100)) return null;
                 long total = Long.parseLong(f.get("total"));
                 long passed = Long.parseLong(f.get("passed"));
                 long filtered = Long.parseLong(f.get("filtered"));
@@ -147,6 +157,8 @@ public class MainActivity extends Activity {
     private int arcMax = 30;
     private boolean invert = false;
     private boolean accel = true;
+    private boolean haptic = true;
+    private int hapticStrength = 55;
     private int lastAngle = -1;
     private long totalEvents = 0;
     private long passedEvents = 0;
@@ -155,6 +167,7 @@ public class MainActivity extends Activity {
 
     private boolean updatingUi = false;
     private boolean draggingSeek = false;
+    private boolean draggingHapticSeek = false;
     private boolean pollingActive = false;
 
     private TextView statusBadge;
@@ -171,6 +184,9 @@ public class MainActivity extends Activity {
     private Button btnArcTight;
     private Button btnArcFull;
     private Switch accelSwitch;
+    private Switch hapticSwitch;
+    private TextView hapticValueText;
+    private SeekBar hapticSeekBar;
     private Switch invertSwitch;
     private Button btnReset;
 
@@ -466,12 +482,51 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(arcCard);
 
-        // 7. Accel + Invert + reset card
+        // 7. Accel + Samsung CS40L26 Haptic + Invert + reset card
         LinearLayout optCard = makeCard();
         accelSwitch = makeSwitchRow(optCard, "快滑惯性加速 (三星手感)", (btn, isChecked) -> {
             if (updatingUi) return;
             accel = isChecked;
             pushCurrentConfig();
+        });
+        hapticSwitch = makeSwitchRow(optCard, "表圈震动反馈 (三星模式)", (btn, isChecked) -> {
+            if (updatingUi) return;
+            haptic = isChecked;
+            pushCurrentConfig();
+        });
+        hapticValueText = makeLabel("震动强度: 55", 11.5f, COL_SUBTEXT, false);
+        LinearLayout.LayoutParams hvlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hvlp.topMargin = dp(4);
+        optCard.addView(hapticValueText, hvlp);
+
+        hapticSeekBar = new SeekBar(this);
+        hapticSeekBar.setMax(99); // maps 0..99 -> 1..100
+        hapticSeekBar.setProgress(54);
+        LinearLayout.LayoutParams hslp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hslp.topMargin = dp(2);
+        hslp.bottomMargin = dp(6);
+        optCard.addView(hapticSeekBar, hslp);
+        hapticSeekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (!fromUser || updatingUi) return;
+                hapticStrength = progress + 1;
+                hapticValueText.setText(String.format(Locale.US, "震动强度: %d", hapticStrength));
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) {
+                draggingHapticSeek = true;
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+                draggingHapticSeek = false;
+                hapticStrength = seekBar.getProgress() + 1;
+                pushCurrentConfig();
+            }
         });
         invertSwitch = makeSwitchRow(optCard, "反转滚动方向", (btn, isChecked) -> {
             if (updatingUi) return;
@@ -512,9 +567,10 @@ public class MainActivity extends Activity {
     private void pushCurrentConfig() {
         String cmd = String.format(
                 Locale.US,
-                "SET enabled=%d mode=%s sens=%d right_only=%d arc_min=%d arc_max=%d invert=%d accel=%d",
+                "SET enabled=%d mode=%s sens=%d right_only=%d arc_min=%d arc_max=%d invert=%d accel=%d haptic=%d haptic_strength=%d",
                 enabled ? 1 : 0, mode, sensitivity,
-                rightOnly ? 1 : 0, arcMin, arcMax, invert ? 1 : 0, accel ? 1 : 0);
+                rightOnly ? 1 : 0, arcMin, arcMax, invert ? 1 : 0, accel ? 1 : 0,
+                haptic ? 1 : 0, hapticStrength);
         refreshUi();
         sendDaemonCommand(cmd, true);
     }
@@ -570,6 +626,8 @@ public class MainActivity extends Activity {
         arcMax = reply.integer("arc_max");
         invert = reply.integer("invert") == 1;
         accel = reply.integer("accel") == 1;
+        haptic = reply.integerOrDefault("haptic", 1) == 1;
+        if (!draggingHapticSeek) hapticStrength = reply.integerOrDefault("haptic_strength", 55);
         lastAngle = reply.integer("angle");
         totalEvents = reply.counter("total");
         passedEvents = reply.counter("passed");
@@ -612,7 +670,7 @@ public class MainActivity extends Activity {
         updatingUi = true;
         try {
             if (!connected) {
-                statusBadge.setText("未连接守护进程 (需 v0.3.7)");
+                statusBadge.setText("未连接守护进程 (需 v0.3.7+)");
                 statusBadge.setBackground(roundBg(COL_WARN, 0, 12));
             } else if (!enabled) {
                 statusBadge.setText("已连接 · 表圈增强关闭");
@@ -647,6 +705,8 @@ public class MainActivity extends Activity {
             btnArcTight.setEnabled(connected);
             btnArcFull.setEnabled(connected);
             accelSwitch.setEnabled(connected);
+            hapticSwitch.setEnabled(connected);
+            hapticSeekBar.setEnabled(connected && haptic);
             invertSwitch.setEnabled(connected);
             btnReset.setEnabled(connected);
             enableSwitch.setChecked(enabled);
@@ -675,6 +735,13 @@ public class MainActivity extends Activity {
             styleToggleButton(btnArcFull, !rightOnly);
 
             accelSwitch.setChecked(accel);
+            hapticSwitch.setChecked(haptic);
+            if (!draggingHapticSeek) {
+                hapticSeekBar.setProgress(Math.max(0, Math.min(99, hapticStrength - 1)));
+            }
+            hapticValueText.setText(haptic
+                    ? String.format(Locale.US, "震动强度: %d (CS40L26 速度自适应)", hapticStrength)
+                    : "震动强度: 已关闭");
             invertSwitch.setChecked(invert);
         } finally {
             updatingUi = false;

@@ -66,7 +66,15 @@ sync_reserve_native_libs() {
         for so in "$libdir"/*.so; do
             [ -f "$so" ] || continue
             bn="$(basename "$so")"
+            need_copy=0
             if [ ! -f "${dst_lib}/${bn}" ]; then
+                need_copy=1
+            else
+                src_sz="$(wc -c < "$so" 2>/dev/null | tr -d ' ' || echo 0)"
+                dst_sz="$(wc -c < "${dst_lib}/${bn}" 2>/dev/null | tr -d ' ' || echo 0)"
+                [ "$src_sz" != "$dst_sz" ] && need_copy=1
+            fi
+            if [ "$need_copy" -eq 1 ]; then
                 if cp "$so" "${dst_lib}/${bn}" 2>/dev/null; then
                     chmod 0755 "${dst_lib}/${bn}" 2>/dev/null || true
                     synced=$((synced + 1))

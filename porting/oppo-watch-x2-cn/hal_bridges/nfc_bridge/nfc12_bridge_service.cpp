@@ -453,6 +453,17 @@ private:
         return mAidlCbBinder;
     }
 
+    static void ensureNfcPvddReady() {
+        static bool pvddInitDone = false;
+        if (pvddInitDone) return;
+        pvddInitDone = true;
+        FILE* fp = std::fopen("/sys/class/nfc_sec/pvdd", "w");
+        if (!fp) return;
+        // Mirror SM-L705F /vendor/etc/init/init.nfc.samsung.rc PVDD enable stage ("3").
+        (void)std::fputs("3", fp);
+        std::fclose(fp);
+    }
+
     AIBinder* getAidlNfc() {
         std::lock_guard<std::mutex> lock(mLock);
         if (mAidlBinder && AIBinder_isAlive(mAidlBinder)) {
@@ -463,6 +474,7 @@ private:
             AIBinder_decStrong(mAidlBinder);
             mAidlBinder = nullptr;
         }
+        ensureNfcPvddReady();
         /* SM-L705F vendor.nfc_hal_service is lazy/disabled; kick it on demand */
         property_set("ctl.start", "vendor.nfc_hal_service");
         for (int attempt = 0; attempt < 30; attempt++) {
@@ -478,10 +490,12 @@ private:
                 if (cls) AIBinder_associateClass(b, cls);
                 mAidlBinder = b;
                 AIBinder_incStrong(mAidlBinder);
+                ALOGI("Connected to SM-L705F AIDL %s on attempt %d", kAidlNfcInstance, attempt + 1);
                 return mAidlBinder;
             }
             usleep(100000);
         }
+        ALOGW("Timed out waiting for SM-L705F AIDL %s", kAidlNfcInstance);
         return nullptr;
     }
 

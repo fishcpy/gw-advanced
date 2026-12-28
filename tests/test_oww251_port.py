@@ -48,6 +48,7 @@ EXPECTED_MANIFEST_HALS = {
     ("android.hardware.gatekeeper", "1.0", "IGatekeeper"),
     ("android.hardware.nfc", "1.2", "INfc"),
     ("android.hardware.thermal", "2.0", "IThermal"),
+    ("vendor.oppo.hardware.lmvibrator", "1.0", "ILinearMotorVibrator"),
 }
 
 
@@ -1484,13 +1485,13 @@ def test_a319_v031_config_and_bundle():
         assert sk["persist.sys.oaf.support"] == "true"
         assert sk["ro.gw_port.donor"] == "oppo-watch-x2-cn-oww251-11-a.319"
         assert sk["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
-        assert sk["ro.gw_port.patch"] == "v0.3.9"
+        assert sk["ro.gw_port.patch"] == "v0.4.0"
 
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
     assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
     assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
 
-    # Retain all v0.2.25..v0.3.9 files/dirs
+    # Retain all v0.2.25..v0.4.0 files/dirs
     added_dirs = {d["path"] for d in sys_part["add_dirs"]}
     for req_dir in ("second_stage_resources", "system/etc/bakasu", "system/etc/tools"):
         assert req_dir in added_dirs
@@ -1511,6 +1512,7 @@ def test_a319_v031_config_and_bundle():
         "system/etc/tools/WatchBackKey.apk",
         "system/etc/tools/WatchBezelTune.apk",
         "system/etc/tools/WatchLogRecorder.apk",
+        "system/etc/tools/WatchEngMenu.apk",
         "system/bin/grab_hw_touch_logs.sh",
         "system/lib/libstagefright.so",
         "system/lib/libsensorservice.so",
@@ -1536,7 +1538,7 @@ def test_a319_v031_config_and_bundle():
     assert "preadapt_config_a319.json" in bundle_a319
     assert "gw_oww251_port_a319.rc" in bundle_a319
     assert "DONOR=oppo-watch-x2-cn-oww251-11-a.319" in bundle_a319
-    assert "VERSION=oww251-a319-stage2-v0.3.9" in bundle_a319
+    assert "VERSION=oww251-a319-stage2-v0.4.0" in bundle_a319
     assert "LOGRECORDER" in bundle_a319
     assert "--watch-back-apk" in bundle_a319
     assert "--watch-bezel-apk" in bundle_a319
@@ -1549,7 +1551,8 @@ def test_a319_v031_config_and_bundle():
     assert "44eb58584727b27161c502b9ced19166121877225ef3e8718904271ffa271058" in bundle_a319
     assert (PORT_DIR / "install.sh").is_file()
     install_txt = (PORT_DIR / "install.sh").read_text(encoding="utf-8")
-    assert "/sdcard/oww251_a319_stage2_v0.3.9" in install_txt
+    assert "/sdcard/oww251_a319_stage2_v0.4.0" in install_txt
+    assert install_txt.index("oww251_a319_stage2_v0.4.0") < install_txt.index("oww251_a319_stage2_v0.3.9")
     assert install_txt.index("oww251_a319_stage2_v0.3.9") < install_txt.index("oww251_a319_stage2_v0.3.8")
     assert install_txt.index("oww251_a319_stage2_v0.3.8") < install_txt.index("oww251_a319_stage2_v0.3.7")
     assert install_txt.index("oww251_a319_stage2_v0.3.7") < install_txt.index("oww251_a319_stage2_v0.3.6")
@@ -1835,7 +1838,7 @@ def test_a319_v037_bt_bezel_health_zerowipe() -> None:
     assert "deviceidle whitelist" in diag_sh
     assert "com.heytap.accessory" in diag_sh
     assert "smart_mode_switch 0" in diag_sh
-    assert 'want_ver="3"' in diag_sh
+    assert re.search(r'want_ver="([3-9]|[1-9][0-9]+)"', diag_sh)
 
     bt_shim = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
     for sym in (
@@ -1902,7 +1905,7 @@ def test_a319_v037_bt_bezel_health_zerowipe() -> None:
     ):
         assert sym in bezel_cpp, f"Missing {sym} in gw_bezel_daemon.cpp"
     bezel_manifest = (PORT_DIR / "apps" / "watch_bezel_tune" / "AndroidManifest.xml").read_text(encoding="utf-8")
-    assert 'android:versionCode="3"' in bezel_manifest
+    assert re.search(r'android:versionCode="([3-9]|[1-9][0-9]+)"', bezel_manifest)
 
     # 5. 6-base Zero-Wipe incremental patcher (preserves userdata_gsi via gsi_tool create-partition --partition-name system)
     apply_v37 = (PORT_DIR / "apply_patch_a319_v037.sh").read_text(encoding="utf-8")
@@ -1916,6 +1919,126 @@ def test_a319_v037_bt_bezel_health_zerowipe() -> None:
     assert apply_v37.index("\nCUR_SHA=") < apply_v37.index("gsi_tool wipe"), (
         "apply_patch_a319_v037.sh must validate CUR_SHA before any gsi_tool wipe!"
     )
+
+
+def test_a319_v040_crashes_power_vibrator_bt_engmenu() -> None:
+    """Verify v0.4.0 session-log fixes: SELinux RenderThread/suspend/linearmotor, ECG 2-sample/raw-seq + PPG virtual sensors,
+    DCC SemSensor arg order + HR state=3 + BmSwitch 28209 ACK + display-off guard, DRM DPMS/TSP sleep + light guard,
+    power-saving opt-in boot logcat, ILinearMotorVibrator->CS40L26 + Samsung bezel haptics + lazy gw_bezel_touch,
+    Android BLE 0xaa18 handoff, dynamic reserve JNI extraction, NFC pvdd/AOSP JNI hook, and WatchEngMenu app."""
+    # 1. SELinux: permissioncontroller_app / radio / system_suspend permissive + dmabuf/linearmotor/plat_service_contexts
+    se_py = SELINUX_SCRIPT.read_text(encoding="utf-8")
+    for sym in (
+        '"permissioncontroller_app"',
+        '"radio"',
+        '"system_suspend"',
+        "dmabuf_system_heap_device",
+        "default_android_hwservice",
+        "--oww-plat-sc",
+        "u:object_r:linearmotor_service:s0",
+    ):
+        assert sym in se_py, f"Missing {sym} in generate_202504_bridge.py"
+
+    # 2. Sensors bridge: 2-sample ECG batch, raw u32 values[7] seq, and OPPO PPG raw virtual sensors
+    sens_cpp = (BRIDGES_DIR / "sensors_bridge" / "sensors21_bridge_service.cpp").read_text(encoding="utf-8")
+    for sym in (
+        "writeRawU32AsFloat",
+        "pos += 2u",
+        "kOppoPpgRawG0SensorType",
+        "kOppoPpgRawIr0SensorType",
+        "kOppoPpgRawR0SensorType",
+        "kVirtualOppoPpgG0Handle",
+    ):
+        assert sym in sens_cpp, f"Missing {sym} in sensors21_bridge_service.cpp"
+
+    # 3. DCC stub: fixed SemSensor (clientId, semType) order, HR state=3 measuring, BmSwitch 28209 ACK, display-off stop
+    dcc_cpp = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
+    for sym in (
+        "kMcuMsgBmScreenshotTransfer",
+        "encodeBmScreenshotAckProto",
+        "isDisplayOffGuardActive",
+    ):
+        assert sym in dcc_cpp, f"Missing {sym} in dccservice_stub.cpp"
+    # Verify clientId is written BEFORE semType in SemSensorClient::enable and disable
+    en_idx = dcc_cpp.index("bool enable(int32_t semType")
+    en_blk = dcc_cpp[en_idx : en_idx + 900]
+    assert en_blk.index("writeInt32(in, clientId)") < en_blk.index("writeInt32(in, semType)")
+    dis_idx = dcc_cpp.index("bool disable(int32_t semType")
+    dis_blk = dcc_cpp[dis_idx : dis_idx + 700]
+    assert dis_blk.index("writeInt32(in, clientId)") < dis_blk.index("writeInt32(in, semType)")
+
+    # 4. Display OFF deep-sleep & charging optimization: backlight=0 BEFORE atomic commit, DRM DPMS OFF/ON, TSP sleep, light guard
+    comp_cpp = (BRIDGES_DIR / "composer_drm_bridge" / "composer_drm_bridge.cpp").read_text(encoding="utf-8")
+    for sym in (
+        "mPropConnDpms",
+        "DRM_MODE_DPMS_OFF",
+        "DRM_MODE_DPMS_ON",
+        "/sys/class/sec/tsp/input/enabled",
+    ):
+        assert sym in comp_cpp, f"Missing {sym} in composer_drm_bridge.cpp"
+    off_idx = comp_cpp.index("bool setPowerOff()")
+    on_idx = comp_cpp.index("bool setPowerOn(")
+    off_blk = comp_cpp[off_idx:on_idx]
+    assert off_blk.index("setBacklight(0);") < off_blk.index("drmModeAtomicCommit("), (
+        "setBacklight(0) MUST happen BEFORE drmModeAtomicCommit(ACTIVE=0) to avoid waking 138d0000.drmdsim!"
+    )
+    assert off_blk.rindex("setBacklight(0);") < off_blk.index("drmModeAtomicCommit("), (
+        "Must NOT call setBacklight(0) after drmModeAtomicCommit(ACTIVE=0)!"
+    )
+
+    light_cpp = (BRIDGES_DIR / "light_bridge" / "light20_bridge_service.cpp").read_text(encoding="utf-8")
+    assert "if (type == Type::BACKLIGHT && isDisplayOffGuardActive())" in light_cpp
+    assert "LinearMotorVibratorBridge" in light_cpp
+    assert "kTxSehPerform" in light_cpp
+    assert (BRIDGES_DIR / "light_bridge" / "hidl" / "vendor" / "oppo" / "hardware" / "lmvibrator" / "1.0" / "ILinearMotorVibrator.hal").is_file()
+
+    # 5. Power-saving diag script + opt-in boot logcat + WatchEngMenu auto-install + WatchBezelTune v4
+    diag_sh = (OVERLAY_DIR / "gw_oww251_diag.sh").read_text(encoding="utf-8")
+    for sym in (
+        "/cache/.gw_want_boot_logcat",
+        "setprop persist.sys.oaflog.enable false",
+        "sleep 600",
+        "ensure_watch_eng_menu_app",
+        "WatchEngMenu.apk",
+        'want_ver="4"',
+        "haptic_feedback_enabled 1",
+    ):
+        assert sym in diag_sh, f"Missing {sym} in gw_oww251_diag.sh"
+
+    # 6. Lazy gw_bezel_touch + Samsung CS40L26 bezel haptics + WatchBezelTune v4 UI
+    bezel_cpp = (BRIDGES_DIR / "bezel_daemon" / "gw_bezel_daemon.cpp").read_text(encoding="utf-8")
+    for sym in (
+        "BezelHapticClient",
+        "computeBezelHapticIntensity",
+        "syncLazyTouchDevice",
+        "haptic_strength",
+    ):
+        assert sym in bezel_cpp, f"Missing {sym} in gw_bezel_daemon.cpp"
+    bezel_java = (PORT_DIR / "apps" / "watch_bezel_tune" / "src" / "com" / "gwadvanced" / "bezeltune" / "MainActivity.java").read_text(encoding="utf-8")
+    assert "haptic_strength" in bezel_java and "hapticSwitch" in bezel_java
+    bezel_manifest = (PORT_DIR / "apps" / "watch_bezel_tune" / "AndroidManifest.xml").read_text(encoding="utf-8")
+    assert 'android:versionCode="4"' in bezel_manifest
+
+    # 7. Android BLE 0xaa18 descriptor handoff in libbluetooth_shim.c + NFC pvdd + dynamic reserve JNI
+    bt_shim = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
+    assert "attr_handle == (int)g_aa15_handles[3]" in bt_shim
+    nfc_cpp = (BRIDGES_DIR / "nfc_bridge" / "nfc12_bridge_service.cpp").read_text(encoding="utf-8")
+    assert "ensureNfcPvddReady" in nfc_cpp and "/sys/class/nfc_sec/pvdd" in nfc_cpp
+    bundle_a319 = (PORT_DIR / "build_dsu_bundle_a319.sh").read_text(encoding="utf-8")
+    for sym in ("--aosp-nfc-jni", "--oww-plat-sc", "WatchEngMenu.apk", '"reserve_libs", "manifest.txt"'):
+        assert sym in bundle_a319, f"Missing {sym} in build_dsu_bundle_a319.sh"
+
+    # 8. Standalone pure-source WatchEngMenu ("工程菜单") Wear app
+    eng_dir = PORT_DIR / "apps" / "watch_eng_menu"
+    assert (eng_dir / "AndroidManifest.xml").is_file()
+    assert (eng_dir / "build_apk.sh").is_file()
+    assert (eng_dir / "src" / "com" / "gwadvanced" / "engmenu" / "MainActivity.java").is_file()
+    assert (eng_dir / "src" / "com" / "gwadvanced" / "engmenu" / "HwDiagActivity.java").is_file()
+    assert (eng_dir / "src" / "com" / "gwadvanced" / "engmenu" / "ActivityScannerActivity.java").is_file()
+    cfg_a319 = json.loads((PORT_DIR / "preadapt_config_a319.json").read_text(encoding="utf-8"))
+    a319_paths = {f["path"] for f in cfg_a319["partitions"]["system"]["add_files"]}
+    assert "system/etc/tools/WatchEngMenu.apk" in a319_paths
+
 
 
 

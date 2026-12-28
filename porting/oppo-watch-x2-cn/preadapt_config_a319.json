@@ -704,6 +704,14 @@
           "selinux": "u:object_r:system_file:s0"
         },
         {
+          "path": "system/etc/tools/WatchEngMenu.apk",
+          "source": "@BUILD_BRIDGES_DIR@/tools/WatchEngMenu.apk",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
           "path": "system/bin/grab_hw_touch_logs.sh",
           "source": "scripts/grab_hw_touch_logs.sh",
           "mode": "0755",
@@ -856,7 +864,7 @@
             "ro.gw_port.donor": "oppo-watch-x2-cn-oww251-11-a.319",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
             "ro.gw_port.version": "oww251-a319-stage2-v0.3.1",
-            "ro.gw_port.patch": "v0.3.9",
+            "ro.gw_port.patch": "v0.4.0",
             "sys.build.display.full_id": "OWW251_11_A.319_261021",
             "ro.build.fingerprint": "OPPO/OWW251/OWW251:11/RKQ1.220916.001.11_A.319.261021233712/01:user/release-keys",
             "ro.bootimage.build.fingerprint": "OPPO/OWW251/OWW251:11/RKQ1.220916.001.11_A.319.261021233712/01:user/release-keys",
@@ -964,7 +972,7 @@
             "ro.gw_port.donor": "oppo-watch-x2-cn-oww251-11-a.319",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
             "ro.gw_port.version": "oww251-a319-stage2-v0.3.1",
-            "ro.gw_port.patch": "v0.3.9",
+            "ro.gw_port.patch": "v0.4.0",
             "sys.build.display.full_id": "OWW251_11_A.319_261021",
             "ro.build.fingerprint": "OPPO/OWW251/OWW251:11/RKQ1.220916.001.11_A.319.261021233712/01:user/release-keys",
             "ro.bootimage.build.fingerprint": "OPPO/OWW251/OWW251:11/RKQ1.220916.001.11_A.319.261021233712/01:user/release-keys",

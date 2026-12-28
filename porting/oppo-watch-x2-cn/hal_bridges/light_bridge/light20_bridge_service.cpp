@@ -23,7 +23,9 @@
 #include <android/hardware/light/2.0/ILight.h>
 #include <hidl/HidlTransportSupport.h>
 #include <log/log.h>
+#include <vendor/oppo/hardware/lmvibrator/1.0/ILinearMotorVibrator.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -45,6 +47,7 @@ using android::hardware::light::V2_0::ILight;
 using android::hardware::light::V2_0::LightState;
 using android::hardware::light::V2_0::Status;
 using android::hardware::light::V2_0::Type;
+using vendor::oppo::hardware::lmvibrator::V1_0::ILinearMotorVibrator;
 
 namespace {
 
@@ -52,6 +55,23 @@ static constexpr const char* kAidlLightsInstance = "android.hardware.light.ILigh
 static constexpr const char* kAidlLightsDesc = "android.hardware.light.ILights";
 static constexpr transaction_code_t kTxSetLightState = FIRST_CALL_TRANSACTION + 0; /* 1 */
 static constexpr transaction_code_t kTxGetLights = FIRST_CALL_TRANSACTION + 1;     /* 2 */
+
+/* Verified against SM-L705F /vendor/lib/android.hardware.vibrator-V3-ndk.so and
+ * /vendor/lib/vendor.samsung.hardware.vibrator-V5-ndk.so (Cirrus Logic CS40L26). */
+static constexpr const char* kAidlVibInstance = "android.hardware.vibrator.IVibrator/default";
+static constexpr const char* kAidlVibDesc = "android.hardware.vibrator.IVibrator";
+static constexpr const char* kAidlSehVibDesc = "vendor.samsung.hardware.vibrator.ISehVibrator";
+static constexpr transaction_code_t kTxVibOff = 2;          /* off() */
+static constexpr transaction_code_t kTxVibOn = 3;           /* on(int32 timeoutMs, IVibratorCallback) */
+static constexpr transaction_code_t kTxVibPerform = 4;      /* perform(Effect, EffectStrength, cb) */
+static constexpr transaction_code_t kTxSehSetAmplitude = 8; /* setAmplitude(int32 0..10000) */
+static constexpr transaction_code_t kTxSehPerform = 16;     /* perform(Effect, int32 intensity, cb) */
+
+/* android.hardware.vibrator.Effect enum values */
+static constexpr int32_t kVibEffectClick = 0;
+static constexpr int32_t kVibEffectDoubleClick = 1;
+static constexpr int32_t kVibEffectTick = 2;
+static constexpr int32_t kVibEffectHeavyClick = 5;
 
 struct AidlHwLight {
     int32_t id = 0;
@@ -160,6 +180,284 @@ static bool writeBacklightSysfs(uint32_t color) {
     return false;
 }
 
+/* Map OPPO WaveformEffect strength (0..2400) + gain (0..128) to Samsung ISehVibrator
+ * amplitude range (1500..10000) so tactile cues stay crisp on CS40L26. */
+static int32_t mapOppoStrengthToSamsungIntensity(int16_t strength, int32_t gain) {
+    int32_t base = 7500;
+    if (strength > 0) {
+        if (strength <= 3) {
+            /* Discrete strength tier (0=LIGHT, 1=MEDIUM, 2=STRONG) */
+            base = (strength == 1) ? 5500 : (strength == 2 ? 7800 : 9500);
+        } else {
+            /* Millivolt-like strength (typical 800..2400) */
+            base = 2500 + (static_cast<int32_t>(strength) * 7500) / 2400;
+        }
+    }
+    if (gain > 0 && gain < 128) {
+        base = (base * std::max<int32_t>(32, gain)) / 128;
+    }
+    return std::max<int32_t>(2000, std::min<int32_t>(10000, base));
+}
+
+/* Map OPPO linear motor waveform IDs to Samsung CS40L26 AIDL Effect + fallback duration. */
+struct MappedHaptic {
+    int32_t effect = kVibEffectClick;
+    int32_t fallbackMs = 18;
+    bool preferTimedOn = false;
+};
+
+static MappedHaptic mapOppoWaveformToCs40l26(int32_t waveformId, int32_t durationMs) {
+    if (durationMs >= 60) {
+        return {kVibEffectHeavyClick, std::min<int32_t>(durationMs, 1000), true};
+    }
+    /* OPPO ColorOS Watch WaveformEffect IDs:
+     *   0, 1, 2, 10..15, 68..75: short UI / crown / slider ticks
+     *   3, 4, 5, 51..59: medium button / confirm clicks
+     *   6..9, 49, 60..67: double / notification / alert pulses
+     *   100+: alarm / ring / long reminder patterns */
+    if (waveformId == 0 || waveformId == 1 || waveformId == 2 ||
+        (waveformId >= 10 && waveformId <= 15) ||
+        (waveformId >= 68 && waveformId <= 75)) {
+        return {kVibEffectTick, 10, false};
+    }
+    if (waveformId == 6 || waveformId == 7 || waveformId == 49 ||
+        (waveformId >= 60 && waveformId <= 67)) {
+        return {kVibEffectDoubleClick, 35, false};
+    }
+    if (waveformId >= 100) {
+        return {kVibEffectHeavyClick, std::max<int32_t>(40, std::min<int32_t>(durationMs > 0 ? durationMs : 55, 600)), true};
+    }
+    if (waveformId == 3 || waveformId == 4 || waveformId == 5) {
+        return {kVibEffectClick, 18, false};
+    }
+    return {kVibEffectHeavyClick, 25, false};
+}
+
+/*
+ * HIDL vendor.oppo.hardware.lmvibrator@1.0::ILinearMotorVibrator/default bridge ->
+ * SM-L705F Cirrus Logic CS40L26 AIDL IVibrator/default + ISehVibrator extension.
+ * Restores native ColorOS Watch haptics (launcher, settings, clock, sports, crown,
+ * notifications) AND initializes Samsung ISehVibrator amplitude at boot so AOSP
+ * VibratorService vibrations also fire crisply on SM-L705F.
+ */
+class LinearMotorVibratorBridge : public ILinearMotorVibrator {
+public:
+    LinearMotorVibratorBridge() = default;
+    ~LinearMotorVibratorBridge() override {
+        std::lock_guard<std::mutex> lock(mLock);
+        releaseBindersLocked();
+    }
+
+    /* Call once at startup so SM-L705F vendor.samsung.hardware.vibrator-service
+     * never sits at an uninitialized amplitude before AOSP VibratorService runs. */
+    void initDefaultAmplitude() {
+        (void)setSamsungAmplitude(8000);
+    }
+
+    Return<void> linearmotorVibratorOn(int32_t waveformId, int16_t effectStrength,
+                                       bool isLoop, int32_t loopDuration) override {
+        const int32_t gain = mGain;
+        const int32_t intensity = mapOppoStrengthToSamsungIntensity(effectStrength, gain);
+        const int32_t reqMs = isLoop ? std::max<int32_t>(80, std::min<int32_t>(loopDuration, 2000)) : 0;
+        const MappedHaptic mapped = mapOppoWaveformToCs40l26(waveformId, reqMs);
+        triggerMappedHaptic(mapped, intensity);
+        return Void();
+    }
+
+    Return<void> voltageLinearmotorVibratorOn(int32_t index, int32_t duration,
+                                              int32_t loopNum, int32_t /*waveformType*/,
+                                              int16_t effectStrength, bool isLoop,
+                                              bool /*voltageMode*/) override {
+        const int32_t gain = mGain;
+        const int32_t intensity = mapOppoStrengthToSamsungIntensity(effectStrength, gain);
+        int32_t reqMs = duration;
+        if (isLoop && loopNum > 1 && duration > 0) {
+            reqMs = std::min<int32_t>(duration * loopNum, 2000);
+        }
+        const MappedHaptic mapped = mapOppoWaveformToCs40l26(index, reqMs);
+        triggerMappedHaptic(mapped, intensity);
+        return Void();
+    }
+
+    Return<void> linearmotorVibratorOff() override {
+        AIBinder* vib = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mLock);
+            vib = getVibBinderLocked();
+        }
+        if (!vib) return Void();
+        AParcel* in = nullptr;
+        AParcel* out = nullptr;
+        if (AIBinder_prepareTransaction(vib, &in) == STATUS_OK && in) {
+            (void)AIBinder_transact(vib, kTxVibOff, &in, &out, 0);
+            if (out) AParcel_delete(out);
+        }
+        AIBinder_decStrong(vib);
+        return Void();
+    }
+
+    Return<void> setGain(int32_t gain) override {
+        mGain = std::max<int32_t>(0, std::min<int32_t>(255, gain));
+        const int32_t intensity = mapOppoStrengthToSamsungIntensity(1600, mGain);
+        (void)setSamsungAmplitude(intensity);
+        return Void();
+    }
+
+private:
+    void releaseBindersLocked() {
+        if (mSehBinder) {
+            AIBinder_decStrong(mSehBinder);
+            mSehBinder = nullptr;
+        }
+        if (mVibBinder) {
+            AIBinder_decStrong(mVibBinder);
+            mVibBinder = nullptr;
+        }
+    }
+
+    AIBinder* getVibBinderLocked() {
+        if (mVibBinder && AIBinder_isAlive(mVibBinder)) {
+            AIBinder_incStrong(mVibBinder);
+            return mVibBinder;
+        }
+        releaseBindersLocked();
+        AIBinder* b = AServiceManager_checkService(kAidlVibInstance);
+        if (!b) return nullptr;
+        static AIBinder_Class* vibCls = AIBinder_Class_define(
+            kAidlVibDesc,
+            [](void* a) -> void* { return a; },
+            [](void*) {},
+            [](AIBinder*, transaction_code_t, const AParcel*, AParcel*) -> binder_status_t {
+                return STATUS_UNKNOWN_TRANSACTION;
+            });
+        if (vibCls) AIBinder_associateClass(b, vibCls);
+        mVibBinder = b;
+
+        using fn_get_ext = binder_status_t (*)(AIBinder*, AIBinder**);
+        static auto get_ext_fn = reinterpret_cast<fn_get_ext>(dlsym(RTLD_DEFAULT, "AIBinder_getExtension"));
+        AIBinder* ext = nullptr;
+        if (get_ext_fn && get_ext_fn(b, &ext) == STATUS_OK && ext) {
+            static AIBinder_Class* sehCls = AIBinder_Class_define(
+                kAidlSehVibDesc,
+                [](void* a) -> void* { return a; },
+                [](void*) {},
+                [](AIBinder*, transaction_code_t, const AParcel*, AParcel*) -> binder_status_t {
+                    return STATUS_UNKNOWN_TRANSACTION;
+                });
+            if (sehCls) AIBinder_associateClass(ext, sehCls);
+            mSehBinder = ext;
+        }
+        AIBinder_incStrong(mVibBinder);
+        return mVibBinder;
+    }
+
+    AIBinder* getSehBinderLocked() {
+        if (!mVibBinder || !AIBinder_isAlive(mVibBinder)) {
+            AIBinder* tmp = getVibBinderLocked();
+            if (tmp) AIBinder_decStrong(tmp);
+        }
+        if (mSehBinder && AIBinder_isAlive(mSehBinder)) {
+            AIBinder_incStrong(mSehBinder);
+            return mSehBinder;
+        }
+        return nullptr;
+    }
+
+    bool setSamsungAmplitude(int32_t intensity) {
+        AIBinder* seh = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mLock);
+            seh = getSehBinderLocked();
+        }
+        if (!seh) return false;
+        AParcel* in = nullptr;
+        AParcel* out = nullptr;
+        bool ok = false;
+        if (AIBinder_prepareTransaction(seh, &in) == STATUS_OK && in) {
+            if (AParcel_writeInt32(in, intensity) == STATUS_OK &&
+                AIBinder_transact(seh, kTxSehSetAmplitude, &in, &out, 0) == STATUS_OK && out) {
+                AStatus* status = nullptr;
+                ok = (AParcel_readStatusHeader(out, &status) == STATUS_OK && status && AStatus_isOk(status));
+                if (status) AStatus_delete(status);
+            }
+            if (out) AParcel_delete(out);
+        }
+        AIBinder_decStrong(seh);
+        return ok;
+    }
+
+    void triggerMappedHaptic(const MappedHaptic& mapped, int32_t intensity) {
+        AIBinder* vib = nullptr;
+        AIBinder* seh = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mLock);
+            vib = getVibBinderLocked();
+            seh = getSehBinderLocked();
+        }
+        bool ok = false;
+        if (!mapped.preferTimedOn && seh) {
+            /* Preferred path: Samsung ISehVibrator::perform(Effect, int32 intensity, cb=null) */
+            AParcel* in = nullptr;
+            AParcel* out = nullptr;
+            if (AIBinder_prepareTransaction(seh, &in) == STATUS_OK && in) {
+                binder_status_t st = AParcel_writeInt32(in, mapped.effect);
+                if (st == STATUS_OK) st = AParcel_writeInt32(in, intensity);
+                if (st == STATUS_OK) st = AParcel_writeStrongBinder(in, nullptr);
+                if (st == STATUS_OK &&
+                    AIBinder_transact(seh, kTxSehPerform, &in, &out, 0) == STATUS_OK && out) {
+                    AStatus* status = nullptr;
+                    ok = (AParcel_readStatusHeader(out, &status) == STATUS_OK && status && AStatus_isOk(status));
+                    if (status) AStatus_delete(status);
+                }
+                if (out) AParcel_delete(out);
+            }
+        }
+        if (!ok && !mapped.preferTimedOn && vib) {
+            /* Fallback 1: AOSP AIDL IVibrator::perform(Effect, EffectStrength, cb=null) */
+            if (seh) (void)setSamsungAmplitude(intensity);
+            AParcel* in = nullptr;
+            AParcel* out = nullptr;
+            const int8_t tier = (intensity < 4500) ? 0 : ((intensity < 7800) ? 1 : 2);
+            if (AIBinder_prepareTransaction(vib, &in) == STATUS_OK && in) {
+                binder_status_t st = AParcel_writeInt32(in, mapped.effect);
+                if (st == STATUS_OK) st = AParcel_writeByte(in, tier);
+                if (st == STATUS_OK) st = AParcel_writeStrongBinder(in, nullptr);
+                if (st == STATUS_OK &&
+                    AIBinder_transact(vib, kTxVibPerform, &in, &out, 0) == STATUS_OK && out) {
+                    AStatus* status = nullptr;
+                    ok = (AParcel_readStatusHeader(out, &status) == STATUS_OK && status && AStatus_isOk(status));
+                    if (status) AStatus_delete(status);
+                }
+                if (out) AParcel_delete(out);
+            }
+        }
+        if (!ok && vib) {
+            /* Fallback 2: ISehVibrator::setAmplitude(intensity) + IVibrator::on(timeoutMs, null) */
+            if (seh) (void)setSamsungAmplitude(intensity);
+            AParcel* in = nullptr;
+            AParcel* out = nullptr;
+            if (AIBinder_prepareTransaction(vib, &in) == STATUS_OK && in) {
+                binder_status_t st = AParcel_writeInt32(in, mapped.fallbackMs);
+                if (st == STATUS_OK) st = AParcel_writeStrongBinder(in, nullptr);
+                if (st == STATUS_OK &&
+                    AIBinder_transact(vib, kTxVibOn, &in, &out, 0) == STATUS_OK && out) {
+                    AStatus* status = nullptr;
+                    (void)(AParcel_readStatusHeader(out, &status) == STATUS_OK && status);
+                    if (status) AStatus_delete(status);
+                }
+                if (out) AParcel_delete(out);
+            }
+        }
+        if (seh) AIBinder_decStrong(seh);
+        if (vib) AIBinder_decStrong(vib);
+    }
+
+    std::mutex mLock;
+    AIBinder* mVibBinder = nullptr;
+    AIBinder* mSehBinder = nullptr;
+    int32_t mGain = 128;
+};
+
 class Light20Bridge : public ILight {
 public:
     Light20Bridge() = default;
@@ -178,9 +476,10 @@ public:
     }
 
     Return<Status> setLight(Type type, const LightState& state) override {
-        /* Suppress late ramp / stray non-zero backlight writes while composer_drm_bridge
-         * has powered the AMOLED panel OFF (prevents screen staying faintly lit at 5 nits). */
-        if (type == Type::BACKLIGHT && rgbToLuminance(state.color) > 0 && isDisplayOffGuardActive()) {
+        /* Suppress ALL backlight writes (including brightness=0!) while composer_drm_bridge
+         * has powered the AMOLED panel OFF: writing 0 after DRM ACTIVE=0 re-invokes
+         * panel_bl_set_brightness(0) and re-pins 138d0000.drmdsim awake, blocking deep sleep. */
+        if (type == Type::BACKLIGHT && isDisplayOffGuardActive()) {
             return Status::SUCCESS;
         }
         AidlHwLightState aidl_state{};
@@ -405,6 +704,16 @@ static int runLightWireSelfTest() {
         std::fprintf(stderr, "[FAIL] HwLightState decode mismatch (nn=%d sz=%d col=0x%x)\n", nn, sz, col);
         return 1;
     }
+
+    /* 3. Test OPPO LinearmotorVibrator -> Samsung CS40L26 intensity/waveform mapping */
+    if (mapOppoStrengthToSamsungIntensity(2400, 128) != 10000 ||
+        mapOppoStrengthToSamsungIntensity(800, 128) < 4000 ||
+        mapOppoWaveformToCs40l26(1, 0).effect != kVibEffectTick ||
+        mapOppoWaveformToCs40l26(4, 0).effect != kVibEffectClick ||
+        mapOppoWaveformToCs40l26(6, 0).effect != kVibEffectDoubleClick) {
+        std::fprintf(stderr, "[FAIL] LinearMotorVibrator -> CS40L26 mapping mismatch\n");
+        return 1;
+    }
     return 0;
 }
 
@@ -414,19 +723,29 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "--self-test") == 0) {
         if (runLightWireSelfTest() != 0) return 1;
         sp<ILight> svc = new Light20Bridge();
-        std::printf("[PASS] oww251 light@2.0 -> AIDL ILights V2 bridge instantiated (%p) + HwLight/HwLightState wire roundtrip OK\n",
-                    svc.get());
+        sp<ILinearMotorVibrator> lmSvc = new LinearMotorVibratorBridge();
+        std::printf("[PASS] oww251 light@2.0 + lmvibrator@1.0 -> AIDL ILights/CS40L26 bridge instantiated (%p, %p) OK\n",
+                    svc.get(), lmSvc.get());
         return 0;
     }
 
-    ALOGI("Starting OWW251 HIDL light@2.0 -> SM-L705F AIDL ILights V2 bridge");
-    android::hardware::configureRpcThreadpool(2, true);
+    ALOGI("Starting OWW251 HIDL light@2.0 + vendor.oppo.hardware.lmvibrator@1.0 bridge");
+    android::hardware::configureRpcThreadpool(4, true);
     sp<ILight> service = new Light20Bridge();
     if (service->registerAsService("default") != android::OK) {
         ALOGE("Failed to register android.hardware.light@2.0::ILight/default");
         return 1;
     }
     ALOGI("Registered android.hardware.light@2.0::ILight/default");
+
+    sp<LinearMotorVibratorBridge> lmService = new LinearMotorVibratorBridge();
+    lmService->initDefaultAmplitude();
+    if (lmService->registerAsService("default") != android::OK) {
+        ALOGW("Failed to register vendor.oppo.hardware.lmvibrator@1.0::ILinearMotorVibrator/default (continuing with light@2.0)");
+    } else {
+        ALOGI("Registered vendor.oppo.hardware.lmvibrator@1.0::ILinearMotorVibrator/default -> CS40L26 IVibrator/ISehVibrator");
+    }
+
     android::hardware::joinRpcThreadpool();
     return 0;
 }

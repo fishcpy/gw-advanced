@@ -80,6 +80,7 @@ if ! match_dir "$DIR"; then
     FOUND=""
     # Prefer OWW251 Stage-2 if present, else PW3, else any valid DSU folder
     for cand in \
+      /sdcard/oww251_a319_stage2_v0.4.0 /sdcard/Download/oww251_a319_stage2_v0.4.0 \
       /sdcard/oww251_a319_stage2_v0.3.9 /sdcard/Download/oww251_a319_stage2_v0.3.9 \
       /sdcard/oww251_a319_stage2_v0.3.8 /sdcard/Download/oww251_a319_stage2_v0.3.8 \
       /sdcard/oww251_a319_stage2_v0.3.7 /sdcard/Download/oww251_a319_stage2_v0.3.7 \

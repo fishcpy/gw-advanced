@@ -203,10 +203,12 @@ on boot
     stop vendor.hwcomposer-3
     stop exynosdisplayoffload2
 
-    # Ensure panel backlight is writable & non-zero once DRM driver probes
+    # Ensure panel backlight & ZTM730 TSP power gate are writable once drivers probe
     chmod 0666 /dev/dri/card0
     chmod 0664 /sys/class/backlight/panel/brightness
     chown system system /sys/class/backlight/panel/brightness
+    chmod 0664 /sys/class/sec/tsp/input/enabled
+    chown system system /sys/class/sec/tsp/input/enabled
     write /sys/class/backlight/panel/brightness 180
 
     # Reinforce Stage-2 audio policy, WFD disable, OAF pairing, & memfd overrides

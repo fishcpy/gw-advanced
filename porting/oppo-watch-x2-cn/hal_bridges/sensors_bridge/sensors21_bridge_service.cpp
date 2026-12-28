@@ -685,8 +685,24 @@ static void convertAidlEventToHidl(const AidlSensorEvent& src, V2_1::Event* dst)
 
 constexpr int32_t kSamsungEcgSensorType = 69669;    // 0x11025 com.samsung.sensor.ecg
 constexpr int32_t kOppoEcgSensorType = 69812;       // 0x110b4 com.oplus.sensor.ecg
+constexpr int32_t kOppoPpgRawG0SensorType = 69801;  // 0x110a9 com.oplus.sensor.ppg_raw_g0 (HeyResearch PwvSensorReader)
+constexpr int32_t kOppoPpgRawIr0SensorType = 69803; // 0x110ab com.oplus.sensor.ppg_raw_ir0 (HeyResearch PwvSensorReader)
+constexpr int32_t kOppoPpgRawR0SensorType = 69806;  // 0x110ae com.oplus.sensor.ppg_raw_r0 (HeyResearch PwvSensorReader)
 constexpr int32_t kVirtualOppoEcgHandle = 0x4f570001;
+constexpr int32_t kVirtualOppoPpgG0Handle = 0x4f570002;
+constexpr int32_t kVirtualOppoPpgIr0Handle = 0x4f570003;
+constexpr int32_t kVirtualOppoPpgR0Handle = 0x4f570004;
 constexpr const char* kEcgLeadOffSysfsPath = "/sys/class/sensors/ecg_sensor/leadoff";
+
+static inline bool isVirtualOppoPpgHandle(int32_t handle) {
+    return handle == kVirtualOppoPpgG0Handle ||
+           handle == kVirtualOppoPpgIr0Handle ||
+           handle == kVirtualOppoPpgR0Handle;
+}
+
+static inline void writeRawU32AsFloat(float* dst, uint32_t val) {
+    std::memcpy(dst, &val, sizeof(uint32_t));
+}
 
 static bool parseEcgLeadOffSysfsLine(const char* text, int* outElectrodeCode) {
     if (!text) return false;
@@ -744,6 +760,29 @@ static V2_1::SensorInfo makeVirtualOppoEcgSensorInfo() {
     return info;
 }
 
+static V2_1::SensorInfo makeVirtualOppoPpgSensorInfo(int32_t handle,
+                                                     int32_t sensorType,
+                                                     const char* name,
+                                                     const char* typeStr) {
+    V2_1::SensorInfo info{};
+    info.sensorHandle = handle;
+    info.name = name;
+    info.vendor = "OPPO";
+    info.version = 1;
+    info.type = static_cast<V2_1::SensorType>(sensorType);
+    info.typeAsString = typeStr;
+    info.maxRange = 16777215.0f;
+    info.resolution = 1.0f;
+    info.power = 2.0f;
+    info.minDelay = 10000;    // 100 Hz nominal PPG raw stream
+    info.maxDelay = 1000000;
+    info.fifoReservedEventCount = 0;
+    info.fifoMaxEventCount = 64;
+    info.requiredPermission = "android.permission.BODY_SENSORS";
+    info.flags = 0;           // continuous, non-wakeup
+    return info;
+}
+
 static void translateSamsungEcgPacketToOppo(const uint8_t pkt[128],
                                             int64_t tsNs,
                                             bool leadOn,
@@ -759,7 +798,8 @@ static void translateSamsungEcgPacketToOppo(const uint8_t pkt[128],
         ev.u.data[0] = 2.0f;  // state = 2 (lead-off)
         ev.u.data[1] = 0.0f;  // leadOn = 0
         ev.u.data[2] = 0.0f;  // size = 0
-        ev.u.data[7] = static_cast<float>((*frameSeq)++);
+        // HeyEcg & PwvSensorReader read values[7] via ByteBuffer.getInt() (raw int32 bits, not IEEE float).
+        writeRawU32AsFloat(&ev.u.data[7], (*frameSeq)++);
         out->push_back(ev);
         return;
     }
@@ -785,9 +825,12 @@ static void translateSamsungEcgPacketToOppo(const uint8_t pkt[128],
         samples[i] = static_cast<float>(sval);
     }
 
-    // Pack into 4-sample batches matching OPPO A.319 HeyEcg y=5 SensorEvent format.
-    for (size_t pos = 0; pos < kNumSamples; pos += 4u) {
-        const size_t count = (kNumSamples - pos < 4u) ? (kNumSamples - pos) : 4u;
+    // Pack into 2-sample batches matching OPPO A.319 OWW251 (y=5) HeyEcg EcgMeasureManager.r = new int[2]
+    // (sending >2 samples throws ArrayIndexOutOfBoundsException: length=2; index=2).
+    // Encode values[7] as raw int32 bits so HeyEcg & PwvSensorReader ByteBuffer.getInt() see 0,1,2...
+    // instead of float 1.0f == 0x3f800000 (>= 800,000,000 -> LeadState.FRAME_ERROR).
+    for (size_t pos = 0; pos < kNumSamples; pos += 2u) {
+        const size_t count = (kNumSamples - pos < 2u) ? (kNumSamples - pos) : 2u;
         V2_1::Event ev{};
         ev.timestamp = tsNs + static_cast<int64_t>(pos) * 4000000LL;  // 4 ms spacing @ 250 Hz
         ev.sensorHandle = kVirtualOppoEcgHandle;
@@ -798,7 +841,7 @@ static void translateSamsungEcgPacketToOppo(const uint8_t pkt[128],
         for (size_t k = 0; k < count; ++k) {
             ev.u.data[3 + k] = samples[pos + k];
         }
-        ev.u.data[7] = static_cast<float>((*frameSeq)++);
+        writeRawU32AsFloat(&ev.u.data[7], (*frameSeq)++);
         out->push_back(ev);
     }
 }
@@ -1095,7 +1138,41 @@ public:
         bool targetEnabled = enabled;
         {
             std::lock_guard<std::mutex> lk(mEcgLock);
-            if (sensorHandle == kVirtualOppoEcgHandle) {
+            if (isVirtualOppoPpgHandle(sensorHandle)) {
+                if (sensorHandle == kVirtualOppoPpgG0Handle) {
+                    mVirtualPpgG0Active.store(enabled, std::memory_order_release);
+                } else if (sensorHandle == kVirtualOppoPpgIr0Handle) {
+                    mVirtualPpgIr0Active.store(enabled, std::memory_order_release);
+                } else if (sensorHandle == kVirtualOppoPpgR0Handle) {
+                    mVirtualPpgR0Active.store(enabled, std::memory_order_release);
+                }
+                const bool wantPpg = mVirtualPpgG0Active.load(std::memory_order_acquire) ||
+                                     mVirtualPpgIr0Active.load(std::memory_order_acquire) ||
+                                     mVirtualPpgR0Active.load(std::memory_order_acquire);
+                ALOGI("Virtual OPPO PPG raw (handle=0x%x) activate(%d) -> vendorHrRaw=%d want=%d",
+                      sensorHandle, enabled ? 1 : 0, mVendorHrRawHandle, wantPpg ? 1 : 0);
+                if (mVendorHrRawHandle < 0) {
+                    return V1_0::Result::OK;
+                }
+                const bool wantVendor = wantPpg || mVendorHrRawDirectActive.load(std::memory_order_acquire);
+                if (wantVendor == mVendorHrRawHwOn) {
+                    return V1_0::Result::OK;
+                }
+                targetHandle = mVendorHrRawHandle;
+                targetEnabled = wantVendor;
+                mVendorHrRawHwOn = wantVendor;
+            } else if (mVendorHrRawHandle >= 0 && sensorHandle == mVendorHrRawHandle) {
+                mVendorHrRawDirectActive.store(enabled, std::memory_order_release);
+                const bool wantVendor = mVirtualPpgG0Active.load(std::memory_order_acquire) ||
+                                        mVirtualPpgIr0Active.load(std::memory_order_acquire) ||
+                                        mVirtualPpgR0Active.load(std::memory_order_acquire) ||
+                                        mVendorHrRawDirectActive.load(std::memory_order_acquire);
+                if (wantVendor == mVendorHrRawHwOn) {
+                    return V1_0::Result::OK;
+                }
+                targetEnabled = wantVendor;
+                mVendorHrRawHwOn = wantVendor;
+            } else if (sensorHandle == kVirtualOppoEcgHandle) {
                 if (mVendorEcgHandle < 0) return V1_0::Result::BAD_VALUE;
                 mVirtualEcgActive.store(enabled, std::memory_order_release);
                 if (!enabled) {
@@ -1136,9 +1213,13 @@ public:
         V1_0::Result res = statusToHidlResult(status, st);
         if (status) AStatus_delete(status);
         if (out) AParcel_delete(out);
-        if (res != V1_0::Result::OK && mVendorEcgHandle >= 0 && targetHandle == mVendorEcgHandle) {
+        if (res != V1_0::Result::OK) {
             std::lock_guard<std::mutex> lk(mEcgLock);
-            mVendorEcgHwOn = !targetEnabled;
+            if (mVendorEcgHandle >= 0 && targetHandle == mVendorEcgHandle) {
+                mVendorEcgHwOn = !targetEnabled;
+            } else if (mVendorHrRawHandle >= 0 && targetHandle == mVendorHrRawHandle) {
+                mVendorHrRawHwOn = !targetEnabled;
+            }
         }
         return res;
     }
@@ -1161,7 +1242,11 @@ public:
                                int64_t samplingPeriodNs,
                                int64_t maxReportLatencyNs) override {
         int32_t targetHandle = sensorHandle;
-        if (sensorHandle == kVirtualOppoEcgHandle) {
+        if (isVirtualOppoPpgHandle(sensorHandle)) {
+            std::lock_guard<std::mutex> lk(mEcgLock);
+            if (mVendorHrRawHandle < 0) return V1_0::Result::OK;
+            targetHandle = mVendorHrRawHandle;
+        } else if (sensorHandle == kVirtualOppoEcgHandle) {
             std::lock_guard<std::mutex> lk(mEcgLock);
             if (mVendorEcgHandle < 0) return V1_0::Result::BAD_VALUE;
             targetHandle = mVendorEcgHandle;
@@ -1185,7 +1270,11 @@ public:
 
     Return<V1_0::Result> flush(int32_t sensorHandle) override {
         int32_t targetHandle = sensorHandle;
-        if (sensorHandle == kVirtualOppoEcgHandle) {
+        if (isVirtualOppoPpgHandle(sensorHandle)) {
+            std::lock_guard<std::mutex> lk(mEcgLock);
+            if (mVendorHrRawHandle < 0) return V1_0::Result::OK;
+            targetHandle = mVendorHrRawHandle;
+        } else if (sensorHandle == kVirtualOppoEcgHandle) {
             std::lock_guard<std::mutex> lk(mEcgLock);
             if (mVendorEcgHandle < 0) return V1_0::Result::BAD_VALUE;
             targetHandle = mVendorEcgHandle;
@@ -1291,25 +1380,57 @@ private:
             if (AParcel_readStatusHeader(outParcel, &status) == STATUS_OK && status && AStatus_isOk(status)) {
                 readAidlSensorInfoVector(outParcel, out);
                 int32_t foundEcgHandle = -1;
+                int32_t foundHrRawHandle = -1;
                 bool hasOppoEcg = false;
+                bool hasOppoPpgG0 = false;
+                bool hasOppoPpgIr0 = false;
+                bool hasOppoPpgR0 = false;
                 for (const auto& info : *out) {
                     const int32_t t = static_cast<int32_t>(info.type);
                     if (t == kSamsungEcgSensorType || info.typeAsString == "com.samsung.sensor.ecg") {
                         foundEcgHandle = info.sensorHandle;
+                    } else if (info.typeAsString == "com.samsung.sensor.hr_raw" ||
+                               info.typeAsString == "com.samsung.sensor.ppg") {
+                        foundHrRawHandle = info.sensorHandle;
                     } else if (t == kOppoEcgSensorType) {
                         hasOppoEcg = true;
+                    } else if (t == kOppoPpgRawG0SensorType) {
+                        hasOppoPpgG0 = true;
+                    } else if (t == kOppoPpgRawIr0SensorType) {
+                        hasOppoPpgIr0 = true;
+                    } else if (t == kOppoPpgRawR0SensorType) {
+                        hasOppoPpgR0 = true;
                     }
                 }
+                {
+                    std::lock_guard<std::mutex> lk(mEcgLock);
+                    if (foundEcgHandle >= 0) mVendorEcgHandle = foundEcgHandle;
+                    if (foundHrRawHandle >= 0) mVendorHrRawHandle = foundHrRawHandle;
+                }
                 if (foundEcgHandle >= 0 && !hasOppoEcg) {
-                    {
-                        std::lock_guard<std::mutex> lk(mEcgLock);
-                        mVendorEcgHandle = foundEcgHandle;
-                    }
                     out->push_back(makeVirtualOppoEcgSensorInfo());
                     ALOGI("getSensorsList: exposed virtual OPPO ECG (0x110b4 handle=0x%x) backed by SM-L705F AFE4510S (handle=%d)",
                           kVirtualOppoEcgHandle, foundEcgHandle);
                 }
-                ALOGI("getSensorsList: bridged %zu sensors from SM-L705F multihal", out->size());
+                // Expose virtual OPPO PPG raw sensors required by HeyResearch PwvSensorReader (60s checkup).
+                // Never fabricates fake medical readings; forwards real com.samsung.sensor.hr_raw when present.
+                if (!hasOppoPpgG0) {
+                    out->push_back(makeVirtualOppoPpgSensorInfo(
+                        kVirtualOppoPpgG0Handle, kOppoPpgRawG0SensorType,
+                        "OPPO Virtual PPG Raw G0 (Bridge)", "com.oplus.sensor.ppg_raw_g0"));
+                }
+                if (!hasOppoPpgIr0) {
+                    out->push_back(makeVirtualOppoPpgSensorInfo(
+                        kVirtualOppoPpgIr0Handle, kOppoPpgRawIr0SensorType,
+                        "OPPO Virtual PPG Raw IR0 (Bridge)", "com.oplus.sensor.ppg_raw_ir0"));
+                }
+                if (!hasOppoPpgR0) {
+                    out->push_back(makeVirtualOppoPpgSensorInfo(
+                        kVirtualOppoPpgR0Handle, kOppoPpgRawR0SensorType,
+                        "OPPO Virtual PPG Raw R0 (Bridge)", "com.oplus.sensor.ppg_raw_r0"));
+                }
+                ALOGI("getSensorsList: bridged %zu sensors from SM-L705F multihal (vendorHrRaw=%d)",
+                      out->size(), foundHrRawHandle);
             } else {
                 ALOGW("getSensorsList AIDL error: %s", status ? AStatus_getDescription(status) : "null");
             }
@@ -1537,6 +1658,46 @@ private:
         }
     }
 
+    void handleVendorHrRawEvent(const AidlSensorEvent& aev, std::vector<V2_1::Event>* out) {
+        if (!out) return;
+        const bool g0On = mVirtualPpgG0Active.load(std::memory_order_acquire);
+        const bool ir0On = mVirtualPpgIr0Active.load(std::memory_order_acquire);
+        const bool r0On = mVirtualPpgR0Active.load(std::memory_order_acquire);
+        if (!g0On && !ir0On && !r0On) return;
+
+        float srcVals[16] = {0.0f};
+        if (aev.payload.tag == TAG_DATA) {
+            std::memcpy(srcVals, aev.payload.u.data.values, sizeof(srcVals));
+        } else if (aev.payload.tag == TAG_VEC3) {
+            srcVals[0] = aev.payload.u.vec3.x;
+            srcVals[1] = aev.payload.u.vec3.y;
+            srcVals[2] = aev.payload.u.vec3.z;
+        } else {
+            return;
+        }
+        uint32_t seq = 0;
+        {
+            std::lock_guard<std::mutex> lk(mEcgLock);
+            seq = mPpgFrameSeq++;
+        }
+        auto emitPpg = [&](int32_t handle, int32_t type, float baseVal) {
+            V2_1::Event ev{};
+            ev.timestamp = aev.timestamp;
+            ev.sensorHandle = handle;
+            ev.sensorType = static_cast<V2_1::SensorType>(type);
+            ev.u.data[0] = baseVal;
+            ev.u.data[1] = baseVal;
+            ev.u.data[2] = baseVal;
+            ev.u.data[3] = baseVal;
+            ev.u.data[4] = baseVal;
+            writeRawU32AsFloat(&ev.u.data[11], seq);
+            out->push_back(ev);
+        };
+        if (g0On) emitPpg(kVirtualOppoPpgG0Handle, kOppoPpgRawG0SensorType, srcVals[0]);
+        if (ir0On) emitPpg(kVirtualOppoPpgIr0Handle, kOppoPpgRawIr0SensorType, srcVals[1]);
+        if (r0On) emitPpg(kVirtualOppoPpgR0Handle, kOppoPpgRawR0SensorType, srcVals[2]);
+    }
+
     void eventPumpLoop() {
         constexpr size_t kBatch = 64;
         AidlSensorEvent aidlBuf[kBatch];
@@ -1558,8 +1719,13 @@ private:
 
                 hidl21Out.clear();
                 const int32_t vendorEcgH = mVendorEcgHandle;
+                const int32_t vendorHrRawH = mVendorHrRawHandle;
                 const bool virtualEcgOn = mVirtualEcgActive.load(std::memory_order_acquire);
                 const bool directEcgOn = mVendorEcgDirectActive.load(std::memory_order_acquire);
+                const bool virtualPpgOn = mVirtualPpgG0Active.load(std::memory_order_acquire) ||
+                                          mVirtualPpgIr0Active.load(std::memory_order_acquire) ||
+                                          mVirtualPpgR0Active.load(std::memory_order_acquire);
+                const bool directHrRawOn = mVendorHrRawDirectActive.load(std::memory_order_acquire);
 
                 for (size_t i = 0; i < toRead; ++i) {
                     if (vendorEcgH >= 0 && aidlBuf[i].sensorHandle == vendorEcgH) {
@@ -1567,6 +1733,15 @@ private:
                             handleVendorEcgEvent(aidlBuf[i], &hidl21Out);
                         }
                         if (directEcgOn) {
+                            V2_1::Event ev{};
+                            convertAidlEventToHidl(aidlBuf[i], &ev);
+                            hidl21Out.push_back(ev);
+                        }
+                    } else if (vendorHrRawH >= 0 && aidlBuf[i].sensorHandle == vendorHrRawH) {
+                        if (virtualPpgOn) {
+                            handleVendorHrRawEvent(aidlBuf[i], &hidl21Out);
+                        }
+                        if (directHrRawOn) {
                             V2_1::Event ev{};
                             convertAidlEventToHidl(aidlBuf[i], &ev);
                             hidl21Out.push_back(ev);
@@ -1657,12 +1832,19 @@ private:
     std::thread mEventPumpThread;
     std::thread mWakeLockPumpThread;
 
-    // Virtual OPPO ECG (0x110b4) <- SM-L705F AFE4510S ECG (69669) state
+    // Virtual OPPO ECG (0x110b4) <- SM-L705F AFE4510S ECG (69669) + PPG Raw (0x110a9/ab/ae) state
     std::mutex mEcgLock;
     int32_t mVendorEcgHandle = -1;
     bool mVendorEcgHwOn = false;
     std::atomic<bool> mVirtualEcgActive{false};
     std::atomic<bool> mVendorEcgDirectActive{false};
+    int32_t mVendorHrRawHandle = -1;
+    bool mVendorHrRawHwOn = false;
+    std::atomic<bool> mVirtualPpgG0Active{false};
+    std::atomic<bool> mVirtualPpgIr0Active{false};
+    std::atomic<bool> mVirtualPpgR0Active{false};
+    std::atomic<bool> mVendorHrRawDirectActive{false};
+    uint32_t mPpgFrameSeq = 0;
     bool mEcgHalfValid = false;
     int64_t mEcgHalfTs = 0;
     uint8_t mEcgHalfBytes[64] = {};
@@ -1827,13 +2009,23 @@ static bool runSelfTest() {
         return false;
     }
 
-    // 8. Verify virtual OPPO ECG (0x110b4) SensorInfo, leadoff parser, and AFE4510S packet translation
+    // 8. Verify virtual OPPO ECG (0x110b4) + PPG raw (0x110a9/ab/ae), leadoff parser,
+    //    2-sample AFE4510S packet batching (EcgMeasureManager.r = new int[2]), and raw int32 frameSeq
     {
         const V2_1::SensorInfo ecgInfo = makeVirtualOppoEcgSensorInfo();
+        const V2_1::SensorInfo ppgG0 = makeVirtualOppoPpgSensorInfo(
+            kVirtualOppoPpgG0Handle, kOppoPpgRawG0SensorType, "G0", "com.oplus.sensor.ppg_raw_g0");
+        const V2_1::SensorInfo ppgIr0 = makeVirtualOppoPpgSensorInfo(
+            kVirtualOppoPpgIr0Handle, kOppoPpgRawIr0SensorType, "IR0", "com.oplus.sensor.ppg_raw_ir0");
+        const V2_1::SensorInfo ppgR0 = makeVirtualOppoPpgSensorInfo(
+            kVirtualOppoPpgR0Handle, kOppoPpgRawR0SensorType, "R0", "com.oplus.sensor.ppg_raw_r0");
         if (ecgInfo.sensorHandle != kVirtualOppoEcgHandle ||
             static_cast<int32_t>(ecgInfo.type) != kOppoEcgSensorType ||
-            ecgInfo.requiredPermission != "android.permission.BODY_SENSORS") {
-            fprintf(stderr, "[FAIL] makeVirtualOppoEcgSensorInfo mismatch\n");
+            ecgInfo.requiredPermission != "android.permission.BODY_SENSORS" ||
+            static_cast<int32_t>(ppgG0.type) != kOppoPpgRawG0SensorType ||
+            static_cast<int32_t>(ppgIr0.type) != kOppoPpgRawIr0SensorType ||
+            static_cast<int32_t>(ppgR0.type) != kOppoPpgRawR0SensorType) {
+            fprintf(stderr, "[FAIL] virtual OPPO ECG/PPG SensorInfo mismatch\n");
             return false;
         }
         int codeOk = -1, codeFail = -1;
@@ -1851,20 +2043,29 @@ static bool runSelfTest() {
         std::vector<V2_1::Event> outOn;
         uint32_t seq = 0;
         translateSamsungEcgPacketToOppo(pkt, 1000000000LL, true, &seq, &outOn);
-        if (outOn.size() != 8u || seq != 8u ||
+        uint32_t seq0Bits = 999u, seq15Bits = 999u;
+        if (outOn.size() == 16u) {
+            std::memcpy(&seq0Bits, &outOn[0].u.data[7], sizeof(uint32_t));
+            std::memcpy(&seq15Bits, &outOn[15].u.data[7], sizeof(uint32_t));
+        }
+        if (outOn.size() != 16u || seq != 16u ||
             outOn[0].sensorHandle != kVirtualOppoEcgHandle ||
             static_cast<int32_t>(outOn[0].sensorType) != kOppoEcgSensorType ||
             outOn[0].u.data[0] != 1.0f || outOn[0].u.data[1] != 1.0f ||
-            outOn[0].u.data[2] != 4.0f || outOn[0].u.data[3] != 1234.0f ||
-            outOn[0].u.data[4] != -500.0f || outOn[7].u.data[2] != 3.0f) {
-            fprintf(stderr, "[FAIL] translateSamsungEcgPacketToOppo lead-on mismatch (n=%zu s0=%.1f s1=%.1f)\n",
+            outOn[0].u.data[2] != 2.0f || outOn[0].u.data[3] != 1234.0f ||
+            outOn[0].u.data[4] != -500.0f || outOn[15].u.data[2] != 1.0f ||
+            seq0Bits != 0u || seq15Bits != 15u) {
+            fprintf(stderr, "[FAIL] translateSamsungEcgPacketToOppo lead-on mismatch (n=%zu s0=%.1f s1=%.1f seq0=%u seq15=%u)\n",
                     outOn.size(), outOn.empty() ? 0.0f : outOn[0].u.data[3],
-                    outOn.empty() ? 0.0f : outOn[0].u.data[4]);
+                    outOn.empty() ? 0.0f : outOn[0].u.data[4], seq0Bits, seq15Bits);
             return false;
         }
         std::vector<V2_1::Event> outOff;
         translateSamsungEcgPacketToOppo(pkt, 2000000000LL, false, &seq, &outOff);
-        if (outOff.size() != 1u || outOff[0].u.data[0] != 2.0f || outOff[0].u.data[1] != 0.0f) {
+        uint32_t offSeqBits = 0u;
+        if (!outOff.empty()) std::memcpy(&offSeqBits, &outOff[0].u.data[7], sizeof(uint32_t));
+        if (outOff.size() != 1u || outOff[0].u.data[0] != 2.0f || outOff[0].u.data[1] != 0.0f ||
+            offSeqBits != 16u) {
             fprintf(stderr, "[FAIL] translateSamsungEcgPacketToOppo lead-off mismatch\n");
             return false;
         }
@@ -1873,7 +2074,7 @@ static bool runSelfTest() {
     sp<Sensors21Bridge> svc = new Sensors21Bridge();
     sp<Sensors21Bridge> svc2 = new Sensors21Bridge();
     svc2.clear();
-    printf("[PASS] oww251 sensors@2.1 -> AIDL ISensors V3 bridge instantiated (%p) + sizeof(Event)=96B + memfd FMQ + class/status(-12) + SSENSOR remap + virtual ECG 0x110b4 OK\n",
+    printf("[PASS] oww251 sensors@2.1 -> AIDL ISensors V3 bridge instantiated (%p) + sizeof(Event)=96B + memfd FMQ + class/status(-12) + SSENSOR remap + virtual ECG(2-sample/raw-seq) & PPG(0x110a9/ab/ae) OK\n",
            svc.get());
     return true;
 }
