@@ -426,7 +426,7 @@ link_exe "$OBJ/dccservice_stub.o" "$BIN_OUT/dccservice_stub" \
     "$CRT_EXE_BEG" "$OBJ/light20_bridge.o" "$OBJ_LMVIB/LinearMotorVibratorAll.o" \
     -L"$LIB_OUT" -L"$SYSROOT/lib" \
     -l:android.hardware.light@2.0.so \
-    -lhidlbase -lbinder_ndk -lutils -llog \
+    -lhidlbase -lbinder_ndk -lcutils -lutils -llog \
     -lc++ -lc -ldl -lm "$RT_BUILTINS" "$CRT_EXE_END" \
     -o "$BIN_OUT/android.hardware.light@2.0-service.bridge"
 
