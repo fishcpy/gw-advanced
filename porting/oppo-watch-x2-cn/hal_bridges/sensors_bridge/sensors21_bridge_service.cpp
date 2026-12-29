@@ -46,7 +46,9 @@
 #include <hidl/HidlTransportSupport.h>
 #include <log/log.h>
 #include <dlfcn.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <atomic>

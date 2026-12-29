@@ -3154,10 +3154,10 @@ public:
                     std::vector<struct pollfd> pfds;
                     pfds.reserve(inputFds.size() + 1u);
                     for (int fd : inputFds) {
-                        pfds.push_back(struct pollfd{fd, POLLIN, 0});
+                        pfds.push_back(pollfd{fd, POLLIN, 0});
                     }
                     if (ifd >= 0) {
-                        pfds.push_back(struct pollfd{ifd, POLLIN, 0});
+                        pfds.push_back(pollfd{ifd, POLLIN, 0});
                     }
                     const int waitMs = static_cast<int>(std::min<int64_t>(cachedTimeoutMs - elapsedMs, 30000LL));
                     const int prc = pfds.empty()
@@ -3192,9 +3192,11 @@ public:
 
                 // Full screen_off_timeout elapsed with zero input while display is still ON.
                 const std::string qcShow = readAndroidSetting("global", "quick_center_show");
-                std::string winDump = runToolCapture({"/system/bin/dumpsys", "window", "displays"});
+                std::string winDump;
+                (void)runToolCapture({"/system/bin/dumpsys", "window", "displays"}, &winDump);
                 if (winDump.find("mCurrentFocus=") == std::string::npos) {
-                    winDump = runToolCapture({"/system/bin/dumpsys", "window", "windows"});
+                    winDump.clear();
+                    (void)runToolCapture({"/system/bin/dumpsys", "window", "windows"}, &winDump);
                 }
                 if (isWatchfaceHoldingScreenIdle(winDump, qcShow)) {
                     ALOGI("WatchfaceIdleMonitor: Watchface idle %lld ms (timeout=%lld ms, qc=%s); calling IPowerManager.goToSleep(TIMEOUT)",
@@ -4705,14 +4707,14 @@ int runSelfTest() {
 
         uint8_t samWait[28] = {0};
         samWait[4] = 1u;   // NormalEvent
-        samWait[5] = 1u;   // accuracy
+        samWait[5] = 0u;   // Accuracy.NORMAL (0=NORMAL, !=0=ERROR)
         samWait[25] = 0u;  // flag=0 (WAIT / still acquiring)
         samWait[26] = 95u; // preliminary internal byte must NOT trigger premature completion!
         svc->onSemSensorData(kSemTypeSpo2Manual, samWait, sizeof(samWait), 1000LL);
 
         uint8_t samSpo2[28] = {0};
         samSpo2[4] = 1u;   // NormalEvent
-        samSpo2[5] = 3u;   // accuracy
+        samSpo2[5] = 0u;   // Accuracy.NORMAL (0=NORMAL, !=0=ERROR)
         samSpo2[25] = 2u;  // flag=2 (COMPLETE)
         samSpo2[26] = 98u; // final SpO2 = 98%
         samSpo2[27] = 74u; // HR = 74 BPM
