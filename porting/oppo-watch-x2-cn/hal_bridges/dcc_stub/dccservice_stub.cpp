@@ -569,12 +569,6 @@ std::vector<uint8_t> encodeTemperatureStatsProto(uint32_t timestampSec,
     return out;
 }
 
-void pbAppendUInt64(std::vector<uint8_t>* out, uint32_t fieldNum, uint64_t v, bool emitZero = false) {
-    if (v == 0u && !emitZero) return;
-    pbAppendTag(out, fieldNum, 0u);
-    pbAppendVarint(out, v);
-}
-
 // SpO2$Spo2MeasureResponse (msgId 1548):
 //   1=altitude_, 2=spo2_, 3=value_, 4=reliability_, 5=status_, 6=debug_
 // Verified against A.319 HeyHealthService Li1/b:
