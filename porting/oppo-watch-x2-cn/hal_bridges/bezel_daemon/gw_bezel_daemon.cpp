@@ -58,6 +58,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -144,44 +145,24 @@ static int wrapAngleDelta60(int prevAngle, int curAngle) {
     return d;
 }
 
-// Recover multi-detent fast-swipe jumps when Zinitix ZTM730 skips intermediate REL_WHEEL ticks.
-// Each hardware detent is ~12 deg = 2 units on the 0..59 ABS_MISC scale.
-static int computeEffectiveDetents(int wheelDelta, int prevAngle, int curAngle,
-                                   int64_t dtMs, bool sameDir) {
-    int base = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(6, std::abs(static_cast<int64_t>(wheelDelta)))));
-    if (!sameDir || dtMs < 0 || dtMs > kAngleTrackMaxGapMs) {
-        return base;
-    }
-    int dAngle = wrapAngleDelta60(prevAngle, curAngle);
-    if ((wheelDelta > 0 && dAngle > 0) || (wheelDelta < 0 && dAngle < 0)) {
-        int recovered = (std::abs(dAngle) + 1) / 2;
-        if (recovered > base) {
-            base = std::min(6, recovered);
-        }
-    }
-    return base;
+// Uniform 1:1 hardware detent mapping (v0.4.2):
+// Do NOT amplify a single REL_WHEEL detent using noisy ZTM730 ABS_MISC jumps (previously 1..6x),
+// which stacked with velocity scaling and tripped OPPO CrownAnim -12000px fling jumps.
+static int computeEffectiveDetents(int wheelDelta, int /*prevAngle*/, int /*curAngle*/,
+                                   int64_t /*dtMs*/, bool /*sameDir*/) {
+    return static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(2, std::abs(static_cast<int64_t>(wheelDelta)))));
 }
 
-// Samsung-style speed acceleration curve (returns percentage 100..210).
-// Slow precise clicks remain 1.00x; brisk flicks ramp smoothly up to 2.10x to engage native fling.
-static int computeVelocityScaleX100(bool accelEnabled, int64_t dtMs, int streak, int detents) {
+// Gentle, continuous speed curve (returns percentage 100..135).
+// Slow precision clicks stay 1.00x; brisk continuous spins ramp linearly without cliff jumps.
+static int computeVelocityScaleX100(bool accelEnabled, int64_t dtMs, int streak, int /*detents*/) {
     if (!accelEnabled || streak <= 1 || dtMs < 0 || dtMs > kStreakMaxGapMs) {
         return 100;
     }
-    int scale = 100;
-    if (dtMs <= 40) {
-        scale = 175;
-    } else if (dtMs <= 75) {
-        scale = 145;
-    } else if (dtMs <= 125) {
-        scale = 122;
-    } else {
-        scale = 108;
-    }
-    if (streak >= 4) scale += 18;
-    else if (streak >= 3) scale += 10;
-    if (detents >= 2) scale += 15;
-    return std::min(210, scale);
+    const int64_t clampedDt = std::max<int64_t>(30, std::min<int64_t>(160, dtMs));
+    int scale = 100 + static_cast<int>(((160 - clampedDt) * 30) / 130);  // 100..130 linear
+    if (streak >= 4) scale += 5;
+    return std::min(135, scale);
 }
 
 // Samsung Watch Ultra CS40L26 speed-aware bezel detent intensity (ISehVibrator 1..10000).
@@ -657,6 +638,7 @@ static int createUinputTouchDevice() {
 }
 
 static void destroyUinputDevice(int* fd, const char* name) {
+    (void)name;
     if (!fd || *fd < 0) return;
     ioctl(*fd, UI_DEV_DESTROY);
     close(*fd);
@@ -739,18 +721,305 @@ static int findAndOpenBezelDevice(int* initialAngleOut, bool* grabbedOut, bool a
     return -1;
 }
 
-static int findAndOpenTouchscreenDevice() {
+// ============================================================================
+// ZTM730 Touch Tap-Jitter Stabilizer (v0.4.2)
+// Root cause (verified from HeyLauncher ToolsView.onInterceptTouchEvent + 1229 input logs):
+//   HeyLauncher's Sleep-mode ToolsView returns true from onInterceptTouchEvent on ANY
+//   ACTION_MOVE (even 1px or ABS_MT_WIDTH_MAJOR-only frames!), canceling clicks on Flashlight
+//   and Relax. SM-L705F's Zinitix ZTM730 emits 2..6 micro-jitter frames (1..5px / width-only)
+//   during every stationary tap.
+// Fix:
+//   Mirrors real sec_touchscreen through a BUS_VIRTUAL uinput "sec_touchscreen" (inheriting
+//   sec_touchscreen.idc + exact EVIOCGABS/EVIOCGBIT capabilities), holding EVIOCGRAB ONLY
+//   while the mirror exists. Single-finger DOWN/UP forward with 0ms latency; micro-jitter
+//   frames within <= 8px (~0.6mm, strictly below touchSlop) are suppressed until movement
+//   exceeds 8px, a 2nd finger touches, or palm width >= 80 arrives (palm-to-sleep intact).
+// ============================================================================
+class TouchTapStabilizer {
+public:
+    static constexpr int kTapJitterDeadzonePx = 8;
+    static constexpr int kPalmMajorThreshold = 80;
+    static constexpr int kMaxSlots = 10;
+
+    void reset() {
+        mFrameBuf.clear();
+        mCurrentSlot = 0;
+        for (int i = 0; i < kMaxSlots; ++i) {
+            mSlotActive[i] = false;
+            mSlotX[i] = 0;
+            mSlotY[i] = 0;
+        }
+        mWasSingleDown = false;
+        mTapLatched = false;
+        mAnchorX = 0;
+        mAnchorY = 0;
+        mLastEmittedX = 0;
+        mLastEmittedY = 0;
+        clearFrameFlags();
+    }
+
+    bool tapLatched() const { return mTapLatched; }
+    uint64_t suppressedFrames() const { return mSuppressedFrames; }
+
+    // Feeds one raw evdev event from sec_touchscreen. Returns true and appends events to
+    // outEmit whenever a SYN_REPORT (or SYN_DROPPED) frame should be forwarded to uinput.
+    bool processEvent(const struct input_event& ev, std::vector<struct input_event>* outEmit) {
+        if (!outEmit) return false;
+
+        if (ev.type == EV_SYN && ev.code == SYN_DROPPED) {
+            mFrameBuf.clear();
+            mTapLatched = false;
+            clearFrameFlags();
+            outEmit->push_back(ev);
+            return true;
+        }
+
+        mFrameBuf.push_back(ev);
+
+        if (ev.type == EV_ABS) {
+            if (ev.code == ABS_MT_SLOT) {
+                mCurrentSlot = std::max(0, std::min(kMaxSlots - 1, static_cast<int>(ev.value)));
+                if (mCurrentSlot != 0) mFrameSawNonZeroSlot = true;
+            } else if (ev.code == ABS_MT_TRACKING_ID) {
+                mFrameHasTrackingChange = true;
+                mSlotActive[mCurrentSlot] = (ev.value >= 0);
+                if (mCurrentSlot != 0) mFrameSawNonZeroSlot = true;
+            } else if (ev.code == ABS_MT_POSITION_X || ev.code == ABS_X) {
+                mSlotX[mCurrentSlot] = ev.value;
+                if (mCurrentSlot == 0) mFrameSawX = true;
+            } else if (ev.code == ABS_MT_POSITION_Y || ev.code == ABS_Y) {
+                mSlotY[mCurrentSlot] = ev.value;
+                if (mCurrentSlot == 0) mFrameSawY = true;
+            } else if (ev.code == ABS_MT_WIDTH_MAJOR || ev.code == ABS_MT_TOUCH_MAJOR) {
+                if (ev.value >= kPalmMajorThreshold) mFrameHasPalm = true;
+            } else if (ev.code == ABS_MT_TOOL_TYPE) {
+                if (ev.value == MT_TOOL_PALM) mFrameHasPalm = true;
+            }
+        } else if (ev.type == EV_KEY) {
+            mFrameHasKeyChange = true;
+            if (ev.code != BTN_TOUCH) {
+                mFrameHasNonTouchKey = true;
+            } else {
+                mSlotActive[0] = (ev.value != 0);
+            }
+        }
+
+        if (!(ev.type == EV_SYN && ev.code == SYN_REPORT)) {
+            return false;
+        }
+
+        int activeSlots = 0;
+        for (int i = 0; i < kMaxSlots; ++i) {
+            if (mSlotActive[i]) ++activeSlots;
+        }
+        const bool isSingleSlot0 = (activeSlots == 1 && mSlotActive[0]);
+        bool emitFrame = true;
+
+        if (mFrameHasKeyChange || mFrameHasTrackingChange || mFrameHasPalm ||
+            mFrameSawNonZeroSlot || activeSlots > 1) {
+            if (isSingleSlot0 && !mWasSingleDown && !mFrameHasPalm && !mFrameHasNonTouchKey) {
+                mTapLatched = true;
+                mAnchorX = mSlotX[0];
+                mAnchorY = mSlotY[0];
+            } else if (activeSlots == 0 || activeSlots > 1 || mFrameHasPalm || mFrameHasNonTouchKey) {
+                mTapLatched = false;
+            }
+            emitFrame = true;
+        } else if (mTapLatched && isSingleSlot0) {
+            const int dx = std::abs(mSlotX[0] - mAnchorX);
+            const int dy = std::abs(mSlotY[0] - mAnchorY);
+            if (dx <= kTapJitterDeadzonePx && dy <= kTapJitterDeadzonePx) {
+                emitFrame = false;
+                ++mSuppressedFrames;
+            } else {
+                // Movement exceeded 8px deadzone: break latch and inject synced X/Y before SYN_REPORT
+                mTapLatched = false;
+                emitFrame = true;
+                if (!mFrameBuf.empty()) {
+                    struct input_event synEv = mFrameBuf.back();
+                    mFrameBuf.pop_back();
+                    if (!mFrameSawX && mSlotX[0] != mLastEmittedX) {
+                        struct input_event xev = synEv;
+                        xev.type = EV_ABS;
+                        xev.code = ABS_MT_POSITION_X;
+                        xev.value = mSlotX[0];
+                        mFrameBuf.push_back(xev);
+                    }
+                    if (!mFrameSawY && mSlotY[0] != mLastEmittedY) {
+                        struct input_event yev = synEv;
+                        yev.type = EV_ABS;
+                        yev.code = ABS_MT_POSITION_Y;
+                        yev.value = mSlotY[0];
+                        mFrameBuf.push_back(yev);
+                    }
+                    mFrameBuf.push_back(synEv);
+                }
+            }
+        }
+
+        if (emitFrame) {
+            outEmit->insert(outEmit->end(), mFrameBuf.begin(), mFrameBuf.end());
+            mLastEmittedX = mSlotX[0];
+            mLastEmittedY = mSlotY[0];
+        }
+
+        mWasSingleDown = isSingleSlot0;
+        mFrameBuf.clear();
+        clearFrameFlags();
+        return emitFrame;
+    }
+
+private:
+    void clearFrameFlags() {
+        mFrameHasKeyChange = false;
+        mFrameHasNonTouchKey = false;
+        mFrameHasTrackingChange = false;
+        mFrameHasPalm = false;
+        mFrameSawNonZeroSlot = false;
+        mFrameSawX = false;
+        mFrameSawY = false;
+    }
+
+    std::vector<struct input_event> mFrameBuf;
+    int mCurrentSlot = 0;
+    bool mSlotActive[kMaxSlots] = {};
+    int mSlotX[kMaxSlots] = {};
+    int mSlotY[kMaxSlots] = {};
+    bool mWasSingleDown = false;
+    bool mTapLatched = false;
+    int mAnchorX = 0;
+    int mAnchorY = 0;
+    int mLastEmittedX = 0;
+    int mLastEmittedY = 0;
+    bool mFrameHasKeyChange = false;
+    bool mFrameHasNonTouchKey = false;
+    bool mFrameHasTrackingChange = false;
+    bool mFrameHasPalm = false;
+    bool mFrameSawNonZeroSlot = false;
+    bool mFrameSawX = false;
+    bool mFrameSawY = false;
+    uint64_t mSuppressedFrames = 0;
+};
+
+static inline bool testBit(const uint8_t* bits, size_t bit) {
+    return (bits[bit / 8u] & (1u << (bit % 8u))) != 0u;
+}
+
+static int createUinputTouchMirror(int srcFd) {
+    if (srcFd < 0) return -1;
+    int ufd = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (ufd < 0) {
+        ALOGW("open(/dev/uinput) for sec_touchscreen mirror failed: %s", strerror(errno));
+        return -1;
+    }
+
+    uint8_t evBits[(EV_MAX + 7) / 8] = {};
+    if (ioctl(srcFd, EVIOCGBIT(0, sizeof(evBits)), evBits) < 0) {
+        close(ufd);
+        return -1;
+    }
+
+    // Mirror supported EV_KEY bits (BTN_TOUCH, KEY_WAKEUP, 0x02be bezel cancel, palm keys, etc.)
+    if (testBit(evBits, EV_KEY)) {
+        ioctl(ufd, UI_SET_EVBIT, EV_KEY);
+        uint8_t keyBits[(KEY_MAX + 7) / 8] = {};
+        if (ioctl(srcFd, EVIOCGBIT(EV_KEY, sizeof(keyBits)), keyBits) >= 0) {
+            for (int k = 0; k <= KEY_MAX; ++k) {
+                if (testBit(keyBits, static_cast<size_t>(k))) {
+                    ioctl(ufd, UI_SET_KEYBIT, k);
+                }
+            }
+        }
+    }
+
+    // Mirror supported EV_ABS axes with exact ZTM730 input_absinfo ranges/resolutions
+    if (testBit(evBits, EV_ABS)) {
+        ioctl(ufd, UI_SET_EVBIT, EV_ABS);
+        uint8_t absBits[(ABS_MAX + 7) / 8] = {};
+        if (ioctl(srcFd, EVIOCGBIT(EV_ABS, sizeof(absBits)), absBits) >= 0) {
+            for (int a = 0; a <= ABS_MAX; ++a) {
+                if (!testBit(absBits, static_cast<size_t>(a))) continue;
+                ioctl(ufd, UI_SET_ABSBIT, a);
+                struct input_absinfo ai {};
+                if (ioctl(srcFd, EVIOCGABS(a), &ai) == 0) {
+                    struct uinput_abs_setup absSetup {};
+                    absSetup.code = static_cast<uint16_t>(a);
+                    absSetup.absinfo = ai;
+                    if (ioctl(ufd, UI_ABS_SETUP, &absSetup) < 0) {
+                        ALOGW("TouchMirror UI_ABS_SETUP axis=%d failed: %s", a, strerror(errno));
+                    }
+                }
+            }
+        }
+    }
+
+    // Mirror input properties (INPUT_PROP_DIRECT)
+    uint8_t propBits[(INPUT_PROP_MAX + 7) / 8] = {};
+    if (ioctl(srcFd, EVIOCGPROP(sizeof(propBits)), propBits) >= 0) {
+        for (int p = 0; p <= INPUT_PROP_MAX; ++p) {
+            if (testBit(propBits, static_cast<size_t>(p))) {
+                ioctl(ufd, UI_SET_PROPBIT, p);
+            }
+        }
+    } else {
+        ioctl(ufd, UI_SET_PROPBIT, INPUT_PROP_DIRECT);
+    }
+
+    struct input_id realId {};
+    (void)ioctl(srcFd, EVIOCGID, &realId);
+
+    struct uinput_setup setup {};
+    // Preserve exact "sec_touchscreen" name so /system/usr/idc/sec_touchscreen.idc applies automatically.
+    std::snprintf(setup.name, UINPUT_MAX_NAME_SIZE, "sec_touchscreen");
+    setup.id.bustype = BUS_VIRTUAL;  // Distinguishes our virtual mirror from physical I2C ZTM730
+    setup.id.vendor = realId.vendor;
+    setup.id.product = realId.product;
+    setup.id.version = realId.version;
+    (void)ioctl(ufd, UI_SET_PHYS, "gw_sec_touch_mirror");
+
+    if (ioctl(ufd, UI_DEV_SETUP, &setup) < 0 || ioctl(ufd, UI_DEV_CREATE) < 0) {
+        ALOGW("UI_DEV_CREATE sec_touchscreen mirror failed: %s", strerror(errno));
+        close(ufd);
+        return -1;
+    }
+    ALOGI("Created uinput touch tap-jitter mirror 'sec_touchscreen' (BUS_VIRTUAL, deadzone=%dpx)",
+          TouchTapStabilizer::kTapJitterDeadzonePx);
+    return ufd;
+}
+
+static int findAndOpenTouchscreenDevice(int* mirrorFdOut, bool* grabbedOut) {
+    if (mirrorFdOut) *mirrorFdOut = -1;
+    if (grabbedOut) *grabbedOut = false;
     char path[64];
     char name[128];
     for (int i = 0; i < 32; ++i) {
         std::snprintf(path, sizeof(path), "/dev/input/event%d", i);
-        int fd = open(path, O_RDONLY | O_NONBLOCK);
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) continue;
         std::memset(name, 0, sizeof(name));
+        struct input_id id {};
         if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) >= 0 &&
-            std::strcmp(name, "sec_touchscreen") == 0) {
-            /* Strictly read-only, non-grabbing observer (NEVER EVIOCGRAB sec_touchscreen!) */
-            ALOGI("Opened read-only touchscreen observer %s ('%s')", path, name);
+            std::strcmp(name, "sec_touchscreen") == 0 &&
+            ioctl(fd, EVIOCGID, &id) == 0 &&
+            id.bustype != BUS_VIRTUAL) {
+            int mirrorFd = -1;
+            bool grabbed = false;
+            if (mirrorFdOut) {
+                mirrorFd = createUinputTouchMirror(fd);
+                if (mirrorFd >= 0) {
+                    if (ioctl(fd, EVIOCGRAB, 1) == 0) {
+                        grabbed = true;
+                        *mirrorFdOut = mirrorFd;
+                    } else {
+                        ALOGW("EVIOCGRAB on %s failed (%s); falling back to read-only observer",
+                              path, strerror(errno));
+                        destroyUinputDevice(&mirrorFd, "sec_touchscreen_mirror");
+                    }
+                }
+            }
+            if (grabbedOut) *grabbedOut = grabbed;
+            ALOGI("Opened physical touchscreen %s ('%s', bustype=%u, tapMirror=%d)",
+                  path, name, static_cast<unsigned>(id.bustype), grabbed ? 1 : 0);
             return fd;
         }
         close(fd);
@@ -940,9 +1209,9 @@ public:
                 (mPendingRotaryCounts < 0 && signedAdd > 0)) {
                 mPendingRotaryCounts = 0;
             }
-            mPendingRotaryCounts = std::max<int64_t>(-4000, std::min<int64_t>(4000,
+            mPendingRotaryCounts = std::max<int64_t>(-800, std::min<int64_t>(800,
                                                                               mPendingRotaryCounts + signedAdd));
-            // Emit first smooth slice immediately for zero perceived latency
+            // Emit first uniform slice immediately for zero perceived latency
             emitRotarySlice(nowMs, true);
         } else {
             mPendingRotaryCounts = 0;
@@ -971,6 +1240,7 @@ public:
     }
 
     bool isTouchDown() const { return mTouchDown; }
+    int64_t maxRotarySliceEmitted() const { return mMaxRotarySliceEmitted; }
 
     std::string handleControlCommand(const std::string& rawCmd, const char* persistPath,
                                      const char* persistTmpPath) {
@@ -1008,15 +1278,17 @@ public:
     }
 
 private:
+    static constexpr int64_t kMaxRotarySliceCounts = 64;
+
     void emitRotarySlice(int64_t nowMs, bool forceNow) {
         if (mPendingRotaryCounts == 0) return;
         if (!forceNow && (nowMs - mLastPacerEmitMs) < kPacerIntervalMs) return;
 
         const int64_t rem = mPendingRotaryCounts;
         const int64_t mag = std::llabs(rem);
-        // Smooth exponential decay over ~3-4 120Hz frames (feels identical to physical optical crown)
-        int64_t step = (mag <= 48) ? mag : std::max<int64_t>(36, (mag + 2) / 3);
-        if (step > mag) step = mag;
+        // Uniform constant-size pacing slices (<= 64 counts / 8ms tick = ~17px/frame) prevent
+        // large burst spikes from triggering OPPO CrownAnim -12000px erratic fling jumps.
+        const int64_t step = std::min<int64_t>(mag, kMaxRotarySliceCounts);
         const int32_t signedStep = static_cast<int32_t>((rem > 0) ? step : -step);
 
         emitEvent(mRotaryFd, EV_REL, REL_WHEEL, signedStep);
@@ -1024,6 +1296,7 @@ private:
 
         mPendingRotaryCounts -= signedStep;
         mTotalRotaryEmitted += signedStep;
+        if (step > mMaxRotarySliceEmitted) mMaxRotarySliceEmitted = step;
         mLastPacerEmitMs = nowMs;
     }
 
@@ -1119,6 +1392,7 @@ private:
 
     int64_t mPendingRotaryCounts = 0;
     int64_t mTotalRotaryEmitted = 0;
+    int64_t mMaxRotarySliceEmitted = 0;
     int mPendingTouchDy = 0;
     int64_t mLastPacerEmitMs = 0;
 
@@ -1203,23 +1477,25 @@ static int runSelfTest() {
         return 1;
     }
 
-    // 2. Verify 512x OPPO rotary count scale, wrap60 fast-swipe recovery, velocity & CS40L26 haptic curve
+    // 2. Verify 512x OPPO rotary count scale, uniform 1:1 detent cap, gentle 1.00x..1.35x velocity & CS40L26 haptic curve
     if (computeRotaryCounts(1) != 104 || computeRotaryCounts(55) != 353 ||
         computeRotaryCounts(85) != 491 || computeRotaryCounts(100) != 560) {
         std::fprintf(stderr, "[FAIL] OPPO 0.125dp rotary scaling mismatch\n");
         return 1;
     }
     if (wrapAngleDelta60(58, 2) != 4 || wrapAngleDelta60(2, 58) != -4 ||
-        computeEffectiveDetents(1, 10, 16, 35, true) != 3 ||
-        computeEffectiveDetents(-1, 20, 14, 35, true) != 3 ||
-        computeEffectiveDetents(1, 10, 16, 300, true) != 1) {
-        std::fprintf(stderr, "[FAIL] ABS_MISC fast-swipe detent recovery failed\n");
+        computeEffectiveDetents(1, 10, 16, 35, true) != 1 ||
+        computeEffectiveDetents(-1, 20, 14, 35, true) != 1 ||
+        computeEffectiveDetents(2, 10, 16, 35, true) != 2 ||
+        computeEffectiveDetents(5, 10, 16, 35, true) != 2) {
+        std::fprintf(stderr, "[FAIL] uniform 1:1 detent cap failed\n");
         return 1;
     }
     if (computeVelocityScaleX100(true, 200, 1, 1) != 100 ||
-        computeVelocityScaleX100(true, 35, 4, 2) < 190 ||
-        computeVelocityScaleX100(false, 35, 4, 2) != 100) {
-        std::fprintf(stderr, "[FAIL] velocity acceleration curve failed\n");
+        computeVelocityScaleX100(true, 35, 4, 1) < 130 ||
+        computeVelocityScaleX100(true, 35, 4, 1) > 135 ||
+        computeVelocityScaleX100(false, 35, 4, 1) != 100) {
+        std::fprintf(stderr, "[FAIL] gentle velocity curve failed\n");
         return 1;
     }
     const int slowH = computeBezelHapticIntensity(55, 140);
@@ -1235,10 +1511,10 @@ static int runSelfTest() {
         return 1;
     }
 
-    // 3. Verify default ROTARY mode, smooth 120Hz non-blocking drip, & direction-reversal cancel
+    // 3. Verify default ROTARY mode, uniform <=64-count 120Hz drip (zero CrownAnim -12000px bursts), & reversal cancel
     BezelController ctrl(-1, -1);
     ctrl.setGrabbed(true);
-    ctrl.onRawDetent(1, 15, 1000);   // 3 o'clock -> passed, starts 120Hz smooth drip
+    ctrl.onRawDetent(1, 15, 1000);   // 3 o'clock -> passed, starts uniform 120Hz drip
     ctrl.onRawDetent(1, 45, 1004);   // 9 o'clock -> filtered
     if (!ctrl.needsFastTick() || ctrl.pendingRotaryCounts() <= 0) {
         std::fprintf(stderr, "[FAIL] expected smooth 120Hz pending rotary counts after first detent\n");
@@ -1247,10 +1523,12 @@ static int runSelfTest() {
     for (int t = 1008; t <= 1120; t += 8) {
         ctrl.tick(t);
     }
-    if (ctrl.pendingRotaryCounts() != 0 || ctrl.totalRotaryCountsEmitted() != 353) {
-        std::fprintf(stderr, "[FAIL] smooth 120Hz rotary drip mismatch: rem=%lld emitted=%lld\n",
+    if (ctrl.pendingRotaryCounts() != 0 || ctrl.totalRotaryCountsEmitted() != 353 ||
+        ctrl.maxRotarySliceEmitted() > 64) {
+        std::fprintf(stderr, "[FAIL] uniform 120Hz rotary drip mismatch: rem=%lld emitted=%lld maxSlice=%lld\n",
                      static_cast<long long>(ctrl.pendingRotaryCounts()),
-                     static_cast<long long>(ctrl.totalRotaryCountsEmitted()));
+                     static_cast<long long>(ctrl.totalRotaryCountsEmitted()),
+                     static_cast<long long>(ctrl.maxRotarySliceEmitted()));
         return 1;
     }
     // Direction reversal cancels residual opposite momentum immediately
@@ -1332,8 +1610,97 @@ static int runSelfTest() {
         return 1;
     }
 
-    std::printf("[PASS] gw_bezel_daemon v2 self-test: OPPO-512x rotary(104..560), lazy touch, "
-                "CS40L26 bezel haptics, velocity(1.0x..2.1x), 120Hz smooth drip, UDP IPC OK\n");
+    // 6. Verify ZTM730 TouchTapStabilizer: suppresses <=8px / width-only tap jitter (Sleep mode
+    //    ToolsView Flashlight/Relax tap fix), passes >8px drags immediately with synced X/Y, and
+    //    bypasses palm-cover (>=80) & multi-touch immediately.
+    {
+        auto mkEv = [](uint16_t type, uint16_t code, int32_t val) {
+            struct input_event e {};
+            e.type = type;
+            e.code = code;
+            e.value = val;
+            return e;
+        };
+        TouchTapStabilizer stab;
+        std::vector<struct input_event> out;
+        // 6a. Stationary tap at (240, 240) with 3 micro-jitter frames (1..5px & width-only) -> ONLY DOWN + UP emitted!
+        stab.processEvent(mkEv(EV_ABS, ABS_MT_SLOT, 0), &out);
+        stab.processEvent(mkEv(EV_ABS, ABS_MT_TRACKING_ID, 10), &out);
+        stab.processEvent(mkEv(EV_ABS, ABS_MT_POSITION_X, 240), &out);
+        stab.processEvent(mkEv(EV_ABS, ABS_MT_POSITION_Y, 240), &out);
+        stab.processEvent(mkEv(EV_KEY, BTN_TOUCH, 1), &out);
+        if (!stab.processEvent(mkEv(EV_SYN, SYN_REPORT, 0), &out) || !stab.tapLatched()) {
+            std::fprintf(stderr, "[FAIL] TouchTapStabilizer did not emit/latch DOWN\n");
+            return 1;
+        }
+        const size_t afterDown = out.size();
+        // Jitter #1: width-only change (dd:0,0)
+        stab.processEvent(mkEv(EV_ABS, ABS_MT_WIDTH_MAJOR, 18), &out);
+        if (stab.processEvent(mkEv(EV_SYN, SYN_REPORT, 0), &out) || out.size() != afterDown) {
+            std::fprintf(stderr, "[FAIL] TouchTapStabilizer failed to suppress width-only jitter\n");
+            return 1;
+        }
+        // Jitter #2: (-3, +5) px within 8px deadzone
+        stab.processEvent(mkEv(EV_ABS, ABS_MT_POSITION_X, 237), &out);
+        stab.processEvent(mkEv(EV_ABS, ABS_MT_POSITION_Y, 245), &out);
+        if (stab.processEvent(mkEv(EV_SYN, SYN_REPORT, 0), &out) || out.size() != afterDown) {
+            std::fprintf(stderr, "[FAIL] TouchTapStabilizer failed to suppress 5px tap jitter\n");
+            return 1;
+        }
+        // Finger UP -> emitted immediately & unlatches
+        stab.processEvent(mkEv(EV_ABS, ABS_MT_TRACKING_ID, -1), &out);
+        stab.processEvent(mkEv(EV_KEY, BTN_TOUCH, 0), &out);
+        if (!stab.processEvent(mkEv(EV_SYN, SYN_REPORT, 0), &out) || stab.tapLatched() ||
+            stab.suppressedFrames() != 2u) {
+            std::fprintf(stderr, "[FAIL] TouchTapStabilizer UP handling mismatch (suppressed=%llu)\n",
+                         static_cast<unsigned long long>(stab.suppressedFrames()));
+            return 1;
+        }
+
+        // 6b. Drag >8px breaks latch immediately and passes subsequent frames verbatim
+        out.clear();
+        stab.processEvent(mkEv(EV_ABS, ABS_MT_TRACKING_ID, 11), &out);
+        stab.processEvent(mkEv(EV_ABS, ABS_MT_POSITION_X, 100), &out);
+        stab.processEvent(mkEv(EV_ABS, ABS_MT_POSITION_Y, 200), &out);
+        stab.processEvent(mkEv(EV_KEY, BTN_TOUCH, 1), &out);
+        stab.processEvent(mkEv(EV_SYN, SYN_REPORT, 0), &out);
+        // Move Y by +4 (suppressed), then X by +12 (exceeds 8px -> breaks latch & injects synced Y=204!)
+        stab.processEvent(mkEv(EV_ABS, ABS_MT_POSITION_Y, 204), &out);
+        stab.processEvent(mkEv(EV_SYN, SYN_REPORT, 0), &out);
+        const size_t beforeDrag = out.size();
+        stab.processEvent(mkEv(EV_ABS, ABS_MT_POSITION_X, 112), &out);
+        if (!stab.processEvent(mkEv(EV_SYN, SYN_REPORT, 0), &out) || stab.tapLatched()) {
+            std::fprintf(stderr, "[FAIL] TouchTapStabilizer failed to break latch on 12px drag\n");
+            return 1;
+        }
+        bool sawSyncedY = false;
+        for (size_t i = beforeDrag; i < out.size(); ++i) {
+            if (out[i].type == EV_ABS && out[i].code == ABS_MT_POSITION_Y && out[i].value == 204) {
+                sawSyncedY = true;
+            }
+        }
+        if (!sawSyncedY) {
+            std::fprintf(stderr, "[FAIL] TouchTapStabilizer did not sync Y=204 on latch-break frame\n");
+            return 1;
+        }
+
+        // 6c. Palm-cover (>=80 WIDTH_MAJOR) bypasses latch immediately (palm-to-sleep intact)
+        stab.reset();
+        out.clear();
+        stab.processEvent(mkEv(EV_ABS, ABS_MT_TRACKING_ID, 12), &out);
+        stab.processEvent(mkEv(EV_ABS, ABS_MT_POSITION_X, 240), &out);
+        stab.processEvent(mkEv(EV_ABS, ABS_MT_POSITION_Y, 240), &out);
+        stab.processEvent(mkEv(EV_KEY, BTN_TOUCH, 1), &out);
+        stab.processEvent(mkEv(EV_SYN, SYN_REPORT, 0), &out);
+        stab.processEvent(mkEv(EV_ABS, ABS_MT_WIDTH_MAJOR, 120), &out);
+        if (!stab.processEvent(mkEv(EV_SYN, SYN_REPORT, 0), &out) || stab.tapLatched()) {
+            std::fprintf(stderr, "[FAIL] TouchTapStabilizer blocked palm-cover frame\n");
+            return 1;
+        }
+    }
+
+    std::printf("[PASS] gw_bezel_daemon v2.1 self-test: OPPO-512x rotary(104..560), uniform 1:1 detent & <=64 slice pacing, "
+                "gentle velocity(1.0x..1.35x), CS40L26 haptics, TouchTapStabilizer(8px deadzone/drag/palm), UDP IPC OK\n");
     return 0;
 }
 
@@ -1367,6 +1734,11 @@ int main(int argc, char** argv) {
 
     int bezelFd = -1;
     int touchScrFd = -1;
+    int touchMirrorFd = -1;
+    bool touchGrabbed = false;
+    TouchTapStabilizer tapStabilizer;
+    std::vector<struct input_event> mirrorOut;
+    mirrorOut.reserve(32);
     int pendingWheel = 0;
     int pendingAngle = -1;
     bool droppedFrame = false;
@@ -1375,6 +1747,18 @@ int main(int argc, char** argv) {
     int physY = -1;
     bool physCancel = false;
     int64_t lastProbeMs = 0;
+
+    auto closeTouchscreen = [&]() {
+        if (touchScrFd >= 0) {
+            if (touchGrabbed) (void)ioctl(touchScrFd, EVIOCGRAB, 0);
+            close(touchScrFd);
+            touchScrFd = -1;
+        }
+        touchGrabbed = false;
+        destroyUinputDevice(&touchMirrorFd, "sec_touchscreen_mirror");
+        tapStabilizer.reset();
+        physDown = false;
+    };
 
     while (gRunning.load(std::memory_order_acquire)) {
         const int64_t nowMs = monotonicMs();
@@ -1397,7 +1781,8 @@ int main(int argc, char** argv) {
                 }
             }
             if (touchScrFd < 0) {
-                touchScrFd = findAndOpenTouchscreenDevice();
+                touchScrFd = findAndOpenTouchscreenDevice(&touchMirrorFd, &touchGrabbed);
+                tapStabilizer.reset();
             }
         }
 
@@ -1428,7 +1813,7 @@ int main(int argc, char** argv) {
         // Zero idle CPU wakeups: block indefinitely (-1) whenever bezel is open and idle!
         // Only wake every 8ms (125Hz) while draining smooth scroll slices or waiting for touch release.
         int timeoutMs = -1;
-        if (bezelFd < 0) {
+        if (bezelFd < 0 || touchScrFd < 0) {
             timeoutMs = 1000;
         } else if (ctrl.needsFastTick()) {
             timeoutMs = static_cast<int>(kPacerIntervalMs);
@@ -1448,9 +1833,7 @@ int main(int argc, char** argv) {
 
         if (touchScrIdx >= 0) {
             if (pfds[touchScrIdx].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-                close(touchScrFd);
-                touchScrFd = -1;
-                physDown = false;
+                closeTouchscreen();
             } else if (pfds[touchScrIdx].revents & POLLIN) {
                 struct input_event tevs[64];
                 for (;;) {
@@ -1458,15 +1841,24 @@ int main(int argc, char** argv) {
                     if (r < 0 && errno == EINTR) continue;
                     if (r <= 0) {
                         if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
-                            close(touchScrFd);
-                            touchScrFd = -1;
-                            physDown = false;
+                            closeTouchscreen();
                         }
                         break;
                     }
                     const size_t cnt = static_cast<size_t>(r) / sizeof(struct input_event);
                     for (size_t i = 0; i < cnt; ++i) {
                         const auto& ev = tevs[i];
+                        if (touchGrabbed && touchMirrorFd >= 0) {
+                            mirrorOut.clear();
+                            if (tapStabilizer.processEvent(ev, &mirrorOut) && !mirrorOut.empty()) {
+                                for (auto& me : mirrorOut) {
+                                    me.time.tv_sec = 0;
+                                    me.time.tv_usec = 0;
+                                }
+                                (void)write(touchMirrorFd, mirrorOut.data(),
+                                            mirrorOut.size() * sizeof(struct input_event));
+                            }
+                        }
                         if (ev.type == EV_ABS) {
                             if (ev.code == ABS_MT_POSITION_X || ev.code == ABS_X) physX = ev.value;
                             else if (ev.code == ABS_MT_POSITION_Y || ev.code == ABS_Y) physY = ev.value;
@@ -1573,7 +1965,7 @@ int main(int argc, char** argv) {
                                                          ctrl.config().mode,
                                                          touchFd, rotaryFd);
                 // A successful settings mutation may release/reacquire the existing
-                // detent node only. Never open/grab the physical touchscreen.
+                // detent node only; touch tap-jitter mirror stays independent.
                 if (reply.rfind("OK ", 0) == 0 && command.rfind("GET", 0) != 0 &&
                     bezelFd >= 0 && desiredGrab != ctrl.grabbed()) {
                     pendingWheel = 0;
@@ -1602,7 +1994,7 @@ int main(int argc, char** argv) {
     }
 
     hapticClient.stop();
-    if (touchScrFd >= 0) close(touchScrFd);
+    closeTouchscreen();
     if (bezelFd >= 0) {
         ioctl(bezelFd, EVIOCGRAB, 0);
         close(bezelFd);

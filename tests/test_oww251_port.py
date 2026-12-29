@@ -1485,13 +1485,13 @@ def test_a319_v031_config_and_bundle():
         assert sk["persist.sys.oaf.support"] == "true"
         assert sk["ro.gw_port.donor"] == "oppo-watch-x2-cn-oww251-11-a.319"
         assert sk["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
-        assert sk["ro.gw_port.patch"] == "v0.4.1"
+        assert sk["ro.gw_port.patch"] == "v0.4.2"
 
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
     assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
     assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
 
-    # Retain all v0.2.25..v0.4.1 files/dirs
+    # Retain all v0.2.25..v0.4.2 files/dirs
     added_dirs = {d["path"] for d in sys_part["add_dirs"]}
     for req_dir in ("second_stage_resources", "system/etc/bakasu", "system/etc/tools"):
         assert req_dir in added_dirs
@@ -1507,6 +1507,7 @@ def test_a319_v031_config_and_bundle():
         "system/etc/permissions/android.hardware.wifi.direct.xml",
         "system/etc/permissions/android.hardware.nfc.xml",
         "system/lib/libnfc_nci_jni.so",
+        "system/apex/com.android.media.swcodec/lib/libcodec2_soft_avcdec.so",
         "system/bin/gw_seed_reserve.sh",
         "system/etc/bakasu/BakaSU-Wear.apk",
         "system/etc/bakasu/ksud",
@@ -1540,8 +1541,8 @@ def test_a319_v031_config_and_bundle():
     assert "preadapt_config_a319.json" in bundle_a319
     assert "gw_oww251_port_a319.rc" in bundle_a319
     assert "DONOR=oppo-watch-x2-cn-oww251-11-a.319" in bundle_a319
-    assert "VERSION=oww251-a319-stage2-v0.4.1" in bundle_a319
-    assert "LOGRECORDER" in bundle_a319 or "RFCOMM_SYNC" in bundle_a319
+    assert "VERSION=oww251-a319-stage2-v0.4.2" in bundle_a319
+    assert "V042_VERIFIED" in bundle_a319
     assert "--watch-back-apk" in bundle_a319
     assert "--watch-bezel-apk" in bundle_a319
     assert "--watch-logrec-apk" in bundle_a319
@@ -1553,7 +1554,8 @@ def test_a319_v031_config_and_bundle():
     assert "44eb58584727b27161c502b9ced19166121877225ef3e8718904271ffa271058" in bundle_a319
     assert (PORT_DIR / "install.sh").is_file()
     install_txt = (PORT_DIR / "install.sh").read_text(encoding="utf-8")
-    assert "/sdcard/oww251_a319_stage2_v0.4.1" in install_txt
+    assert "/sdcard/oww251_a319_stage2_v0.4.2" in install_txt
+    assert install_txt.index("oww251_a319_stage2_v0.4.2") < install_txt.index("oww251_a319_stage2_v0.4.1")
     assert install_txt.index("oww251_a319_stage2_v0.4.1") < install_txt.index("oww251_a319_stage2_v0.4.0")
     assert install_txt.index("oww251_a319_stage2_v0.4.0") < install_txt.index("oww251_a319_stage2_v0.3.9")
     assert install_txt.index("oww251_a319_stage2_v0.3.9") < install_txt.index("oww251_a319_stage2_v0.3.8")
@@ -2073,7 +2075,8 @@ def test_a319_v041_all_8_fixes_and_safety_invariants() -> None:
         "leadOnEstablished",
         "notifyDccEcgLeadState",
         "0.000266142",
-        "65000.0",
+        "0.21457672119",
+        "kOppoEcgCountsPerMv",
     ):
         assert sym in sens_cpp, f"Missing {sym} in sensors21_bridge_service.cpp"
     assert 'open("/sys/class/sensors/ecg_sensor/leadoff"' not in sens_cpp
@@ -2163,7 +2166,7 @@ def test_a319_v041_all_8_fixes_and_safety_invariants() -> None:
         assert "ro.vendor.extension_library" in pp["remove_keys"]
         assert pp["set_keys"]["ro.lmk.use_psi"] == "true"
         assert pp["set_keys"]["ro.lmk.use_minfree_levels"] == "false"
-        assert pp["set_keys"]["ro.gw_port.patch"] == "v0.4.1"
+        assert pp["set_keys"]["ro.gw_port.patch"] == "v0.4.2"
 
     se_py = SELINUX_SCRIPT.read_text(encoding="utf-8")
     assert "(allow system_server hal_power_service (service_manager (find)))" in se_py
@@ -2229,7 +2232,10 @@ struct Event {{
 static constexpr int32_t kVirtualOppoEcgHandle = 0x5001;
 static constexpr int32_t kOppoEcgSensorType = 69812;
 static constexpr double kSamsungEcgMvPerLsb = 0.000266142;
-static constexpr double kOppoEcgCountsPerMv = 65000.0;
+static constexpr double kOppoEcgUvPerLsb = 0.21457672119 * 1.05;
+static constexpr double kOppoEcgCountsPerMv = 1000.0 / kOppoEcgUvPerLsb;
+static constexpr int64_t kEcgStartupRailRawThreshold = 950000LL;
+static constexpr uint32_t kEcgMaxStartupGuardPackets = 10u;
 
 static inline int32_t readLeInt32(const uint8_t* p) {{
     uint32_t v = static_cast<uint32_t>(p[0]) |
@@ -2294,8 +2300,9 @@ int main() {{
     assert(evs[1].u.data[0] == 1.0f && evs[1].u.data[1] == 1.0f && evs[1].u.data[2] == 2.0f);
     assert(evs[2].u.data[0] == 1.0f && evs[2].u.data[1] == 1.0f && evs[2].u.data[2] == 2.0f);
     assert(st.carryValid);
-    // Verify pair-averaged 500->250Hz amplitude: avg(100, 200)=150 LSB -> 150 * 0.000266142 * 65000 = 2594.88 -> 2595
-    assert(std::fabs(evs[1].u.data[3] - 2595.0f) <= 1.0f);
+    // Verify pair-averaged 500->250Hz amplitude at true libecgprocess.so scale (4438.417 counts/mV):
+    // avg(100, 200)=150 LSB -> 150 * 0.000266142 * 4438.417 = 177.19 -> 177
+    assert(std::fabs(evs[1].u.data[3] - 177.0f) <= 1.0f);
 
     // Second packet consumes carry + 5 samples = 6 samples -> 3 uniform size=2 batches, NO duplicate handshake
     evs.clear();
@@ -2701,6 +2708,319 @@ int main(void) {{
     assert r_cc.returncode == 0, f"BT OAF host test compile failed:\n{r_cc.stderr}"
     r_run = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
     assert "BT_OAF_HOST_TEST_PASS" in r_run.stdout
+
+
+def test_a319_v042_all_fixes_and_host_units(tmp_path: Path) -> None:
+    """Verify all 8 v0.4.2 fixes via static invariants, synthetic ELF patcher test, and real host C++17 execution."""
+    import shutil
+    import subprocess
+    import sys
+
+    gxx = shutil.which("g++")
+    assert gxx is not None, "g++ is required for v0.4.2 host unit tests"
+
+    # 1. HeyRelax + HeyOxygen Codec2 AVC output.delay 8 -> 16 surgical 1-byte patcher
+    patcher = PORT_DIR / "shims" / "patch_swcodec_avc_delay.py"
+    assert patcher.is_file()
+    synth_elf = tmp_path / "libcodec2_soft_avcdec.so"
+    raw = bytearray(b"\x7fELF" + b"\x00" * 0x20000)
+    raw[0x1F58A : 0x1F592] = bytes.fromhex("1020c4f8089035f0")
+    synth_elf.write_bytes(raw)
+
+    patched_elf = tmp_path / "libcodec2_soft_avcdec_patched.so"
+    r1 = subprocess.run(
+        [sys.executable, str(patcher), str(synth_elf), str(patched_elf)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Patched" in r1.stdout
+    pbytes = patched_elf.read_bytes()
+    assert len(pbytes) == len(raw)
+    diffs = [i for i in range(len(raw)) if raw[i] != pbytes[i]]
+    assert diffs == [0x1F58F], f"Expected single-byte patch at 0x1f58f, got {[hex(d) for d in diffs]}"
+    assert pbytes[0x1F58A : 0x1F592] == bytes.fromhex("1020c4f8080035f0")
+
+    # Idempotency check
+    r2 = subprocess.run(
+        [sys.executable, str(patcher), str(patched_elf), str(patched_elf)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "already patched" in r2.stdout
+
+    # Unexpected bytes must fail closed
+    bad_elf = tmp_path / "bad_avcdec.so"
+    bad_raw = bytearray(raw)
+    bad_raw[0x1F58A : 0x1F592] = bytes.fromhex("0000000000000000")
+    bad_elf.write_bytes(bad_raw)
+    r_bad = subprocess.run(
+        [sys.executable, str(patcher), str(bad_elf), str(tmp_path / "bad_out.so")],
+        capture_output=True,
+        text=True,
+    )
+    assert r_bad.returncode != 0
+
+    bridges_sh = (PORT_DIR / "build_bridges.sh").read_text(encoding="utf-8")
+    assert "patch_swcodec_avc_delay.py" in bridges_sh
+    assert "libcodec2_soft_avcdec.so" in bridges_sh
+
+    # 2. Static invariants across sensors21_bridge_service, dccservice_stub, gw_bezel_daemon
+    sens_txt = (BRIDGES_DIR / "sensors_bridge" / "sensors21_bridge_service.cpp").read_text(encoding="utf-8")
+    for sym in (
+        "kOppoEcgUvPerLsb",
+        "0.21457672119",
+        "kEcgStartupRailRawThreshold",
+        "kEcgMaxStartupGuardPackets",
+        "kVirtualOppoOrientationHandle",
+        "makeVirtualOppoOrientationSensorInfo",
+        "computeAndroidOrientationDegFromMatrix",
+        "computeAndroidOrientationDegFromQuaternion",
+        "computeAndroidOrientationDegFromAccelMag",
+        "headingAccuracyRadToSensorStatus",
+        "SensorType::ORIENTATION",
+        "mLatestMagStatus",
+    ):
+        assert sym in sens_txt, f"Missing {sym} in sensors21_bridge_service.cpp"
+
+    dcc_txt = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
+    for sym in (
+        "r.dataType != 0u && r.dataType != 1u",
+        "kStressManualCfg",
+        "kMcuMsgSportSensorData",
+        "kMcuMsgSportPreAction",
+        "kMcuMsgSportsTypeDataCtrl",
+        "kMcuMsgSportSettingsReq",
+        "kMcuMsgSwitchToMcuReq",
+        "kMcuMsgSportBeginReq",
+        "kMcuMsgSportControlReq",
+        "kMcuMsgSportStopReq",
+        "kMcuMsgSportCoachDataReq",
+        "kMcuMsgSportCourseListReq",
+        "kMcuMsgSportFatMaxReq",
+        "kDefaultHealthStatePath",
+        "/data/system/oww251_health_state.dat",
+        "enableHealthPersistence",
+        "saveHealthStateLocked",
+        "loadHealthStateLocked",
+        "mStepDayOffset",
+        "clockUnsynced",
+        "fsync(fd)",
+        "fnv1a32",
+    ):
+        assert sym in dcc_txt, f"Missing {sym} in dccservice_stub.cpp"
+    # Verify premature 1548 status=1 motion reminder was removed from SpO2 start handler
+    spo2_req_idx = dcc_txt.index("case kMcuMsgSpo2MeasureReq:")
+    spo2_req_end = dcc_txt.index("return true;", spo2_req_idx)
+    spo2_req_blk = dcc_txt[spo2_req_idx:spo2_req_end]
+    assert "encodeSpo2MeasureRespProto(" not in spo2_req_blk, (
+        "SpO2 START must NOT emit premature 1548 status=1 (causes HeyOxygen text overlap)"
+    )
+    assert "kMcuMsgOwStatusResp" in spo2_req_blk
+
+    bezel_txt = (BRIDGES_DIR / "bezel_daemon" / "gw_bezel_daemon.cpp").read_text(encoding="utf-8")
+    for sym in (
+        "TouchTapStabilizer",
+        "createUinputTouchMirror",
+        "std::max<int64_t>(-800, std::min<int64_t>(800,",
+        "kMaxRotarySliceCounts = 64",
+        "BUS_VIRTUAL",
+    ):
+        assert sym in bezel_txt, f"Missing {sym} in gw_bezel_daemon.cpp"
+
+    # 3. Host C++17 unit tests for REAL sensors21 (ECG true gain + rail guard + Compass math)
+    #    and REAL dccservice_stub (SpO2 data_type=0/1 + accuracy=0/1 + protobuf pbFindBytesField)
+    orient_start = sens_txt.index("static void computeAndroidOrientationDegFromMatrix(")
+    orient_end = sens_txt.index("static V1_0::SensorStatus headingAccuracyRadToSensorStatus(", orient_start)
+    orient_src = sens_txt[orient_start:orient_end]
+
+    ecg_start = sens_txt.index("struct SamsungEcgStreamState {")
+    ecg_end = sens_txt.index("static void translateSamsungEcgPacketToOppo(", ecg_start)
+    ecg_decode_src = sens_txt[ecg_start:ecg_end]
+    tr_end = sens_txt.index("\nstatic ", ecg_end + 40)
+    ecg_translate_src = sens_txt[ecg_end:tr_end]
+
+    pb_start = dcc_txt.index("void pbAppendVarint(")
+    pb_end = dcc_txt.index("// ============================================================================\n// Verified OPPO SensorHub Protobuf Builders", pb_start)
+    pb_src = dcc_txt[pb_start:pb_end]
+
+    spo2_start = dcc_txt.index("struct ParsedSamsungSpo2 {")
+    spo2_end = dcc_txt.index("struct ParsedSamsungHrv {", spo2_start)
+    spo2_src = dcc_txt[spo2_start:spo2_end]
+
+    v042_harness = tmp_path / "v042_units.cpp"
+    v042_harness.write_text(
+        f"""
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+namespace V2_1 {{
+enum class SensorType : int32_t {{}};
+struct EventPayload {{ float data[16]; }};
+struct Event {{
+    int64_t timestamp = 0;
+    int32_t sensorHandle = 0;
+    SensorType sensorType{{}};
+    EventPayload u{{}};
+}};
+}}
+
+static constexpr int32_t kVirtualOppoEcgHandle = 0x5001;
+static constexpr int32_t kOppoEcgSensorType = 69812;
+static constexpr double kSamsungEcgMvPerLsb = 0.000266142;
+static constexpr double kOppoEcgUvPerLsb = 0.21457672119 * 1.05;
+static constexpr double kOppoEcgCountsPerMv = 1000.0 / kOppoEcgUvPerLsb;
+static constexpr int64_t kEcgStartupRailRawThreshold = 950000LL;
+static constexpr uint32_t kEcgMaxStartupGuardPackets = 10u;
+
+static inline int32_t readLeInt32(const uint8_t* p) {{
+    uint32_t v = static_cast<uint32_t>(p[0]) |
+                 (static_cast<uint32_t>(p[1]) << 8) |
+                 (static_cast<uint32_t>(p[2]) << 16) |
+                 (static_cast<uint32_t>(p[3]) << 24);
+    int32_t s = 0;
+    std::memcpy(&s, &v, sizeof(s));
+    return s;
+}}
+static inline void writeRawU32AsFloat(float* dst, uint32_t bits) {{
+    std::memcpy(dst, &bits, sizeof(bits));
+}}
+static void writeLe32(uint8_t* p, int32_t v) {{
+    uint32_t u = 0;
+    std::memcpy(&u, &v, sizeof(u));
+    p[0] = static_cast<uint8_t>(u & 0xFFu);
+    p[1] = static_cast<uint8_t>((u >> 8) & 0xFFu);
+    p[2] = static_cast<uint8_t>((u >> 16) & 0xFFu);
+    p[3] = static_cast<uint8_t>((u >> 24) & 0xFFu);
+}}
+
+{orient_src}
+{ecg_decode_src}
+{ecg_translate_src}
+{pb_src}
+{spo2_src}
+
+int main() {{
+    // 1. ECG startup AFE4510S rail-saturation guard + true libecgprocess.so gain (4438.42 counts/mV) + +200mV DC non-clipping
+    SamsungEcgStreamState st;
+    uint8_t satPkt[128] = {{}};
+    satPkt[58] = 0;
+    satPkt[61] = 1;
+    for (int i = 0; i < 10; ++i) writeLe32(satPkt + 16 + i * 4, 1012074);
+    std::vector<V2_1::Event> evs;
+    translateSamsungEcgPacketToOppo(satPkt, 1000000000LL, &st, &evs);
+    assert(evs.empty() && !st.leadOnEstablished && st.startupGuardPackets == 1u);
+
+    uint8_t okPkt[128] = {{}};
+    okPkt[58] = 0;
+    okPkt[61] = 1;
+    writeLe32(okPkt + 116, 0);
+    // +1.0 mV (3757 LSB), -1.0 mV (-3757 LSB), +200 mV DC (751478 LSB -> 887,683 counts, NOT clipped!)
+    writeLe32(okPkt + 16, 3757);
+    writeLe32(okPkt + 20, 3757);
+    writeLe32(okPkt + 24, -3757);
+    writeLe32(okPkt + 28, -3757);
+    writeLe32(okPkt + 32, 751478);
+    writeLe32(okPkt + 36, 751478);
+    translateSamsungEcgPacketToOppo(okPkt, 1020000000LL, &st, &evs);
+    assert(evs.size() == 3u && st.leadOnEstablished);
+    assert(evs[0].u.data[2] == 0.0f);
+    assert(std::fabs(evs[1].u.data[3] - 4438.0f) <= 5.0f);
+    assert(std::fabs(evs[1].u.data[4] - (-4438.0f)) <= 5.0f);
+    assert(std::fabs(evs[2].u.data[3] - 887683.0f) <= 50.0f);
+
+    // 2. Virtual ORIENTATION (Compass) quaternion & accel+mag math
+    float az = -1.0f, pitch = 0.0f, roll = 0.0f;
+    const float s45 = 0.70710678f;
+    assert(computeAndroidOrientationDegFromQuaternion(0.0f, 0.0f, 0.0f, 1.0f, true, &az, &pitch, &roll));
+    assert(std::fabs(az - 0.0f) < 0.5f && std::fabs(pitch) < 0.5f && std::fabs(roll) < 0.5f);
+    assert(computeAndroidOrientationDegFromQuaternion(0.0f, 0.0f, -s45, s45, true, &az, &pitch, &roll));
+    assert(std::fabs(az - 90.0f) < 0.5f);
+    assert(computeAndroidOrientationDegFromQuaternion(0.0f, 0.0f, 1.0f, 0.0f, true, &az, &pitch, &roll));
+    assert(std::fabs(az - 180.0f) < 0.5f);
+    assert(computeAndroidOrientationDegFromQuaternion(0.0f, 0.0f, s45, s45, true, &az, &pitch, &roll));
+    assert(std::fabs(az - 270.0f) < 0.5f);
+    assert(computeAndroidOrientationDegFromAccelMag(0.0f, 0.0f, 9.81f, 0.0f, 30.0f, -40.0f, &az, &pitch, &roll));
+    assert(std::fabs(az - 0.0f) < 0.5f);
+    assert(computeAndroidOrientationDegFromAccelMag(0.0f, 0.0f, 9.81f, -30.0f, 0.0f, -40.0f, &az, &pitch, &roll));
+    assert(std::fabs(az - 90.0f) < 0.5f);
+    assert(computeAndroidOrientationDegFromAccelMag(0.0f, 0.0f, 9.81f, 30.0f, 0.0f, -40.0f, &az, &pitch, &roll));
+    assert(std::fabs(az - 270.0f) < 0.5f);
+
+    // 3. SpO2 data_type == 0 & 1 acceptance + accuracy == 0 check + data_type == 2 MetaInfo ignore
+    uint8_t sp0[28] = {{}};
+    sp0[4] = 0; sp0[5] = 0; sp0[25] = 2; sp0[26] = 97; sp0[27] = 68;
+    ParsedSamsungSpo2 p0 = parseSamsungSpo2ManualPacket(sp0, sizeof(sp0));
+    assert(p0.isComplete && p0.spo2Pct == 97u && p0.hrBpm == 68u && p0.reliability == 2u);
+    sp0[5] = 1; // Accuracy.ERROR must NOT emit complete reading
+    ParsedSamsungSpo2 pErr = parseSamsungSpo2ManualPacket(sp0, sizeof(sp0));
+    assert(!pErr.isComplete);
+    uint8_t sp1[28] = {{}};
+    sp1[4] = 1; sp1[5] = 0; sp1[25] = 3; sp1[26] = 99; sp1[27] = 71;
+    ParsedSamsungSpo2 p1 = parseSamsungSpo2ManualPacket(sp1, sizeof(sp1));
+    assert(p1.isComplete && p1.spo2Pct == 99u && p1.reliability == 3u);
+
+    // 4. Protobuf pbAppendUInt64 + pbFindBytesField round-trip (used by Sports/AI Coach MCU handlers)
+    std::vector<uint8_t> inner, outer;
+    pbAppendUInt32(&inner, 2u, 1001u, true);
+    pbAppendUInt64(&outer, 9u, 9876543210ULL, true);
+    pbAppendBytes(&outer, 2u, inner);
+    uint64_t sid = 0u;
+    std::vector<uint8_t> extracted;
+    assert(pbFindVarintField(outer.data(), outer.size(), 9u, &sid) && sid == 9876543210ULL);
+    assert(pbFindBytesField(outer.data(), outer.size(), 2u, &extracted) && extracted == inner);
+
+    std::printf("V042_HOST_UNITS_PASS\\n");
+    return 0;
+}}
+""",
+        encoding="utf-8",
+    )
+    v042_exe = tmp_path / "v042_units"
+    r_cc = subprocess.run(
+        [gxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", str(v042_harness), "-o", str(v042_exe)],
+        capture_output=True,
+        text=True,
+    )
+    assert r_cc.returncode == 0, f"v0.4.2 host unit compile failed:\n{r_cc.stderr}"
+    r_run = subprocess.run([str(v042_exe)], capture_output=True, text=True, check=True)
+    assert "V042_HOST_UNITS_PASS" in r_run.stdout
+
+    # 4. Compile & execute FULL gw_bezel_daemon.cpp --self-test on host
+    log_inc = tmp_path / "bezel_inc" / "log"
+    log_inc.mkdir(parents=True, exist_ok=True)
+    (log_inc / "log.h").write_text(
+        "#pragma once\n#define ALOGI(...) ((void)0)\n#define ALOGW(...) ((void)0)\n#define ALOGE(...) ((void)0)\n",
+        encoding="utf-8",
+    )
+    bezel_exe = tmp_path / "gw_bezel_daemon_host"
+    r_bcc = subprocess.run(
+        [
+            gxx,
+            "-std=c++17",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            f"-I{tmp_path / 'bezel_inc'}",
+            str(BRIDGES_DIR / "bezel_daemon" / "gw_bezel_daemon.cpp"),
+            "-lpthread",
+            "-ldl",
+            "-o",
+            str(bezel_exe),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert r_bcc.returncode == 0, f"gw_bezel_daemon host compile failed:\n{r_bcc.stderr}"
+    r_brun = subprocess.run([str(bezel_exe), "--self-test"], capture_output=True, text=True, check=True)
+    assert "[PASS] gw_bezel_daemon v2.1 self-test:" in r_brun.stdout
+    assert "TouchTapStabilizer" in r_brun.stdout
+
 
 
 

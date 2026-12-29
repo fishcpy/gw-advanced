@@ -120,6 +120,7 @@ public:
 #include <ctime>
 #include <deque>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -178,6 +179,38 @@ static constexpr int32_t kMcuMsgAssessmentPwvReq = (6 << 8) | 17;    // 1553: As
 static constexpr int32_t kMcuMsgDailyStatsReq = (7 << 8) | 3;     // 1795: ActivityStatsFetcher
 static constexpr int32_t kMcuMsgDailyStatsResp = (7 << 8) | 4;    // 1796: Daily$DailyUiStats
 
+// Verified OWW251 A.319 HeySports & AI SportCoach MCU message IDs (class 8 + 341).
+static constexpr int32_t kMcuMsgSportSensorData = 341;            // Sports$SensorData {1:ts, 2:hr, 3:cal}
+static constexpr int32_t kMcuMsgSportPreAction = (8 << 8) | 55;   // 2103: Sports pre-start warmup
+static constexpr int32_t kMcuMsgSportTypeListReq = (8 << 8) | 57; // 2105 -> 2106
+static constexpr int32_t kMcuMsgSportTypeListResp = (8 << 8) | 58;
+static constexpr int32_t kMcuMsgSportTargetReq = (8 << 8) | 59;   // 2107 -> 2108
+static constexpr int32_t kMcuMsgSportTargetResp = (8 << 8) | 60;
+static constexpr int32_t kMcuMsgSportsTypeDataCtrl = (8 << 8) | 105; // 2153: Sports$SportsTypeDataControl
+static constexpr int32_t kMcuMsgSportsTypeDataRes = (8 << 8) | 106;  // 2154: Sports$SportsTypeDataRes
+static constexpr int32_t kMcuMsgSportSettingsReq = (8 << 8) | 111;   // 2159: Sports$SettingsActionData
+static constexpr int32_t kMcuMsgSportSettingsResp = (8 << 8) | 112;  // 2160: Sports$SettingsActionResData
+static constexpr int32_t kMcuMsgSportBeginReq = (8 << 8) | 131;      // 2179: Sports$SportBeginRequest
+static constexpr int32_t kMcuMsgSportControlReq = (8 << 8) | 133;    // 2181: Sports$SportControl (pause/resume)
+static constexpr int32_t kMcuMsgStartSportResp = (8 << 8) | 134;     // 2182: Sports$StartSportResponse (LU1/m0)
+static constexpr int32_t kMcuMsgSportStopReq = (8 << 8) | 141;       // 2189: Sports$SportStopRequest
+static constexpr int32_t kMcuMsgSportStopResp = (8 << 8) | 142;      // 2190: Sports$SportStopResponse
+static constexpr int32_t kMcuMsgSwitchToMcuReq = (8 << 8) | 171;     // 2219: Sports$SwitchToMcu
+static constexpr int32_t kMcuMsgSwitchToMcuResp = (8 << 8) | 172;    // 2220: Sports$SwitchToMcuResponse
+static constexpr int32_t kMcuMsgSportCoachDataReq = (8 << 8) | 187;  // 2235 -> 2236 SportCoach$CoachData
+static constexpr int32_t kMcuMsgSportCoachDataResp = (8 << 8) | 188;
+static constexpr int32_t kMcuMsgSportCoachDataSet = (8 << 8) | 189;  // 2237 -> 2236
+static constexpr int32_t kMcuMsgSportCoachStatusReq = (8 << 8) | 191;// 2239 -> 2240
+static constexpr int32_t kMcuMsgSportCoachStatusResp = (8 << 8) | 192;
+static constexpr int32_t kMcuMsgSportCoachPlanReq = (8 << 8) | 197;  // 2245 -> 2246
+static constexpr int32_t kMcuMsgSportCoachPlanResp = (8 << 8) | 198;
+static constexpr int32_t kMcuMsgSportWeeklyPlanReq = (8 << 8) | 199; // 2247 -> 2248 SportCoach$WeeklyPlan
+static constexpr int32_t kMcuMsgSportWeeklyPlanResp = (8 << 8) | 200;
+static constexpr int32_t kMcuMsgSportCourseListReq = (8 << 8) | 205; // 2253 -> 2254 Sports$CourseList
+static constexpr int32_t kMcuMsgSportCourseListResp = (8 << 8) | 206;
+static constexpr int32_t kMcuMsgSportFatMaxReq = (8 << 8) | 213;     // 2261 -> 2262 Sports$FatMaxDataResponse
+static constexpr int32_t kMcuMsgSportFatMaxResp = (8 << 8) | 214;
+
 static constexpr int32_t kMcuMsgHrStatsReq = (9 << 8) | 7;        // 2311: HeartRate$HrStatsDataReq
 static constexpr int32_t kMcuMsgHrStatsResp = (9 << 8) | 8;       // 2312: HeartRate$HrStatsDataRsp
 static constexpr int32_t kMcuMsgHrSwitchReq = (9 << 8) | 13;      // 2317: HeartRate$Switch {1:enable, 2:interval}
@@ -213,15 +246,17 @@ static constexpr int32_t kSemTypeSpo2Manual = 35;     // SPO2ManualSensor
 static constexpr int32_t kSemTypeHrVariability = 57;  // HRVariabilitySensor (lib_hrvariability)
 static constexpr int32_t kSemClientIdDcc = 0x4f57;    // Unique clientId for oww_dcc_stub
 static constexpr const char* kDisplayOffGuardPath = "/dev/.oww251_display_off";
+static constexpr const char* kDefaultHealthStatePath = "/data/system/oww251_health_state.dat";
 
 // Standard sensor timing/retention policy (strictly on-demand, zero idle drain).
 static constexpr int64_t kHrMeasureMaxDurationMs = 75000;   // Safety cap if HeyHeartRate dies without enable=0
 static constexpr int64_t kHrOpticalWarmupMs = 12000;        // Samsung BioActive PPG optical AGC cold-start lock window
 static constexpr int64_t kHrFreshOffbodyGraceMs = 5000;     // Grace window even after fresh post-start Offbody=0
 static constexpr int64_t kHrOneShotTimeoutMs = 15000;       // Brief on-demand HR read for stats/complications
+static constexpr int64_t kSportPreWarmMaxMs = 30000;        // Cap HR warmup on sport prep screen if user backs out
 static constexpr int64_t kSpo2MeasureMaxDurationMs = 45000; // Safety cap + honest timeout for SpO2 manual measure
-static constexpr int64_t kSpo2OpticalWarmupMs = 5000;       // Red/IR PPG AGC settle before surfacing LOWSQ warning
-static constexpr int64_t kSpo2ProgressMinIntervalMs = 1000; // Throttle 25Hz SPO2Manual WAIT/READY progress updates to 1 Hz
+static constexpr int64_t kSpo2OpticalWarmupMs = 5000;       // Red/IR PPG AGC settle before surfacing LOWSQ/MOTION warning
+static constexpr int64_t kSpo2ReminderMinIntervalMs = 2500; // Throttle genuine MOTION/LOWSQ reminders
 static constexpr int64_t kHrvMeasureMaxDurationMs = 65000;  // Safety cap for HRV/Stress & 60s checkup
 static constexpr int64_t kAssessmentLeadWatchMaxMs = 30000; // Capped 30s on-demand ECG leadoff watcher (also auto-cancels on screen-off)
 static constexpr int64_t kBaroSampleDurationMs = 15000;     // Keep barometer active 15s on Altitude app open
@@ -229,6 +264,7 @@ static constexpr int64_t kTempSampleDurationMs = 10000;     // Keep MLX90632 ski
 static constexpr int64_t kGestureDebounceMs = 1200;
 static constexpr int64_t kStepPushMinIntervalMs = 3000;
 static constexpr int64_t kBaroPushMinIntervalMs = 2000;
+static constexpr int64_t kHealthStateSaveMinIntervalMs = 15000;
 static constexpr size_t kMaxAltitudeHistory = 24;
 static constexpr float kSeaLevelHpa = 1013.25f;
 static constexpr float kWristSkinBaselineC = 33.5f;
@@ -259,6 +295,12 @@ void pbAppendTag(std::vector<uint8_t>* out, uint32_t fieldNum, uint32_t wireType
 }
 
 void pbAppendUInt32(std::vector<uint8_t>* out, uint32_t fieldNum, uint32_t v, bool emitZero = false) {
+    if (v == 0u && !emitZero) return;
+    pbAppendTag(out, fieldNum, 0u);
+    pbAppendVarint(out, v);
+}
+
+void pbAppendUInt64(std::vector<uint8_t>* out, uint32_t fieldNum, uint64_t v, bool emitZero = false) {
     if (v == 0u && !emitZero) return;
     pbAppendTag(out, fieldNum, 0u);
     pbAppendVarint(out, v);
@@ -324,6 +366,40 @@ bool pbFindVarintField(const uint8_t* data, size_t len, uint32_t targetField, ui
         } else if (wireType == 2u) {
             uint64_t subLen = 0;
             if (!pbReadVarint(data, len, &pos, &subLen) || subLen > (len - pos)) return false;
+            pos += static_cast<size_t>(subLen);
+        } else if (wireType == 5u) {
+            if (pos + 4u > len) return false;
+            pos += 4u;
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
+// Extracts the first length-delimited (bytes/string/submessage) field with number `targetField`.
+bool pbFindBytesField(const uint8_t* data, size_t len, uint32_t targetField, std::vector<uint8_t>* outBytes) {
+    size_t pos = 0;
+    while (pos < len) {
+        uint64_t tag = 0;
+        if (!pbReadVarint(data, len, &pos, &tag)) return false;
+        const uint32_t fieldNum = static_cast<uint32_t>(tag >> 3);
+        const uint32_t wireType = static_cast<uint32_t>(tag & 0x7u);
+        if (wireType == 0u) {
+            uint64_t dummy = 0;
+            if (!pbReadVarint(data, len, &pos, &dummy)) return false;
+        } else if (wireType == 1u) {
+            if (pos + 8u > len) return false;
+            pos += 8u;
+        } else if (wireType == 2u) {
+            uint64_t subLen = 0;
+            if (!pbReadVarint(data, len, &pos, &subLen) || subLen > (len - pos)) return false;
+            if (fieldNum == targetField) {
+                if (outBytes) {
+                    outBytes->assign(data + pos, data + pos + static_cast<size_t>(subLen));
+                }
+                return true;
+            }
             pos += static_cast<size_t>(subLen);
         } else if (wireType == 5u) {
             if (pos + 4u > len) return false;
@@ -639,10 +715,10 @@ struct ParsedSamsungSpo2 {
     int8_t accuracy = 0;
 };
 
-// Verified byte-for-byte from SM-L705F semsensorservice.jar SPO2ManualHandler.parseSPO2ManualNormalEvent
-// (0x090270..0x090678) + wear-sem-sensormanager-lib.jar SemSpo2ManualSensorParam$Flag (0x0307c8):
+// Verified byte-for-byte from SM-L705F semsensorservice.jar SPO2ManualHandler.parse / parseSPO2ManualNormalEvent
+// (0x0902c0..0x090678) + wear-sem-sensormanager-lib.jar SemSpo2ManualSensorParam$Flag (0x0307c8):
 //   28-byte packet from ISemSensorServices semType=35 (SPO2ManualSensor):
-//     data[4]:      event_type (1 = NormalEvent 28B, 2 = MetaInfo JSON version header -> ignore!)
+//     data[4]:      event_type (0 or 1 = NormalEvent 28B; 2 = MetaInfo JSON version header -> ignore!)
 //     data[5]:      int8_t accuracy (0 = Accuracy.NORMAL, !=0 = Accuracy.ERROR)
 //     data[6]:      uint8_t count
 //     data[8..11]:  int32_t LE ir_raw
@@ -664,8 +740,9 @@ ParsedSamsungSpo2 parseSamsungSpo2ManualPacket(const uint8_t* data, size_t len) 
     ParsedSamsungSpo2 r{};
     if (!data || len < 5u) return r;
     r.dataType = data[4];
-    // dataType == 2 is MetaInfo JSON version string; dataType == 0 is idle/header. Only 1 is NormalEvent.
-    if (r.dataType != 1u || len < 28u) {
+    // SPO2ManualHandler.parse routes BOTH data[4]==0 and data[4]==1 to parseSPO2ManualNormalEvent;
+    // data[4]==2 is MetaInfo JSON version string and must be ignored.
+    if ((r.dataType != 0u && r.dataType != 1u) || len < 28u) {
         return r;
     }
     r.accuracy = static_cast<int8_t>(data[5]);
@@ -1294,7 +1371,8 @@ public:
     }
 
     bool enable(int32_t semType, int32_t clientId, bool withConfig = false,
-                int32_t cfgArg0 = 0, int32_t cfgArg1 = 0) {
+                int32_t cfgArg0 = 0, int32_t cfgArg1 = 0,
+                const uint8_t* cfgBytes = nullptr, size_t cfgBytesLen = 0) {
         std::lock_guard<std::mutex> lk(mLock);
         if (!ensureConnectedLocked()) return false;
         AParcel* in = nullptr;
@@ -1312,7 +1390,9 @@ public:
             mFn.writeInt32(in, 0);
             mFn.writeInt32(in, cfgArg0);
             mFn.writeInt32(in, cfgArg1);
-            mFn.writeByteArray(in, nullptr, 0);
+            mFn.writeByteArray(in,
+                               (cfgBytes && cfgBytesLen > 0) ? reinterpret_cast<const int8_t*>(cfgBytes) : nullptr,
+                               static_cast<int32_t>(cfgBytesLen));
             const int32_t endPos = mFn.getDataPos(in);
             mFn.setDataPos(in, startPos);
             mFn.writeInt32(in, endPos - startPos);
@@ -1328,8 +1408,8 @@ public:
             if (status) mFn.statusDelete(status);
         }
         if (out) mFn.parcelDelete(out);
-        ALOGI("SemSensorClient: enable(client=0x%x type=%d cfg=%d) -> %s (st=%d)",
-              clientId, semType, withConfig ? 1 : 0, ok ? "OK" : "FAIL", st);
+        ALOGI("SemSensorClient: enable(client=0x%x type=%d cfg=%d cfgLen=%zu) -> %s (st=%d)",
+              clientId, semType, withConfig ? 1 : 0, cfgBytesLen, ok ? "OK" : "FAIL", st);
         return ok;
     }
 
@@ -1682,7 +1762,15 @@ public:
                             msgId == kMcuMsgHrStatsReq ||
                             msgId == kMcuMsgCombinedStatsReq ||
                             msgId == kMcuMsgAltitudeReq ||
-                            msgId == kMcuMsgTempStatsReq;
+                            msgId == kMcuMsgTempStatsReq ||
+                            msgId == kMcuMsgSportTypeListReq ||
+                            msgId == kMcuMsgSportTargetReq ||
+                            msgId == kMcuMsgSportCoachDataReq ||
+                            msgId == kMcuMsgSportCoachStatusReq ||
+                            msgId == kMcuMsgSportCoachPlanReq ||
+                            msgId == kMcuMsgSportWeeklyPlanReq ||
+                            msgId == kMcuMsgSportCourseListReq ||
+                            msgId == kMcuMsgSportFatMaxReq;
                         if (allowNullBytes) {
                             // Java callers may pass null byte[] for zero-arg queries -> Parcel.writeByteArray(null) writes -1.
                             payloadLen = 0;
@@ -2160,7 +2248,10 @@ public:
                 bool pushRealtime = false;
                 bool pushStats = false;
                 bool pushOnWristRecovery = false;
+                bool pushSportSensor = false;
+                bool shouldSave = false;
                 uint32_t rtHr = 0u, rtAcc = 0u, rtState = 3u;
+                uint32_t sportHr = 0u, sportCal = 0u;
                 std::vector<uint8_t> statsProto;
                 {
                     std::lock_guard<std::mutex> lk(mSensorLock);
@@ -2189,14 +2280,29 @@ public:
                             (mHrHistory.empty() || nowSec >= mHrHistory.back().tsSec + 60u)) {
                             if (mHrHistory.size() >= kMaxHealthHistory) mHrHistory.pop_front();
                             mHrHistory.push_back(HrHistoryItem{nowSec, ubpm, rtAcc});
+                            shouldSave = true;
                         }
                         if (mHrOneShotPending) {
                             mHrOneShotPending = false;
                             mSensorConfigDirty = true;
                             pushStats = true;
+                            shouldSave = true;
                             statsProto = encodeHrStatsProto(mLatestHrBpm, mLatestHrTs,
                                                             mMinHrBpm, mMinHrTs,
                                                             mMaxHrBpm, mMaxHrTs);
+                        }
+                        if (mSportActive && !mSportPaused &&
+                            (nowMs - mLastSportSensorPushMs >= 1000LL)) {
+                            const int64_t dtMs = (mLastSportSensorPushMs > 0)
+                                ? std::min<int64_t>(nowMs - mLastSportSensorPushMs, 10000LL)
+                                : 1000LL;
+                            mLastSportSensorPushMs = nowMs;
+                            // Estimate incremental active kcal from real HR above resting baseline (65 bpm)
+                            const double kcalPerMin = std::max(1.5, (static_cast<double>(ubpm) - 55.0) * 0.11);
+                            mSportCaloriesAccum += kcalPerMin * (static_cast<double>(dtMs) / 60000.0);
+                            sportHr = ubpm;
+                            sportCal = static_cast<uint32_t>(std::lround(mSportCaloriesAccum));
+                            pushSportSensor = true;
                         }
                     } else if (noContact) {
                         rtHr = 0u;
@@ -2220,6 +2326,9 @@ public:
                     if (mHrMeasureActive) {
                         pushRealtime = true;
                     }
+                    if (shouldSave && mHealthPersistenceEnabled) {
+                        saveHealthStateLocked(nowMs);
+                    }
                 }
                 if (pushOnWristRecovery) {
                     scheduleDynamicResponseAsync(kMcuMsgOwStatusReq, kMcuMsgOwStatusResp,
@@ -2228,6 +2337,14 @@ public:
                 if (pushRealtime) {
                     scheduleDynamicResponseAsync(kMcuMsgHrSwitchReq, kMcuMsgHrRealtimeResp,
                                                  encodeHeartRateRealtimeProto(rtHr, rtAcc, rtState), 0);
+                }
+                if (pushSportSensor) {
+                    std::vector<uint8_t> sp;
+                    pbAppendUInt64(&sp, 1u, static_cast<uint64_t>(nowSec) * 1000ULL, true); // timestamp_
+                    pbAppendUInt32(&sp, 2u, sportHr, true);                                 // heartRate_
+                    pbAppendUInt32(&sp, 3u, sportCal, true);                                // calories_
+                    scheduleDynamicResponseAsync(kMcuMsgSportBeginReq, kMcuMsgSportSensorData,
+                                                 std::move(sp), 0);
                 }
                 if (pushStats) {
                     wakeSensorLooper();
@@ -2312,14 +2429,37 @@ public:
                 std::vector<uint8_t> dailyProto;
                 {
                     std::lock_guard<std::mutex> lk(mSensorLock);
-                    if (!mHasStepBase || mStepBaseDay != today || totalSteps < mStepBaseCount) {
-                        mHasStepBase = true;
+                    bool dayRolledOver = false;
+                    const bool validRollover = (mStepBaseDay != 0 && mStepBaseDay != today &&
+                                                (today >= 2024000 || mStepBaseDay < 2024000));
+                    if (validRollover) {
+                        // Local midnight rollover: reset daily counters cleanly while preserving history rings.
                         mStepBaseDay = today;
+                        mStepDayOffset = 0u;
+                        mStepBaseCount = totalSteps;
+                        mHasStepBase = true;
+                        mDailySteps = 0u;
+                        mMinHrBpm = 0u;
+                        mMaxHrBpm = 0u;
+                        mMinSpo2Pct = 0u;
+                        mMaxSpo2Pct = 0u;
+                        dayRolledOver = true;
+                    } else if (!mHasStepBase) {
+                        // First CHUB sample after boot: preserve restored mStepDayOffset for the same day.
+                        if (today >= 2024000 || mStepBaseDay == 0) {
+                            mStepBaseDay = today;
+                        }
+                        mStepBaseCount = totalSteps;
+                        mHasStepBase = true;
+                    } else if (totalSteps < mStepBaseCount) {
+                        // CHUB counter reset mid-day without AP reboot: carry forward accumulated mDailySteps!
+                        mStepDayOffset = mDailySteps;
                         mStepBaseCount = totalSteps;
                     }
+                    const uint64_t sinceBase = (totalSteps >= mStepBaseCount) ? (totalSteps - mStepBaseCount) : 0u;
                     const uint32_t dailySteps = static_cast<uint32_t>(
-                        std::min<uint64_t>(totalSteps - mStepBaseCount, 999999ULL));
-                    if (dailySteps != mDailySteps) {
+                        std::min<uint64_t>(static_cast<uint64_t>(mStepDayOffset) + sinceBase, 999999ULL));
+                    if (dailySteps != mDailySteps || dayRolledOver) {
                         const uint32_t deltaSteps = (dailySteps > mDailySteps) ? (dailySteps - mDailySteps) : 0u;
                         mDailySteps = dailySteps;
                         if (deltaSteps > 0u && nowSec > 1000000000u) {
@@ -2331,7 +2471,13 @@ public:
                                 mStepHistory.push_back(StepHistoryItem{minBucket, deltaSteps});
                             }
                         }
-                        if (nowMs - mLastStepPushMs >= kStepPushMinIntervalMs) {
+                        if (mHealthPersistenceEnabled &&
+                            (dayRolledOver ||
+                             (mDailySteps >= mLastSavedSteps + 10u &&
+                              (mLastHealthSaveMs == 0 || (nowMs - mLastHealthSaveMs) >= kHealthStateSaveMinIntervalMs)))) {
+                            saveHealthStateLocked(nowMs);
+                        }
+                        if (dayRolledOver || nowMs - mLastStepPushMs >= kStepPushMinIntervalMs) {
                             mLastStepPushMs = nowMs;
                             shouldPush = true;
                             dailyProto = encodeDailyUiStatsProto(mDailySteps, mLatestLightLux);
@@ -2361,6 +2507,9 @@ public:
                         mSkinTempHistory.erase(mSkinTempHistory.begin());
                     }
                     mSkinTempHistory.push_back(deltaH);
+                    if (mHealthPersistenceEnabled) {
+                        saveHealthStateLocked(nowMs);
+                    }
                     if (mTempOneShotPending) {
                         mTempOneShotPending = false;
                         mSensorConfigDirty = true;
@@ -2428,19 +2577,21 @@ public:
             bool stopHardware = false;
             uint32_t emitSpo2 = 0u;
             uint32_t emitRel = 0u;
-            uint32_t emitStatus = 1u;
+            uint32_t emitStatus = 0u;
             {
                 std::lock_guard<std::mutex> lk(mSensorLock);
                 active = mSpo2MeasureActive;
                 if (mHasBaro) altM = mCurAlt.altitudeM;
                 if (!active) return;
 
-                // Exact A.319 HeyOxygen SpO2MeasureViewModel (Lo0/b$a;.a) status codes:
-                //   0 = COMPLETE (stops sensor + shows OxygenBean result)
-                //   1 = MEASURING (keeps red LED on during ~25-30s optical acquisition)
-                //   2 = OFF-WRIST / WEAR LOOSE warning (dismissed if status returns to 1)
-                //   3 = MOTION / KEEP STILL warning
+                // Exact A.319 HeyOxygen SpO2MeasureFragment.handleMeasureStatusChange + Lo0/b$a;.a codes:
+                //   0 = COMPLETE (stops sensor + displays OxygenBean.spo2)
+                //   1 = MOTION REMINDER (shows tvMeasuringTip random motion text WITHOUT hiding tvMeasureNoWearTip!)
+                //   2 = OFF-WRIST / WEAR LOOSE warning
+                //   3 = LOW SIGNAL / MOTION RETRY (u())
                 //   4 = TIMEOUT / FAILED (stops sensor + shows retry UI)
+                // Therefore during normal optical WAIT(0)/READY(1) acquisition, stay QUIET on 1548 so
+                // HeyOxygen never overlays motion-reminder text on top of its measuring UI!
                 if (p.isComplete && p.spo2Pct >= 70u && p.spo2Pct <= 100u) {
                     mLatestSpo2Pct = p.spo2Pct;
                     mLatestSpo2Ts = nowSec;
@@ -2472,6 +2623,9 @@ public:
                     emitSpo2 = p.spo2Pct;
                     emitRel = p.reliability;
                     emitStatus = 0u;
+                    if (mHealthPersistenceEnabled) {
+                        saveHealthStateLocked(nowMs);
+                    }
                 } else if (p.isTimeout) {
                     mSpo2MeasureActive = false;
                     mSpo2MeasureDeadlineMs = 0;
@@ -2480,35 +2634,31 @@ public:
                     emitResp = true;
                     emitStatus = 4u;
                 } else if (p.isMotionWarning) {
-                    if (nowMs - mLastSpo2ProgressMs >= 1500LL) {
+                    const bool inWarmup =
+                        (mSpo2MeasureStartMs > 0 && (nowMs - mSpo2MeasureStartMs) < kSpo2OpticalWarmupMs);
+                    if (!inWarmup && (nowMs - mLastSpo2ProgressMs) >= kSpo2ReminderMinIntervalMs) {
                         mLastSpo2ProgressMs = nowMs;
                         emitResp = true;
-                        emitStatus = 3u;
+                        emitStatus = 1u;  // True motion reminder ONLY when Samsung reports MOTION (-4)
                     }
                 } else if (p.isLowSignal) {
                     const bool inWarmup =
                         (mSpo2MeasureStartMs > 0 && (nowMs - mSpo2MeasureStartMs) < kSpo2OpticalWarmupMs);
-                    const int64_t minGap = inWarmup ? kSpo2ProgressMinIntervalMs : 1500LL;
-                    if (nowMs - mLastSpo2ProgressMs >= minGap) {
+                    if (!inWarmup && (nowMs - mLastSpo2ProgressMs) >= kSpo2ReminderMinIntervalMs) {
                         mLastSpo2ProgressMs = nowMs;
                         emitResp = true;
-                        emitStatus = inWarmup ? 1u : 2u;
-                    }
-                } else if (p.isMeasuring) {
-                    if (nowMs - mLastSpo2ProgressMs >= kSpo2ProgressMinIntervalMs) {
-                        mLastSpo2ProgressMs = nowMs;
-                        emitResp = true;
-                        emitStatus = 1u;
+                        emitStatus = 2u;  // Loose wear / low signal quality ONLY after AGC warmup
                     }
                 }
+                // p.isMeasuring (flag 0 WAIT / flag 1 READY): stay quiet on 1548 while LED acquires!
             }
             if (stopHardware) {
                 wakeSensorLooper();
             }
             if (emitResp) {
                 if (emitStatus == 0u) {
-                    ALOGI("SensorHubBridge: real SpO2 COMPLETE=%u%% (hr=%u, rel=%u, alt=%dm)",
-                          emitSpo2, p.hrBpm, emitRel, altM);
+                    ALOGI("SensorHubBridge: real SpO2 COMPLETE=%u%% (dataType=%u hr=%u rel=%u alt=%dm)",
+                          emitSpo2, p.dataType, p.hrBpm, emitRel, altM);
                 }
                 scheduleDynamicResponseAsync(kMcuMsgSpo2MeasureReq, kMcuMsgSpo2MeasureResp,
                                              encodeSpo2MeasureRespProto(altM, emitSpo2, emitRel, emitStatus), 0);
@@ -2546,6 +2696,9 @@ public:
                     mHrvHistory.push_back(HrvHistoryItem{nowSec, hrvMs, stress, level});
                 }
                 mHrvGotResult = true;
+                if (mHealthPersistenceEnabled) {
+                    saveHealthStateLocked(nowMs);
+                }
             }
             ALOGI("SensorHubBridge: real HRV sdnn=%u rmssd=%u pnn50=%u -> hrv=%ums stress=%u lvl=%u hr=%u",
                   p.sdnnMs, p.rmssdMs, p.pnn50Pct, hrvMs, stress, level, hrBpm);
@@ -2577,6 +2730,9 @@ public:
                     mHrvHistory.push_back(HrvHistoryItem{nowSec, hrvMs, score, level});
                 }
                 mHrvGotResult = true;
+                if (mHealthPersistenceEnabled) {
+                    saveHealthStateLocked(nowMs);
+                }
             }
             ALOGI("SensorHubBridge: real StressSensor score=%u lvl=%u (hrv=%ums hr=%u)",
                   score, level, hrvMs, hrBpm);
@@ -2756,11 +2912,9 @@ public:
                 (void)pbFindVarintField(payload.data(), payload.size(), 1u, &sw);
                 const bool start = (sw != 0u);
                 uint32_t onWrist = 1u;
-                int32_t altM = 0;
                 {
                     std::lock_guard<std::mutex> lk(mSensorLock);
                     onWrist = mOnWristState;
-                    if (mHasBaro) altM = mCurAlt.altitudeM;
                     mSpo2MeasureActive = start;
                     mSpo2MeasureDeadlineMs = start ? (nowMs + kSpo2MeasureMaxDurationMs) : 0;
                     if (start) {
@@ -2775,12 +2929,12 @@ public:
                 }
                 ALOGI("SensorHubBridge: SpO2 manual measure -> %s (onWrist=%u)", start ? "START" : "STOP", onWrist);
                 wakeSensorLooper();
-                if (start) {
-                    // Always enter MEASURING (status=1) immediately so HeyOxygen lights red LED and awaits
-                    // Samsung SPO2ManualSensor's real optical signal/off-wrist flags rather than stale mOnWristState.
-                    scheduleDynamicResponseAsync(msgId, kMcuMsgSpo2MeasureResp,
-                                                 encodeSpo2MeasureRespProto(altM, 0u, 0u, 1u /*MEASURING*/),
-                                                 kDefaultResponseDelayMs);
+                if (start && onWrist == 1u) {
+                    // Refresh on-wrist state (407=1) so HeyOxygen hides tvMeasureNoWearTip ("请佩戴手表").
+                    // NEVER emit 1548 status=1 here: in A.319 HeyOxygen SpO2MeasureFragment, status=1 is
+                    // MOTION REMINDER ("请保持静止") which overlays tvMeasuringTip on top of tvMeasureNoWearTip!
+                    scheduleDynamicResponseAsync(kMcuMsgOwStatusReq, kMcuMsgOwStatusResp,
+                                                 encodeSimpleStatusProto(1u), 0);
                 }
                 return true;
             }
@@ -3016,6 +3170,219 @@ public:
                     msgId, kMcuMsgCombinedStatsResp,
                     encodeCombinedStatsProto(dailyProto, hrProto, tempProto, stressProto, spo2Proto),
                     kDefaultResponseDelayMs);
+                return true;
+            }
+            // =========================================================================
+            // OWW251 A.319 HeySports & AI SportCoach MCU protocol handlers (class 8)
+            // =========================================================================
+            case kMcuMsgSportPreAction: {  // 2103: pre-warm real HR while user is on workout prep screen
+                uint64_t act = 0;
+                (void)pbFindVarintField(payload.data(), payload.size(), 1u, &act);
+                bool wake = false;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    if (act != 0u && mOnWristState == 1u) {
+                        mSportPreWarmDeadlineMs = nowMs + kSportPreWarmMaxMs;
+                        mSensorConfigDirty = true;
+                        wake = true;
+                    } else if (act == 0u) {
+                        mSportPreWarmDeadlineMs = 0;
+                        mSensorConfigDirty = true;
+                        wake = true;
+                    }
+                }
+                if (wake) wakeSensorLooper();
+                return true;
+            }
+            case kMcuMsgSportTypeListReq: {  // 2105 -> 2106
+                scheduleDynamicResponseAsync(msgId, kMcuMsgSportTypeListResp, {}, kDefaultResponseDelayMs);
+                return true;
+            }
+            case kMcuMsgSportTargetReq: {  // 2107 -> 2108
+                scheduleDynamicResponseAsync(msgId, kMcuMsgSportTargetResp, {}, kDefaultResponseDelayMs);
+                return true;
+            }
+            case kMcuMsgSportsTypeDataCtrl: {  // 2153 -> 2154: Sports$SportsTypeDataControl -> Sports$SportsTypeDataRes
+                std::vector<uint8_t> reqData;
+                (void)pbFindBytesField(payload.data(), payload.size(), 2u, &reqData);
+                std::vector<uint8_t> resp;
+                pbAppendUInt32(&resp, 1u, 1u /*PAGE_REQ_SUCCESS*/, true);
+                pbAppendBytes(&resp, 2u, reqData);
+                scheduleDynamicResponseAsync(msgId, kMcuMsgSportsTypeDataRes, std::move(resp), 10u);
+                return true;
+            }
+            case kMcuMsgSportSettingsReq: {  // 2159 -> 2160: Sports$SettingsActionData -> Sports$SettingsActionResData
+                uint64_t action = 0;
+                (void)pbFindVarintField(payload.data(), payload.size(), 1u, &action);
+                std::vector<uint8_t> settingsData;
+                (void)pbFindBytesField(payload.data(), payload.size(), 2u, &settingsData);
+                uint64_t sportType = 0;
+                if (!settingsData.empty()) {
+                    (void)pbFindVarintField(settingsData.data(), settingsData.size(), 2u, &sportType);
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    const uint32_t key = static_cast<uint32_t>(sportType);
+                    if (action == 2u /*MODIFY_SETTINGS*/ && !settingsData.empty()) {
+                        mSportSettingsCache[key] = settingsData;
+                    } else if (action == 1u /*GET_SETTINGS*/) {
+                        auto it = mSportSettingsCache.find(key);
+                        if (it != mSportSettingsCache.end() && !it->second.empty()) {
+                            settingsData = it->second;
+                        }
+                    }
+                }
+                std::vector<uint8_t> resp;
+                pbAppendUInt32(&resp, 1u, 1u /*SETTINGS_ACTION_SUCCESS*/, true);
+                pbAppendBytes(&resp, 2u, settingsData);
+                scheduleDynamicResponseAsync(msgId, kMcuMsgSportSettingsResp, std::move(resp), 10u);
+                return true;
+            }
+            case kMcuMsgSwitchToMcuReq: {  // 2219 -> 2220: Sports$SwitchToMcu -> Sports$SwitchToMcuResponse
+                uint64_t sessionId = 0;
+                (void)pbFindVarintField(payload.data(), payload.size(), 9u, &sessionId);
+                uint64_t sportType = 0;
+                (void)pbFindVarintField(payload.data(), payload.size(), 2u, &sportType);
+                if (sessionId == 0u) {
+                    sessionId = static_cast<uint64_t>(nowSec) * 1000ULL +
+                                static_cast<uint64_t>(mSportSessionSeq.fetch_add(1u, std::memory_order_relaxed) + 1u);
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    mSportSessionId = sessionId;
+                    mSportCurrentType = static_cast<uint32_t>(sportType);
+                }
+                ALOGI("SensorHubBridge: SwitchToMcu(2219) sportType=%llu sessionId=%llu -> START_SUCCESS(2220)",
+                      static_cast<unsigned long long>(sportType),
+                      static_cast<unsigned long long>(sessionId));
+                std::vector<uint8_t> resp;
+                pbAppendUInt32(&resp, 1u, 1u /*START_SUCCESS*/, true);
+                pbAppendUInt64(&resp, 2u, sessionId, true);
+                scheduleDynamicResponseAsync(msgId, kMcuMsgSwitchToMcuResp, std::move(resp), 10u);
+                return true;
+            }
+            case kMcuMsgSportBeginReq: {  // 2179 -> 2182: Sports$SportBeginRequest -> Sports$StartSportResponse
+                uint64_t sportType = 0;
+                uint64_t sessionId = 0;
+                (void)pbFindVarintField(payload.data(), payload.size(), 2u, &sportType);
+                (void)pbFindVarintField(payload.data(), payload.size(), 7u, &sessionId);
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    mSportActive = true;
+                    mSportPaused = false;
+                    mSportCurrentType = static_cast<uint32_t>(sportType);
+                    if (sessionId != 0u) mSportSessionId = sessionId;
+                    mSportStartMs = nowMs;
+                    mSportCaloriesAccum = 0.0;
+                    mLastSportSensorPushMs = 0;
+                    mSportPreWarmDeadlineMs = 0;
+                    mSensorConfigDirty = true;
+                }
+                ALOGI("SensorHubBridge: SportBeginRequest(2179) sportType=%llu -> StartSportResponse(2182, SUCCESS)",
+                      static_cast<unsigned long long>(sportType));
+                wakeSensorLooper();
+                std::vector<uint8_t> resp;
+                pbAppendUInt32(&resp, 1u, 0u /*START_SPORT_SUCCESS*/, true);
+                pbAppendUInt32(&resp, 2u, static_cast<uint32_t>(sportType), true);
+                scheduleDynamicResponseAsync(msgId, kMcuMsgStartSportResp, std::move(resp), 10u);
+                return true;
+            }
+            case kMcuMsgSportControlReq: {  // 2181: Sports$SportControl (1=PAUSE, 2=RESUME, 3=SEG)
+                uint64_t actionType = 0;
+                (void)pbFindVarintField(payload.data(), payload.size(), 1u, &actionType);
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    if (actionType == 1u /*SPORT_PAUSE*/) {
+                        mSportPaused = true;
+                        mSensorConfigDirty = true;
+                    } else if (actionType == 2u /*SPORT_RESUME*/) {
+                        mSportPaused = false;
+                        mLastSportSensorPushMs = nowMs;
+                        mSensorConfigDirty = true;
+                    }
+                }
+                ALOGI("SensorHubBridge: SportControl(2181) action=%llu -> paused=%d",
+                      static_cast<unsigned long long>(actionType), (actionType == 1u) ? 1 : 0);
+                wakeSensorLooper();
+                return true;
+            }
+            case kMcuMsgSportStopReq: {  // 2189 -> 2190: Sports$SportStopRequest -> Sports$SportStopResponse
+                uint64_t stopReason = 0;
+                (void)pbFindVarintField(payload.data(), payload.size(), 5u, &stopReason);
+                uint32_t dynCal = 0u;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    mSportActive = false;
+                    mSportPaused = false;
+                    mSportPreWarmDeadlineMs = 0;
+                    dynCal = static_cast<uint32_t>(std::lround(mSportCaloriesAccum));
+                    mSportCaloriesAccum = 0.0;
+                    mSensorConfigDirty = true;
+                }
+                ALOGI("SensorHubBridge: SportStopRequest(2189) reason=%llu cal=%u -> SportStopResponse(2190)",
+                      static_cast<unsigned long long>(stopReason), dynCal);
+                wakeSensorLooper();
+                std::vector<uint8_t> resp;
+                pbAppendUInt32(&resp, 1u, static_cast<uint32_t>(stopReason), true);  // stopReason_
+                pbAppendUInt32(&resp, 2u, dynCal, true);                           // dynamicCal_
+                scheduleDynamicResponseAsync(msgId, kMcuMsgSportStopResp, std::move(resp), 10u);
+                return true;
+            }
+            case kMcuMsgSportCoachDataReq: {  // 2235 -> 2236: SportCoach$CoachData {5: isSupport=true}
+                std::vector<uint8_t> coachResp;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    coachResp = mSportCoachData;
+                }
+                uint64_t sup = 0;
+                if (!pbFindVarintField(coachResp.data(), coachResp.size(), 5u, &sup) || sup == 0u) {
+                    pbAppendUInt32(&coachResp, 5u, 1u /*isSupport_=true*/, true);
+                }
+                scheduleDynamicResponseAsync(msgId, kMcuMsgSportCoachDataResp, std::move(coachResp), 10u);
+                return true;
+            }
+            case kMcuMsgSportCoachDataSet: {  // 2237 -> save & echo 2236 SportCoach$CoachData
+                std::vector<uint8_t> coachResp = payload;
+                uint64_t sup = 0;
+                if (!pbFindVarintField(coachResp.data(), coachResp.size(), 5u, &sup) || sup == 0u) {
+                    pbAppendUInt32(&coachResp, 5u, 1u /*isSupport_=true*/, true);
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    mSportCoachData = coachResp;
+                }
+                scheduleDynamicResponseAsync(msgId, kMcuMsgSportCoachDataResp, std::move(coachResp), 10u);
+                return true;
+            }
+            case kMcuMsgSportCoachStatusReq: {  // 2239 -> 2240
+                scheduleDynamicResponseAsync(msgId, kMcuMsgSportCoachStatusResp, {}, 10u);
+                return true;
+            }
+            case kMcuMsgSportCoachPlanReq: {  // 2245 -> 2246
+                scheduleDynamicResponseAsync(msgId, kMcuMsgSportCoachPlanResp, {}, 10u);
+                return true;
+            }
+            case kMcuMsgSportWeeklyPlanReq: {  // 2247 -> 2248: SportCoach$WeeklyPlan
+                std::vector<uint8_t> planResp;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    planResp = mSportWeeklyPlan;
+                }
+                scheduleDynamicResponseAsync(msgId, kMcuMsgSportWeeklyPlanResp, std::move(planResp), 10u);
+                return true;
+            }
+            case kMcuMsgSportCourseListReq: {  // 2253 -> 2254: Sports$CourseList {3: isComplete=true}
+                std::vector<uint8_t> resp;
+                pbAppendUInt32(&resp, 3u, 1u /*isComplete_=true*/, true);
+                scheduleDynamicResponseAsync(msgId, kMcuMsgSportCourseListResp, std::move(resp), 10u);
+                return true;
+            }
+            case kMcuMsgSportFatMaxReq: {  // 2261 -> 2262: Sports$FatMaxDataResponse (aerobic HR zone target)
+                std::vector<uint8_t> resp;
+                pbAppendUInt32(&resp, 1u, 115u /*bestFatBurnHrMin_*/, true);
+                pbAppendUInt32(&resp, 2u, 145u /*bestFatBurnHrMax_*/, true);
+                pbAppendUInt32(&resp, 3u, 130u /*fatMaxBpm_*/, true);
+                scheduleDynamicResponseAsync(msgId, kMcuMsgSportFatMaxResp, std::move(resp), 10u);
                 return true;
             }
             default:
@@ -3696,8 +4063,12 @@ private:
                         mAssessmentLeadWatchDeadlineMs = 0;
                         ALOGI("SensorHubBridge: 60s Assessment ECG lead-on watch stopped (timeout or screen-off)");
                     }
+                    if (mSportPreWarmDeadlineMs > 0 && nowMs >= mSportPreWarmDeadlineMs) {
+                        mSportPreWarmDeadlineMs = 0;
+                    }
                     wantGestures = mLiftWristEnabled;
-                    wantHr = mHrMeasureActive || mHrOneShotPending || mHrvMeasureActive;
+                    wantHr = mHrMeasureActive || mHrOneShotPending || mHrvMeasureActive ||
+                             (mSportActive && !mSportPaused) || (nowMs < mSportPreWarmDeadlineMs);
                     wantBaro = (nowMs < mBaroDeadlineMs);
                     wantTemp = (nowMs < mTempDeadlineMs) && mTempOneShotPending;
                     wantSpo2 = mSpo2MeasureActive;
@@ -3772,7 +4143,11 @@ private:
                 if (wantHrv != enHrv) {
                     if (wantHrv) {
                         bool okHrv = mSemClient.enable(kSemTypeHrVariability, kSemClientIdDcc, false);
-                        bool okStress = mSemClient.enable(kSemTypeStress, kSemClientIdDcc, true, 0, 0);
+                        // Verified from SM-L705F sensors.default.so StressSensor::startStress + StressHandler:
+                        // SensorConfig.value = [0x00 /*SET_OPERATION_MODE*/, 0x00 /*MANUAL*/] (2 bytes).
+                        static constexpr uint8_t kStressManualCfg[2] = {0x00u, 0x00u};
+                        bool okStress = mSemClient.enable(kSemTypeStress, kSemClientIdDcc, true, 0, 0,
+                                                          kStressManualCfg, sizeof(kStressManualCfg));
                         enHrv = okHrv || okStress;
                         ALOGI("SensorHubBridge: Samsung HRV(57)=%d Stress(32)=%d -> ON",
                               okHrv ? 1 : 0, okStress ? 1 : 0);
@@ -4045,6 +4420,7 @@ private:
 
     bool mHasStepBase = false;
     int32_t mStepBaseDay = 0;
+    uint32_t mStepDayOffset = 0u;
     uint64_t mStepBaseCount = 0u;
     uint32_t mDailySteps = 0u;
     int64_t mLastStepPushMs = 0;
@@ -4055,6 +4431,313 @@ private:
     int64_t mTempDeadlineMs = 0;
     uint32_t mLatestSkinTempTs = 0u;
     std::vector<int32_t> mSkinTempHistory;
+
+    // Active Sports & AI SportCoach state
+    bool mSportActive = false;
+    bool mSportPaused = false;
+    uint32_t mSportCurrentType = 0u;
+    uint64_t mSportSessionId = 0u;
+    int64_t mSportStartMs = 0;
+    int64_t mSportPreWarmDeadlineMs = 0;
+    int64_t mLastSportSensorPushMs = 0;
+    double mSportCaloriesAccum = 0.0;
+    std::atomic<uint32_t> mSportSessionSeq{0u};
+    std::map<uint32_t, std::vector<uint8_t>> mSportSettingsCache;
+    std::vector<uint8_t> mSportCoachData;
+    std::vector<uint8_t> mSportWeeklyPlan;
+
+    // Reboot-persistent health state (/data/system/oww251_health_state.dat)
+    bool mHealthPersistenceEnabled = false;
+    std::string mHealthStatePath = kDefaultHealthStatePath;
+    int64_t mLastHealthSaveMs = 0;
+    uint32_t mLastSavedSteps = 0u;
+
+    struct HealthStateHeader {
+        uint8_t magic[4];
+        uint32_t version;
+        int32_t stepBaseDay;
+        uint32_t dailySteps;
+        uint32_t latestHrBpm;
+        uint32_t latestHrTs;
+        uint32_t minHrBpm;
+        uint32_t minHrTs;
+        uint32_t maxHrBpm;
+        uint32_t maxHrTs;
+        uint32_t latestSpo2Pct;
+        uint32_t latestSpo2Ts;
+        uint32_t minSpo2Pct;
+        uint32_t minSpo2Ts;
+        uint32_t maxSpo2Pct;
+        uint32_t maxSpo2Ts;
+        uint32_t latestHrvMs;
+        uint32_t latestHrvTs;
+        uint32_t latestStressScore;
+        uint32_t latestStressTs;
+        uint32_t hasSkinTemp;
+        uint32_t latestSkinTempTs;
+        uint32_t hasBaro;
+        uint32_t baroStartTimeSec;
+        AltitudeSample curAlt;
+        AltitudeSample maxAlt;
+        AltitudeSample minAlt;
+        AltitudeSample maxPres;
+        AltitudeSample minPres;
+        uint32_t nHr;
+        uint32_t nSpo2;
+        uint32_t nStep;
+        uint32_t nHrv;
+        uint32_t nTemp;
+        uint32_t nAlt;
+    };
+
+    static uint32_t fnv1a32(const uint8_t* data, size_t len) {
+        uint32_t h = 2166136261u;
+        for (size_t i = 0; i < len; ++i) {
+            h ^= static_cast<uint32_t>(data[i]);
+            h *= 16777619u;
+        }
+        return h;
+    }
+
+    static bool writeAllFd(int fd, const uint8_t* buf, size_t len) {
+        size_t off = 0;
+        while (off < len) {
+            ssize_t nw = write(fd, buf + off, len - off);
+            if (nw < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (nw == 0) return false;
+            off += static_cast<size_t>(nw);
+        }
+        return true;
+    }
+
+    bool saveHealthStateLocked(int64_t nowMs) {
+        if (mHealthStatePath.empty()) return false;
+        HealthStateHeader hdr{};
+        hdr.magic[0] = 'G';
+        hdr.magic[1] = 'W';
+        hdr.magic[2] = 'H';
+        hdr.magic[3] = 'S';
+        hdr.version = 1u;
+        hdr.stepBaseDay = (mStepBaseDay != 0) ? mStepBaseDay : localCalendarDay();
+        hdr.dailySteps = mDailySteps;
+        hdr.latestHrBpm = mLatestHrBpm;
+        hdr.latestHrTs = mLatestHrTs;
+        hdr.minHrBpm = mMinHrBpm;
+        hdr.minHrTs = mMinHrTs;
+        hdr.maxHrBpm = mMaxHrBpm;
+        hdr.maxHrTs = mMaxHrTs;
+        hdr.latestSpo2Pct = mLatestSpo2Pct;
+        hdr.latestSpo2Ts = mLatestSpo2Ts;
+        hdr.minSpo2Pct = mMinSpo2Pct;
+        hdr.minSpo2Ts = mMinSpo2Ts;
+        hdr.maxSpo2Pct = mMaxSpo2Pct;
+        hdr.maxSpo2Ts = mMaxSpo2Ts;
+        hdr.latestHrvMs = mLatestHrvMs;
+        hdr.latestHrvTs = mLatestHrvTs;
+        hdr.latestStressScore = mLatestStressScore;
+        hdr.latestStressTs = mLatestStressTs;
+        hdr.hasSkinTemp = mHasSkinTemp ? 1u : 0u;
+        hdr.latestSkinTempTs = mLatestSkinTempTs;
+        hdr.hasBaro = mHasBaro ? 1u : 0u;
+        hdr.baroStartTimeSec = mBaroStartTimeSec;
+        hdr.curAlt = mCurAlt;
+        hdr.maxAlt = mMaxAlt;
+        hdr.minAlt = mMinAlt;
+        hdr.maxPres = mMaxPres;
+        hdr.minPres = mMinPres;
+        hdr.nHr = static_cast<uint32_t>(std::min<size_t>(mHrHistory.size(), kMaxHealthHistory));
+        hdr.nSpo2 = static_cast<uint32_t>(std::min<size_t>(mSpo2History.size(), kMaxHealthHistory));
+        hdr.nStep = static_cast<uint32_t>(std::min<size_t>(mStepHistory.size(), kMaxHealthHistory));
+        hdr.nHrv = static_cast<uint32_t>(std::min<size_t>(mHrvHistory.size(), kMaxHealthHistory));
+        hdr.nTemp = static_cast<uint32_t>(std::min<size_t>(mSkinTempHistory.size(), 16u));
+        hdr.nAlt = static_cast<uint32_t>(std::min<size_t>(mAltitudeHistory.size(), kMaxAltitudeHistory));
+
+        std::vector<uint8_t> blob;
+        blob.reserve(sizeof(hdr) +
+                     hdr.nHr * sizeof(HrHistoryItem) +
+                     hdr.nSpo2 * sizeof(Spo2HistoryItem) +
+                     hdr.nStep * sizeof(StepHistoryItem) +
+                     hdr.nHrv * sizeof(HrvHistoryItem) +
+                     hdr.nTemp * sizeof(int32_t) +
+                     hdr.nAlt * sizeof(AltitudeSample) +
+                     sizeof(uint32_t));
+        auto appendRaw = [&blob](const void* ptr, size_t n) {
+            const auto* p = static_cast<const uint8_t*>(ptr);
+            blob.insert(blob.end(), p, p + n);
+        };
+        appendRaw(&hdr, sizeof(hdr));
+        for (uint32_t i = 0; i < hdr.nHr; ++i) appendRaw(&mHrHistory[i], sizeof(HrHistoryItem));
+        for (uint32_t i = 0; i < hdr.nSpo2; ++i) appendRaw(&mSpo2History[i], sizeof(Spo2HistoryItem));
+        for (uint32_t i = 0; i < hdr.nStep; ++i) appendRaw(&mStepHistory[i], sizeof(StepHistoryItem));
+        for (uint32_t i = 0; i < hdr.nHrv; ++i) appendRaw(&mHrvHistory[i], sizeof(HrvHistoryItem));
+        for (uint32_t i = 0; i < hdr.nTemp; ++i) appendRaw(&mSkinTempHistory[i], sizeof(int32_t));
+        for (uint32_t i = 0; i < hdr.nAlt; ++i) appendRaw(&mAltitudeHistory[i], sizeof(AltitudeSample));
+        const uint32_t crc = fnv1a32(blob.data(), blob.size());
+        appendRaw(&crc, sizeof(crc));
+
+        const std::string tmpPath = mHealthStatePath + ".tmp";
+        int fd = open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0) return false;
+        const bool wrote = writeAllFd(fd, blob.data(), blob.size()) && (fsync(fd) == 0);
+        close(fd);
+        if (!wrote) {
+            unlink(tmpPath.c_str());
+            return false;
+        }
+        if (rename(tmpPath.c_str(), mHealthStatePath.c_str()) != 0) {
+            unlink(tmpPath.c_str());
+            return false;
+        }
+        mLastHealthSaveMs = nowMs;
+        mLastSavedSteps = mDailySteps;
+        return true;
+    }
+
+public:
+    bool enableHealthPersistence(const std::string& path = kDefaultHealthStatePath,
+                                 int32_t todayOverride = 0) {
+        std::lock_guard<std::mutex> lk(mSensorLock);
+        mHealthStatePath = path;
+        mHealthPersistenceEnabled = true;
+        return loadHealthStateLocked(todayOverride);
+    }
+
+    bool saveHealthStateNow() {
+        std::lock_guard<std::mutex> lk(mSensorLock);
+        return saveHealthStateLocked(monotonicMs());
+    }
+
+    uint32_t getDailyStepsSnapshot() {
+        std::lock_guard<std::mutex> lk(mSensorLock);
+        return mDailySteps;
+    }
+
+    uint32_t getLatestHrSnapshot() {
+        std::lock_guard<std::mutex> lk(mSensorLock);
+        return mLatestHrBpm;
+    }
+
+    uint32_t getLatestSpo2Snapshot() {
+        std::lock_guard<std::mutex> lk(mSensorLock);
+        return mLatestSpo2Pct;
+    }
+
+private:
+    bool loadHealthStateLocked(int32_t todayOverride = 0) {
+        if (mHealthStatePath.empty()) return false;
+        std::ifstream ifs(mHealthStatePath, std::ios::binary | std::ios::ate);
+        if (!ifs.is_open()) return false;
+        const std::streamoff sz = ifs.tellg();
+        if (sz < static_cast<std::streamoff>(sizeof(HealthStateHeader) + sizeof(uint32_t)) ||
+            sz > 262144) {
+            return false;
+        }
+        ifs.seekg(0, std::ios::beg);
+        std::vector<uint8_t> blob(static_cast<size_t>(sz));
+        if (!ifs.read(reinterpret_cast<char*>(blob.data()), sz)) return false;
+
+        uint32_t storedCrc = 0u;
+        std::memcpy(&storedCrc, blob.data() + blob.size() - sizeof(uint32_t), sizeof(uint32_t));
+        const uint32_t calcCrc = fnv1a32(blob.data(), blob.size() - sizeof(uint32_t));
+        if (storedCrc != calcCrc) {
+            ALOGW("HealthState: checksum mismatch in %s (ignoring corrupt file)", mHealthStatePath.c_str());
+            return false;
+        }
+
+        HealthStateHeader hdr{};
+        std::memcpy(&hdr, blob.data(), sizeof(hdr));
+        if (hdr.magic[0] != 'G' || hdr.magic[1] != 'W' || hdr.magic[2] != 'H' || hdr.magic[3] != 'S' ||
+            hdr.version != 1u ||
+            hdr.nHr > kMaxHealthHistory || hdr.nSpo2 > kMaxHealthHistory ||
+            hdr.nStep > kMaxHealthHistory || hdr.nHrv > kMaxHealthHistory ||
+            hdr.nTemp > 16u || hdr.nAlt > kMaxAltitudeHistory) {
+            return false;
+        }
+        const size_t expectedSize = sizeof(hdr) +
+                                    hdr.nHr * sizeof(HrHistoryItem) +
+                                    hdr.nSpo2 * sizeof(Spo2HistoryItem) +
+                                    hdr.nStep * sizeof(StepHistoryItem) +
+                                    hdr.nHrv * sizeof(HrvHistoryItem) +
+                                    hdr.nTemp * sizeof(int32_t) +
+                                    hdr.nAlt * sizeof(AltitudeSample) +
+                                    sizeof(uint32_t);
+        if (blob.size() != expectedSize) return false;
+
+        size_t off = sizeof(hdr);
+        auto readSlice = [&](void* dst, size_t bytes) {
+            if (bytes > 0u) std::memcpy(dst, blob.data() + off, bytes);
+            off += bytes;
+        };
+        mHrHistory.resize(hdr.nHr);
+        for (uint32_t i = 0; i < hdr.nHr; ++i) readSlice(&mHrHistory[i], sizeof(HrHistoryItem));
+        mSpo2History.resize(hdr.nSpo2);
+        for (uint32_t i = 0; i < hdr.nSpo2; ++i) readSlice(&mSpo2History[i], sizeof(Spo2HistoryItem));
+        mStepHistory.resize(hdr.nStep);
+        for (uint32_t i = 0; i < hdr.nStep; ++i) readSlice(&mStepHistory[i], sizeof(StepHistoryItem));
+        mHrvHistory.resize(hdr.nHrv);
+        for (uint32_t i = 0; i < hdr.nHrv; ++i) readSlice(&mHrvHistory[i], sizeof(HrvHistoryItem));
+        mSkinTempHistory.resize(hdr.nTemp);
+        for (uint32_t i = 0; i < hdr.nTemp; ++i) readSlice(&mSkinTempHistory[i], sizeof(int32_t));
+        mAltitudeHistory.resize(hdr.nAlt);
+        for (uint32_t i = 0; i < hdr.nAlt; ++i) readSlice(&mAltitudeHistory[i], sizeof(AltitudeSample));
+
+        const int32_t today = (todayOverride > 0) ? todayOverride : localCalendarDay();
+        const bool clockUnsynced = (hdr.stepBaseDay >= 2024000 && today < 2024000);
+        const bool sameDay = clockUnsynced || (hdr.stepBaseDay > 0 && hdr.stepBaseDay == today);
+        mHasStepBase = false;  // Re-latch hardware CHUB counter on first post-boot STEP_COUNTER event
+        mStepBaseCount = 0u;
+        mStepBaseDay = clockUnsynced ? hdr.stepBaseDay : today;
+        if (sameDay) {
+            mDailySteps = std::min<uint32_t>(hdr.dailySteps, 999999u);
+            mStepDayOffset = mDailySteps;
+            mMinHrBpm = hdr.minHrBpm;
+            mMinHrTs = hdr.minHrTs;
+            mMaxHrBpm = hdr.maxHrBpm;
+            mMaxHrTs = hdr.maxHrTs;
+            mMinSpo2Pct = hdr.minSpo2Pct;
+            mMinSpo2Ts = hdr.minSpo2Ts;
+            mMaxSpo2Pct = hdr.maxSpo2Pct;
+            mMaxSpo2Ts = hdr.maxSpo2Ts;
+        } else {
+            mDailySteps = 0u;
+            mStepDayOffset = 0u;
+            mMinHrBpm = 0u;
+            mMinHrTs = 0u;
+            mMaxHrBpm = 0u;
+            mMaxHrTs = 0u;
+            mMinSpo2Pct = 0u;
+            mMinSpo2Ts = 0u;
+            mMaxSpo2Pct = 0u;
+            mMaxSpo2Ts = 0u;
+        }
+        mLatestHrBpm = hdr.latestHrBpm;
+        mLatestHrTs = hdr.latestHrTs;
+        mLatestSpo2Pct = hdr.latestSpo2Pct;
+        mLatestSpo2Ts = hdr.latestSpo2Ts;
+        mLatestHrvMs = hdr.latestHrvMs;
+        mLatestHrvTs = hdr.latestHrvTs;
+        mLatestStressScore = hdr.latestStressScore;
+        mLatestStressTs = hdr.latestStressTs;
+        mHasSkinTemp = (hdr.hasSkinTemp != 0u);
+        mLatestSkinTempTs = hdr.latestSkinTempTs;
+        mHasBaro = (hdr.hasBaro != 0u);
+        mBaroStartTimeSec = hdr.baroStartTimeSec;
+        mCurAlt = hdr.curAlt;
+        mMaxAlt = hdr.maxAlt;
+        mMinAlt = hdr.minAlt;
+        mMaxPres = hdr.maxPres;
+        mMinPres = hdr.minPres;
+        mLastSavedSteps = mDailySteps;
+
+        ALOGI("HealthState: restored from %s (day=%d sameDay=%d steps=%u hr=%u spo2=%u hrv=%u stress=%u hist=[hr:%u spo2:%u step:%u])",
+              mHealthStatePath.c_str(), hdr.stepBaseDay, sameDay ? 1 : 0,
+              mDailySteps, mLatestHrBpm, mLatestSpo2Pct, mLatestHrvMs, mLatestStressScore,
+              hdr.nHr, hdr.nSpo2, hdr.nStep);
+        return true;
+    }
 };
 
 android::status_t DataEventConnectionStub::onTransact(uint32_t code,
@@ -4688,16 +5371,18 @@ int runSelfTest() {
         svc->removeListener(listener, "self-test sleep/dnd cleanup");
     }
 
-    // 13. Verify SpO2 (1547->1548 Samsung 28B SPO2Manual lifecycle), HRV/Stress (1307/1309->1308/1318/1310),
-    //     60s Assessment (1553), live ECG LeadOn (3386), and CombinedStats (7944) fields 3 & 5.
+    // 13. Verify SpO2 (1547->1548 Samsung 28B SPO2Manual lifecycle: data_type=0/1, accuracy=0, NO premature status=1),
+    //     HRV/Stress (1307/1309->1308/1318/1310), 60s Assessment (1553), live ECG LeadOn (3386), and CombinedStats (7944).
     {
         svc->addListener(listener, -1);
         const size_t before = listener->snapshot().size();
 
-        // 13a. SpO2 start (1547 switch=1) -> MEASURING (status=1):
+        // 13a. SpO2 start (1547 switch=1):
+        //      - Must NOT emit premature 1548 status=1 (motion reminder causes HeyOxygen text overlap!).
         //      - data_type=2 JSON MetaInfo containing ASCII 'c' (99) MUST NOT emit false 99%!
-        //      - data_type=1 flag=0 (WAIT) with data[26]=95 MUST emit status=1 (MEASURING), NOT complete!
-        //      - data_type=1 flag=2 (COMPLETE) with data[26]=98 MUST emit status=0 (COMPLETE, spo2=98)!
+        //      - data_type=0 flag=0 (WAIT) with data[26]=95 MUST stay quiet (no status=1 overlap, no premature complete)!
+        //      - data_type=1 accuracy=1 (ERROR) flag=2 MUST be rejected!
+        //      - data_type=0 accuracy=0 (NORMAL) flag=2 (COMPLETE) with data[26]=98 MUST emit status=0 (COMPLETE, spo2=98)!
         const uint8_t spo2Start[] = {0x08, 0x01, 0x10, 0x01};
         if (!callSendInfo(kMcuMsgSpo2MeasureReq, spo2Start, sizeof(spo2Start))) return 1;
         uint8_t samMeta[28] = {0};
@@ -4706,15 +5391,22 @@ int runSelfTest() {
         svc->onSemSensorData(kSemTypeSpo2Manual, samMeta, sizeof(samMeta), 500LL);
 
         uint8_t samWait[28] = {0};
-        samWait[4] = 1u;   // NormalEvent
+        samWait[4] = 0u;   // NormalEvent (SM-L705F data_type=0)
         samWait[5] = 0u;   // Accuracy.NORMAL (0=NORMAL, !=0=ERROR)
         samWait[25] = 0u;  // flag=0 (WAIT / still acquiring)
         samWait[26] = 95u; // preliminary internal byte must NOT trigger premature completion!
         svc->onSemSensorData(kSemTypeSpo2Manual, samWait, sizeof(samWait), 1000LL);
 
+        uint8_t samErrAcc[28] = {0};
+        samErrAcc[4] = 1u;  // NormalEvent (data_type=1)
+        samErrAcc[5] = 1u;  // Accuracy.ERROR -> must be rejected!
+        samErrAcc[25] = 2u;
+        samErrAcc[26] = 91u;
+        svc->onSemSensorData(kSemTypeSpo2Manual, samErrAcc, sizeof(samErrAcc), 1500LL);
+
         uint8_t samSpo2[28] = {0};
-        samSpo2[4] = 1u;   // NormalEvent
-        samSpo2[5] = 0u;   // Accuracy.NORMAL (0=NORMAL, !=0=ERROR)
+        samSpo2[4] = 0u;   // NormalEvent (SM-L705F data_type=0!)
+        samSpo2[5] = 0u;   // Accuracy.NORMAL (verified from SPO2ManualHandler.parseSPO2ManualNormalEvent)
         samSpo2[25] = 2u;  // flag=2 (COMPLETE)
         samSpo2[26] = 98u; // final SpO2 = 98%
         samSpo2[27] = 74u; // HR = 74 BPM
@@ -4748,17 +5440,21 @@ int runSelfTest() {
         }
 
         auto evs = listener->snapshot();
-        bool sawSpo2Meas = false, sawSpo2Valid = false, sawSpo2BogusComplete = false;
+        bool sawSpo2PrematureStatus1 = false, sawSpo2Valid = false, sawSpo2BogusComplete = false;
+        bool sawSpo2OnWrist407 = false;
         bool sawHrvStart = false, sawHrvData = false, sawHrvStop = false;
         bool sawEcgLead3386 = false, sawCombStressAndSpo2 = false;
         for (size_t i = before; i < evs.size(); ++i) {
             const auto& e = evs[i];
             uint64_t f1 = 0, f2 = 0, f4 = 0, f5 = 0;
+            if (e.msgType == kMcuMsgOwStatusResp && e.bytes == std::vector<uint8_t>({0x08, 0x01})) {
+                sawSpo2OnWrist407 = true;
+            }
             if (e.msgType == kMcuMsgSpo2MeasureResp) {
                 const bool hasF5 = pbFindVarintField(e.bytes.data(), e.bytes.size(), 5u, &f5);
                 const uint64_t st = hasF5 ? f5 : 0u;  // proto3 omits status=0
                 (void)pbFindVarintField(e.bytes.data(), e.bytes.size(), 2u, &f2);
-                if (st == 1u) sawSpo2Meas = true;
+                if (st == 1u) sawSpo2PrematureStatus1 = true;
                 if (st == 0u) {
                     if (f2 == 98u) sawSpo2Valid = true;
                     else sawSpo2BogusComplete = true;
@@ -4807,14 +5503,14 @@ int runSelfTest() {
                 if (hasF3 && hasF5) sawCombStressAndSpo2 = true;
             }
         }
-        if (sawSpo2BogusComplete ||
-            !(sawSpo2Meas && sawSpo2Valid && sawEcgLead3386 &&
+        if (sawSpo2BogusComplete || sawSpo2PrematureStatus1 ||
+            !(sawSpo2OnWrist407 && sawSpo2Valid && sawEcgLead3386 &&
               sawHrvStart && sawHrvData && sawHrvStop && sawCombStressAndSpo2)) {
             std::fprintf(stderr,
-                         "[FAIL] SpO2/HRV/Assessment self-test mismatch: bogusSpo2=%d spo2Meas=%d spo2Val=%d ecg3386=%d hrvStart=%d hrvData=%d hrvStop=%d comb35=%d\n",
-                         sawSpo2BogusComplete ? 1 : 0,
-                         sawSpo2Meas, sawSpo2Valid, sawEcgLead3386,
-                         sawHrvStart, sawHrvData, sawHrvStop, sawCombStressAndSpo2);
+                         "[FAIL] SpO2/HRV/Assessment self-test mismatch: bogusSpo2=%d premSt1=%d ow407=%d spo2Val=%d ecg3386=%d hrvStart=%d hrvData=%d hrvStop=%d comb35=%d\n",
+                         sawSpo2BogusComplete ? 1 : 0, sawSpo2PrematureStatus1 ? 1 : 0,
+                         sawSpo2OnWrist407 ? 1 : 0, sawSpo2Valid ? 1 : 0, sawEcgLead3386 ? 1 : 0,
+                         sawHrvStart ? 1 : 0, sawHrvData ? 1 : 0, sawHrvStop ? 1 : 0, sawCombStressAndSpo2 ? 1 : 0);
             return 1;
         }
         svc->removeListener(listener, "self-test spo2/hrv cleanup");
@@ -4837,7 +5533,130 @@ int runSelfTest() {
         }
     }
 
-    std::printf("[PASS] oww251 dccservice_stub self-test: KSC(389/391), ANCS(7215/7216 3-field+MAC-preserve), GuideUnlock, WatchfaceIdle, OAF(DM 1095+health 7941/9907 16KB+sports+oobe), DetailFetchers(17/17), Sleep/DND(3329->3383/3407), SensorHubBridge(Offbody 405/407, Wrist 410/412, HR 2317/2318 12s-warmup, SpO2 1547/1548 28B-NormalEvent, HRV/Stress 1307/1308/1309/1310/1318, ECGLead 3386, Baro/Alt 15105/15106/15109, Steps 1795/1796, SkinTemp 15877/15878, CombinedStats 7943/7944) OK\n");
+    // 15. Verify HeySports & AI SportCoach MCU protocol (2153->2154, 2159->2160, 2219->2220,
+    //     2179->2182 + live HR -> 341, 2181 pause/resume, 2189->2190, 2235/2237->2236, 2253->2254, 2261->2262).
+    {
+        svc->addListener(listener, -1);
+        const size_t before = listener->snapshot().size();
+        // 2153 SportsTypeDataControl {1: action=1, 2: {2: sportType=1001}}
+        std::vector<uint8_t> stSub, stCtrl;
+        pbAppendUInt32(&stSub, 2u, 1001u, true);
+        pbAppendUInt32(&stCtrl, 1u, 1u, true);
+        pbAppendBytes(&stCtrl, 2u, stSub);
+        if (!callSendInfo(kMcuMsgSportsTypeDataCtrl, stCtrl.data(), static_cast<int32_t>(stCtrl.size()))) return 1;
+        // 2159 SettingsActionData {1: action=2 (MODIFY), 2: {2: sportType=1001, 3: type=5}}
+        std::vector<uint8_t> setSub, setReq;
+        pbAppendUInt32(&setSub, 2u, 1001u, true);
+        pbAppendUInt32(&setSub, 3u, 5u, true);
+        pbAppendUInt32(&setReq, 1u, 2u, true);
+        pbAppendBytes(&setReq, 2u, setSub);
+        if (!callSendInfo(kMcuMsgSportSettingsReq, setReq.data(), static_cast<int32_t>(setReq.size()))) return 1;
+        // 2219 SwitchToMcu {2: sportType=1001, 9: sessionId=987654}
+        std::vector<uint8_t> swReq;
+        pbAppendUInt32(&swReq, 2u, 1001u, true);
+        pbAppendUInt64(&swReq, 9u, 987654ULL, true);
+        if (!callSendInfo(kMcuMsgSwitchToMcuReq, swReq.data(), static_cast<int32_t>(swReq.size()))) return 1;
+        // 2179 SportBeginRequest {2: sportType=1001, 7: sessionId=987654}
+        std::vector<uint8_t> begReq;
+        pbAppendUInt32(&begReq, 2u, 1001u, true);
+        pbAppendUInt64(&begReq, 7u, 987654ULL, true);
+        if (!callSendInfo(kMcuMsgSportBeginReq, begReq.data(), static_cast<int32_t>(begReq.size()))) return 1;
+        // Live real HR sample during active workout -> must emit 341 Sports$SensorData with heartRate=138!
+        svc->onHardwareSensorSample(kSensorTypeHeartRate, 138.0f, 3, 0, false);
+        // 2189 SportStopRequest {5: stopReason=0}
+        std::vector<uint8_t> stopReq;
+        pbAppendUInt32(&stopReq, 5u, 0u, true);
+        if (!callSendInfo(kMcuMsgSportStopReq, stopReq.data(), static_cast<int32_t>(stopReq.size()))) return 1;
+        // AI Coach (2235 -> 2236), CourseList (2253 -> 2254), FatMax (2261 -> 2262)
+        if (!callSendInfo(kMcuMsgSportCoachDataReq, nullptr, 0) ||
+            !callSendInfo(kMcuMsgSportCourseListReq, nullptr, 0) ||
+            !callSendInfo(kMcuMsgSportFatMaxReq, nullptr, 0)) return 1;
+        if (!svc->waitForPendingDispatches(1500)) {
+            std::fprintf(stderr, "[FAIL] Sports/AI Coach MCU self-test timed out\n");
+            return 1;
+        }
+        auto evs = listener->snapshot();
+        bool saw2154 = false, saw2160 = false, saw2220 = false, saw2182 = false;
+        bool saw341 = false, saw2190 = false, saw2236 = false, saw2254 = false, saw2262 = false;
+        for (size_t i = before; i < evs.size(); ++i) {
+            const auto& e = evs[i];
+            uint64_t f1 = 0, f2 = 0, f3 = 0, f5 = 0;
+            if (e.msgType == kMcuMsgSportsTypeDataRes &&
+                pbFindVarintField(e.bytes.data(), e.bytes.size(), 1u, &f1) && f1 == 1u) saw2154 = true;
+            if (e.msgType == kMcuMsgSportSettingsResp &&
+                pbFindVarintField(e.bytes.data(), e.bytes.size(), 1u, &f1) && f1 == 1u) saw2160 = true;
+            if (e.msgType == kMcuMsgSwitchToMcuResp &&
+                pbFindVarintField(e.bytes.data(), e.bytes.size(), 1u, &f1) && f1 == 1u &&
+                pbFindVarintField(e.bytes.data(), e.bytes.size(), 2u, &f2) && f2 == 987654ULL) saw2220 = true;
+            if (e.msgType == kMcuMsgStartSportResp &&
+                pbFindVarintField(e.bytes.data(), e.bytes.size(), 1u, &f1) && f1 == 0u &&
+                pbFindVarintField(e.bytes.data(), e.bytes.size(), 2u, &f2) && f2 == 1001u) saw2182 = true;
+            if (e.msgType == kMcuMsgSportSensorData &&
+                pbFindVarintField(e.bytes.data(), e.bytes.size(), 2u, &f2) && f2 == 138u) saw341 = true;
+            if (e.msgType == kMcuMsgSportStopResp &&
+                pbFindVarintField(e.bytes.data(), e.bytes.size(), 1u, &f1) && f1 == 0u) saw2190 = true;
+            if (e.msgType == kMcuMsgSportCoachDataResp &&
+                pbFindVarintField(e.bytes.data(), e.bytes.size(), 5u, &f5) && f5 == 1u) saw2236 = true;
+            if (e.msgType == kMcuMsgSportCourseListResp &&
+                pbFindVarintField(e.bytes.data(), e.bytes.size(), 3u, &f3) && f3 == 1u) saw2254 = true;
+            if (e.msgType == kMcuMsgSportFatMaxResp &&
+                pbFindVarintField(e.bytes.data(), e.bytes.size(), 3u, &f3) && f3 == 130u) saw2262 = true;
+        }
+        if (!(saw2154 && saw2160 && saw2220 && saw2182 && saw341 && saw2190 && saw2236 && saw2254 && saw2262)) {
+            std::fprintf(stderr,
+                         "[FAIL] Sports/AI Coach MCU mismatch: 2154=%d 2160=%d 2220=%d 2182=%d 341=%d 2190=%d 2236=%d 2254=%d 2262=%d\n",
+                         saw2154, saw2160, saw2220, saw2182, saw341, saw2190, saw2236, saw2254, saw2262);
+            return 1;
+        }
+        svc->removeListener(listener, "self-test sports cleanup");
+    }
+
+    // 16. Verify health state atomic reboot persistence & midnight rollover
+    {
+        const std::string testStatePath = "/tmp/oww251_health_state_selftest.dat";
+        unlink(testStatePath.c_str());
+        svc->enableHealthPersistence(testStatePath);
+        if (!svc->saveHealthStateNow()) {
+            std::fprintf(stderr, "[FAIL] saveHealthStateNow() failed on %s\n", testStatePath.c_str());
+            return 1;
+        }
+        // Simulate reboot on the SAME day: fresh service loads 350 steps + HR 138 + SpO2 98%,
+        // then CHUB STEP_COUNTER restarts at 0 and walks +45 -> total MUST be 395 (never wiped to 45!).
+        android::sp<DccStubService> rebooted = new DccStubService();
+        if (!rebooted->enableHealthPersistence(testStatePath) ||
+            rebooted->getDailyStepsSnapshot() != 350u ||
+            rebooted->getLatestHrSnapshot() != 138u ||
+            rebooted->getLatestSpo2Snapshot() != 98u) {
+            std::fprintf(stderr, "[FAIL] reboot same-day restore mismatch (steps=%u hr=%u spo2=%u)\n",
+                         rebooted->getDailyStepsSnapshot(), rebooted->getLatestHrSnapshot(),
+                         rebooted->getLatestSpo2Snapshot());
+            unlink(testStatePath.c_str());
+            return 1;
+        }
+        rebooted->onHardwareSensorSample(kSensorTypeStepCounter, 0.0f, 3, 0u, false);
+        rebooted->onHardwareSensorSample(kSensorTypeStepCounter, 0.0f, 3, 45u, false);
+        if (rebooted->getDailyStepsSnapshot() != 395u) {
+            std::fprintf(stderr, "[FAIL] post-reboot step accumulation mismatch (got=%u want=395)\n",
+                         rebooted->getDailyStepsSnapshot());
+            unlink(testStatePath.c_str());
+            return 1;
+        }
+        // Simulate reboot on a NEW day: daily steps reset to 0 while latest HR/SpO2 history preserved!
+        android::sp<DccStubService> nextDay = new DccStubService();
+        if (!nextDay->enableHealthPersistence(testStatePath, 20990101) ||
+            nextDay->getDailyStepsSnapshot() != 0u ||
+            nextDay->getLatestHrSnapshot() != 138u ||
+            nextDay->getLatestSpo2Snapshot() != 98u) {
+            std::fprintf(stderr, "[FAIL] next-day rollover restore mismatch (steps=%u hr=%u spo2=%u)\n",
+                         nextDay->getDailyStepsSnapshot(), nextDay->getLatestHrSnapshot(),
+                         nextDay->getLatestSpo2Snapshot());
+            unlink(testStatePath.c_str());
+            return 1;
+        }
+        unlink(testStatePath.c_str());
+    }
+
+    std::printf("[PASS] oww251 dccservice_stub self-test: KSC(389/391), ANCS(7215/7216 3-field+MAC-preserve), GuideUnlock, WatchfaceIdle, OAF(DM 1095+health 7941/9907 16KB+sports+oobe), DetailFetchers(17/17), Sleep/DND(3329->3383/3407), SensorHubBridge(Offbody 405/407, Wrist 410/412, HR 2317/2318 12s-warmup, SpO2 1547/1548 data_type0/1 no-overlap, HRV/Stress 1307/1308/1309/1310/1318, ECGLead 3386, Baro/Alt 15105/15106/15109, Steps 1795/1796, SkinTemp 15877/15878, CombinedStats 7943/7944), Sports+AICoach(2153..2262+341), RebootHealthPersist OK\n");
     return 0;
 }
 
@@ -4848,7 +5667,7 @@ int main(int argc, char** argv) {
         return runSelfTest();
     }
 
-    ALOGI("Starting OWW251 deamonserver/dccservice with KSC + 3-field ANCS + OOBE watchdog + WatchfaceIdleMonitor + 17 DetailFetchers + multi-channel OAF + SM-L705F SensorHubBridge");
+    ALOGI("Starting OWW251 deamonserver/dccservice with KSC + 3-field ANCS + OOBE watchdog + WatchfaceIdleMonitor + 17 DetailFetchers + multi-channel OAF + SM-L705F SensorHubBridge + Sports/AI Coach + Reboot Health Persistence");
     android::sp<android::ProcessState> proc(android::ProcessState::self());
     android::sp<android::IServiceManager> sm = android::defaultServiceManager();
     if (!sm) {
@@ -4857,6 +5676,7 @@ int main(int argc, char** argv) {
     }
 
     android::sp<DccStubService> svc = new DccStubService();
+    (void)svc->enableHealthPersistence(kDefaultHealthStatePath);
     svc->enableRuntimeHelpers(true);
     android::status_t st = sm->addService(android::String16("deamonserver"), svc);
     if (st != android::OK) {

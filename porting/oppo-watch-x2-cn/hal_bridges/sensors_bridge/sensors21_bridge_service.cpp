@@ -704,12 +704,22 @@ constexpr int32_t kVirtualOppoEcgHandle = 0x4f570001;
 constexpr int32_t kVirtualOppoPpgG0Handle = 0x4f570002;
 constexpr int32_t kVirtualOppoPpgIr0Handle = 0x4f570003;
 constexpr int32_t kVirtualOppoPpgR0Handle = 0x4f570004;
+constexpr int32_t kVirtualOppoOrientationHandle = 0x4f570005;
 
-// Samsung AFE4510S -> mV scale (semsensorservice.jar ECGHandler @ 0x083058: 2.66142e-4 mV/LSB)
-// OPPO OWW251 (devicesHwVersion=5) HeyEcg gain = 65 counts/uV = 65,000 counts/mV
-// (verified in HeyEcg p.N() @ 0x2522a4 & online_ecg_process/offline_QRSDet_process + /1000.0f mV plot).
+// Samsung AFE4510S -> mV scale (semsensorservice.jar ECGHandler @ 0x083058: 2.66142e-4 mV/LSB = 0.266142 uV/LSB).
+// OPPO OWW251 (devicesHwVersion=5 -> WatchVersion=65 model ID, NOT counts/uV!) exact native scale verified
+// directly from HeyEcg lib/armeabi-v7a/libecgprocess.so online_ecg_process (0x53be..0x5414 + literal pool 0x5648/0x5650):
+//   uV = (double)(input[i] - ecg_first_data) * 0.21457672119 * 1.05  (= 0.2253055572495 uV/LSB)
+//   -> kOppoEcgCountsPerMv = 1000.0 / 0.2253055572495 = 4438.417017 counts/mV (ratio 1.181249x Samsung LSB).
+// Previously 65000.0 was 14.64x too high, clipping normal +-150..300 mV skin DC offset onto +-8,388,607 -> flat line!
 constexpr double kSamsungEcgMvPerLsb = 0.000266142;
-constexpr double kOppoEcgCountsPerMv = 65000.0;
+constexpr double kOppoEcgUvPerLsb = 0.21457672119 * 1.05;
+constexpr double kOppoEcgCountsPerMv = 1000.0 / kOppoEcgUvPerLsb;
+// Startup AFE4510S enable rail-saturation guard: skips initial +-1,012,074 raw ADC settling transient
+// (up to 10 packets / 200 ms) before emitting size=0 handshake so libecgprocess.so ecg_first_data = input[0]
+// latches the settled skin-electrode baseline instead of a saturation rail spike.
+constexpr int64_t kEcgStartupRailRawThreshold = 950000LL;
+constexpr uint32_t kEcgMaxStartupGuardPackets = 10u;
 
 constexpr const char* kDccEventsSocketName = "gw_oww251_dcc_events";
 constexpr uint8_t kDccEventMagic[4] = {'G', 'W', 'E', 'V'};
@@ -794,12 +804,159 @@ static V2_1::SensorInfo makeVirtualOppoPpgSensorInfo(int32_t handle,
     return info;
 }
 
+// ============================================================================
+// Virtual Android SensorType::ORIENTATION (3) for HeyCompass
+// SM-L705F multihal exposes ROTATION_VECTOR (11), MAGNETIC_FIELD (2, AK09918C),
+// and ACCELEROMETER (1, LSM6DSV), but omits legacy ORIENTATION (3).
+// Synthesizes exact AOSP OrientationSensor degrees (azimuth [0,360), pitch [-180,180],
+// roll [-90,90]) while propagating real AK09918C magnetometer calibration accuracy.
+// ============================================================================
+
+static V2_1::SensorInfo makeVirtualOppoOrientationSensorInfo() {
+    V2_1::SensorInfo info{};
+    info.sensorHandle = kVirtualOppoOrientationHandle;
+    info.name = "OPPO Virtual Orientation (Compass Bridge)";
+    info.vendor = "OPPO";
+    info.version = 1;
+    info.type = V2_1::SensorType::ORIENTATION;
+    info.typeAsString = "android.sensor.orientation";
+    info.maxRange = 360.0f;
+    info.resolution = 0.01f;
+    info.power = 1.5f;
+    info.minDelay = 20000;    // 50 Hz
+    info.maxDelay = 200000;
+    info.fifoReservedEventCount = 0;
+    info.fifoMaxEventCount = 0;
+    info.requiredPermission = "";
+    info.flags = 0;           // continuous, non-wakeup
+    return info;
+}
+
+static void computeAndroidOrientationDegFromMatrix(const double R[9],
+                                                   float* outAzimuthDeg,
+                                                   float* outPitchDeg,
+                                                   float* outRollDeg) {
+    constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
+    double az = std::atan2(R[1], R[4]) * kRadToDeg;
+    if (!std::isfinite(az)) az = 0.0;
+    if (az < 0.0) az += 360.0;
+    if (az >= 360.0) az -= 360.0;
+
+    double pitch = std::atan2(-R[7], R[8]) * kRadToDeg;
+    if (!std::isfinite(pitch)) pitch = 0.0;
+
+    double negR6 = -R[6];
+    if (negR6 > 1.0) negR6 = 1.0;
+    if (negR6 < -1.0) negR6 = -1.0;
+    double roll = std::asin(negR6) * kRadToDeg;
+    if (!std::isfinite(roll)) roll = 0.0;
+
+    if (outAzimuthDeg) *outAzimuthDeg = static_cast<float>(az);
+    if (outPitchDeg) *outPitchDeg = static_cast<float>(pitch);
+    if (outRollDeg) *outRollDeg = static_cast<float>(roll);
+}
+
+static bool computeAndroidOrientationDegFromQuaternion(float qx, float qy, float qz, float qw,
+                                                       bool hasQw,
+                                                       float* outAzimuthDeg,
+                                                       float* outPitchDeg,
+                                                       float* outRollDeg) {
+    double q1 = static_cast<double>(qx);
+    double q2 = static_cast<double>(qy);
+    double q3 = static_cast<double>(qz);
+    double q0 = static_cast<double>(qw);
+    if (!std::isfinite(q1) || !std::isfinite(q2) || !std::isfinite(q3)) return false;
+    if (!hasQw || !std::isfinite(q0)) {
+        const double rem = 1.0 - (q1 * q1 + q2 * q2 + q3 * q3);
+        q0 = (rem > 0.0) ? std::sqrt(rem) : 0.0;
+    }
+    const double normSq = q1 * q1 + q2 * q2 + q3 * q3 + q0 * q0;
+    if (normSq < 1e-8) return false;
+    const double invNorm = 1.0 / std::sqrt(normSq);
+    q1 *= invNorm;
+    q2 *= invNorm;
+    q3 *= invNorm;
+    q0 *= invNorm;
+
+    const double sq_q1 = 2.0 * q1 * q1;
+    const double sq_q2 = 2.0 * q2 * q2;
+    const double sq_q3 = 2.0 * q3 * q3;
+    const double q1_q2 = 2.0 * q1 * q2;
+    const double q3_q0 = 2.0 * q3 * q0;
+    const double q1_q3 = 2.0 * q1 * q3;
+    const double q2_q0 = 2.0 * q2 * q0;
+    const double q2_q3 = 2.0 * q2 * q3;
+    const double q1_q0 = 2.0 * q1 * q0;
+
+    const double R[9] = {
+        1.0 - sq_q2 - sq_q3, q1_q2 - q3_q0,       q1_q3 + q2_q0,
+        q1_q2 + q3_q0,       1.0 - sq_q1 - sq_q3, q2_q3 - q1_q0,
+        q1_q3 - q2_q0,       q2_q3 + q1_q0,       1.0 - sq_q1 - sq_q2,
+    };
+    computeAndroidOrientationDegFromMatrix(R, outAzimuthDeg, outPitchDeg, outRollDeg);
+    return true;
+}
+
+static bool computeAndroidOrientationDegFromAccelMag(float ax, float ay, float az,
+                                                     float mx, float my, float mz,
+                                                     float* outAzimuthDeg,
+                                                     float* outPitchDeg,
+                                                     float* outRollDeg) {
+    const double Ax = static_cast<double>(ax);
+    const double Ay = static_cast<double>(ay);
+    const double Az = static_cast<double>(az);
+    const double Ex = static_cast<double>(mx);
+    const double Ey = static_cast<double>(my);
+    const double Ez = static_cast<double>(mz);
+
+    const double normSqA = Ax * Ax + Ay * Ay + Az * Az;
+    if (!std::isfinite(normSqA) || normSqA < 0.01) return false;
+
+    double Hx = Ey * Az - Ez * Ay;
+    double Hy = Ez * Ax - Ex * Az;
+    double Hz = Ex * Ay - Ey * Ax;
+    const double normH = std::sqrt(Hx * Hx + Hy * Hy + Hz * Hz);
+    if (!std::isfinite(normH) || normH < 0.1) return false;
+    const double invH = 1.0 / normH;
+    Hx *= invH;
+    Hy *= invH;
+    Hz *= invH;
+
+    const double invA = 1.0 / std::sqrt(normSqA);
+    const double ux = Ax * invA;
+    const double uy = Ay * invA;
+    const double uz = Az * invA;
+
+    const double Mx = uy * Hz - uz * Hy;
+    const double My = uz * Hx - ux * Hz;
+    const double Mz = ux * Hy - uy * Hx;
+
+    const double R[9] = {
+        Hx, Hy, Hz,
+        Mx, My, Mz,
+        ux, uy, uz,
+    };
+    computeAndroidOrientationDegFromMatrix(R, outAzimuthDeg, outPitchDeg, outRollDeg);
+    return true;
+}
+
+static V1_0::SensorStatus headingAccuracyRadToSensorStatus(float headingAccRad) {
+    if (!std::isfinite(headingAccRad) || headingAccRad <= 0.0f) {
+        return V1_0::SensorStatus::UNRELIABLE;
+    }
+    if (headingAccRad <= 0.18f) return V1_0::SensorStatus::ACCURACY_HIGH;
+    if (headingAccRad <= 0.40f) return V1_0::SensorStatus::ACCURACY_MEDIUM;
+    if (headingAccRad <= 0.80f) return V1_0::SensorStatus::ACCURACY_LOW;
+    return V1_0::SensorStatus::UNRELIABLE;
+}
+
 struct SamsungEcgStreamState {
     bool leadOnEstablished = false;
     bool carryValid = false;
     float carrySample = 0.0f;
     int64_t carryTsNs = 0;
     uint32_t frameSeq = 0;
+    uint32_t startupGuardPackets = 0;
     int lastNotifiedLeadOn = -1;
 
     void reset() {
@@ -807,12 +964,14 @@ struct SamsungEcgStreamState {
         carryValid = false;
         carrySample = 0.0f;
         carryTsNs = 0;
+        startupGuardPackets = 0;
         lastNotifiedLeadOn = -1;
     }
 };
 
 struct ParsedSamsungEcgPacket {
     bool leadOn = false;
+    bool railSaturated = false;
     uint8_t rawLeadOffByte = 0xFFu;
     uint8_t countFlag = 0u;
     uint8_t accuracy = 0u;
@@ -835,6 +994,9 @@ static ParsedSamsungEcgPacket decodeSamsungEcgPacketV1(const uint8_t pkt[128]) {
     for (size_t i = 0; i < rawCount; ++i) {
         const int32_t rawSample = readLeInt32(pkt + 16u + i * 4u);
         const int64_t centered = static_cast<int64_t>(rawSample) - static_cast<int64_t>(res.adcOffset);
+        if (centered >= kEcgStartupRailRawThreshold || centered <= -kEcgStartupRailRawThreshold) {
+            res.railSaturated = true;
+        }
         rawMv[i] = static_cast<double>(centered) * kSamsungEcgMvPerLsb;
     }
 
@@ -863,9 +1025,11 @@ static void translateSamsungEcgPacketToOppo(const uint8_t pkt[128],
 
     if (!parsed.leadOn) {
         // HeyEcg EcgMeasureManager.k() resets mIsLeadOnReady (C=false) on every state=2 lead-off event,
-        // so clear leadOnEstablished + carryValid to emit a fresh size=0 handshake when finger returns.
+        // so clear leadOnEstablished + carryValid + startupGuardPackets to emit a fresh size=0 handshake
+        // when finger returns.
         state->leadOnEstablished = false;
         state->carryValid = false;
+        state->startupGuardPackets = 0u;
         V2_1::Event ev{};
         ev.timestamp = tsNs;
         ev.sensorHandle = kVirtualOppoEcgHandle;
@@ -875,6 +1039,14 @@ static void translateSamsungEcgPacketToOppo(const uint8_t pkt[128],
         ev.u.data[2] = 0.0f;  // size = 0
         writeRawU32AsFloat(&ev.u.data[7], state->frameSeq++);
         out->push_back(ev);
+        return;
+    }
+
+    // Hold off emitting the initial lead-on handshake & sample #0 if AFE4510S is still
+    // discharging its enable saturation rail (+-1,012,074 counts) during the first <= 200 ms.
+    if (!state->leadOnEstablished && parsed.railSaturated &&
+        state->startupGuardPackets < kEcgMaxStartupGuardPackets) {
+        ++state->startupGuardPackets;
         return;
     }
 
@@ -959,7 +1131,9 @@ static void convertHidlEventToAidl(const V2_1::Event& src, AidlSensorEvent* dst)
             dst->payload.u.vec3.z = src.u.vec3.z;
             dst->payload.u.vec3.status = static_cast<int8_t>(src.u.vec3.status);
             break;
+        case V2_1::SensorType::ROTATION_VECTOR:
         case V2_1::SensorType::GAME_ROTATION_VECTOR:
+        case V2_1::SensorType::GEOMAGNETIC_ROTATION_VECTOR:
             dst->payload.tag = TAG_VEC4;
             dst->payload.u.vec4.x = src.u.vec4.x;
             dst->payload.u.vec4.y = src.u.vec4.y;
@@ -1224,11 +1398,17 @@ public:
     }
 
     Return<V1_0::Result> activate(int32_t sensorHandle, bool enabled) override {
-        int32_t targetHandle = sensorHandle;
-        bool targetEnabled = enabled;
+        struct PendingToggle {
+            int32_t handle;
+            bool enable;
+            bool* hwFlag;
+        };
+        std::vector<PendingToggle> toggles;
+        bool handledVirtualOrShared = false;
         {
             std::lock_guard<std::mutex> lk(mEcgLock);
             if (isVirtualOppoPpgHandle(sensorHandle)) {
+                handledVirtualOrShared = true;
                 if (sensorHandle == kVirtualOppoPpgG0Handle) {
                     mVirtualPpgG0Active.store(enabled, std::memory_order_release);
                 } else if (sensorHandle == kVirtualOppoPpgIr0Handle) {
@@ -1245,75 +1425,138 @@ public:
                     return V1_0::Result::OK;
                 }
                 const bool wantVendor = wantPpg || mVendorHrRawDirectActive.load(std::memory_order_acquire);
-                if (wantVendor == mVendorHrRawHwOn) {
-                    return V1_0::Result::OK;
+                if (wantVendor != mVendorHrRawHwOn) {
+                    mVendorHrRawHwOn = wantVendor;
+                    toggles.push_back({mVendorHrRawHandle, wantVendor, &mVendorHrRawHwOn});
                 }
-                targetHandle = mVendorHrRawHandle;
-                targetEnabled = wantVendor;
-                mVendorHrRawHwOn = wantVendor;
             } else if (mVendorHrRawHandle >= 0 && sensorHandle == mVendorHrRawHandle) {
+                handledVirtualOrShared = true;
                 mVendorHrRawDirectActive.store(enabled, std::memory_order_release);
                 const bool wantVendor = mVirtualPpgG0Active.load(std::memory_order_acquire) ||
                                         mVirtualPpgIr0Active.load(std::memory_order_acquire) ||
                                         mVirtualPpgR0Active.load(std::memory_order_acquire) ||
                                         mVendorHrRawDirectActive.load(std::memory_order_acquire);
-                if (wantVendor == mVendorHrRawHwOn) {
-                    return V1_0::Result::OK;
+                if (wantVendor != mVendorHrRawHwOn) {
+                    mVendorHrRawHwOn = wantVendor;
+                    toggles.push_back({mVendorHrRawHandle, wantVendor, &mVendorHrRawHwOn});
                 }
-                targetEnabled = wantVendor;
-                mVendorHrRawHwOn = wantVendor;
             } else if (sensorHandle == kVirtualOppoEcgHandle) {
+                handledVirtualOrShared = true;
                 if (mVendorEcgHandle < 0) return V1_0::Result::BAD_VALUE;
                 mVirtualEcgActive.store(enabled, std::memory_order_release);
                 mEcgHalfValid = false;
                 mEcgStreamState.reset();
                 if (!enabled) {
                     mEcgLoggedPackets = 0;
+                    mEcgLoggedLeadOnPackets = 0;
                     notifyDccEcgLeadState(false);
                 }
                 const bool wantVendor = mVirtualEcgActive.load(std::memory_order_acquire) ||
                                         mVendorEcgDirectActive.load(std::memory_order_acquire);
                 ALOGI("Virtual OPPO ECG (0x110b4) activate(%d) -> vendor AFE4510 handle=%d want=%d",
                       enabled ? 1 : 0, mVendorEcgHandle, wantVendor ? 1 : 0);
-                if (wantVendor == mVendorEcgHwOn) {
-                    return V1_0::Result::OK;
+                if (wantVendor != mVendorEcgHwOn) {
+                    mVendorEcgHwOn = wantVendor;
+                    toggles.push_back({mVendorEcgHandle, wantVendor, &mVendorEcgHwOn});
                 }
-                targetHandle = mVendorEcgHandle;
-                targetEnabled = wantVendor;
-                mVendorEcgHwOn = wantVendor;
             } else if (mVendorEcgHandle >= 0 && sensorHandle == mVendorEcgHandle) {
+                handledVirtualOrShared = true;
                 mVendorEcgDirectActive.store(enabled, std::memory_order_release);
                 const bool wantVendor = mVirtualEcgActive.load(std::memory_order_acquire) ||
                                         mVendorEcgDirectActive.load(std::memory_order_acquire);
-                if (wantVendor == mVendorEcgHwOn) {
-                    return V1_0::Result::OK;
+                if (wantVendor != mVendorEcgHwOn) {
+                    mVendorEcgHwOn = wantVendor;
+                    toggles.push_back({mVendorEcgHandle, wantVendor, &mVendorEcgHwOn});
                 }
-                targetEnabled = wantVendor;
-                mVendorEcgHwOn = wantVendor;
+            } else if (sensorHandle == kVirtualOppoOrientationHandle) {
+                handledVirtualOrShared = true;
+                const bool useRotVec = (mVendorRotVecHandle >= 0);
+                const bool useAccelMag = (!useRotVec && mVendorAccelHandle >= 0 && mVendorMagHandle >= 0);
+                if (!useRotVec && !useAccelMag) {
+                    return V1_0::Result::BAD_VALUE;
+                }
+                mVirtualOrientationActive.store(enabled, std::memory_order_release);
+                if (!enabled) {
+                    mOrientationFlushPending = false;
+                    mHasLastAccel = false;
+                    mHasLastMag = false;
+                }
+                ALOGI("Virtual OPPO ORIENTATION (type=3) activate(%d) -> rotVec=%d mag=%d accel=%d",
+                      enabled ? 1 : 0, mVendorRotVecHandle, mVendorMagHandle, mVendorAccelHandle);
+                if (useRotVec) {
+                    const bool wantRotVec = enabled || mVendorRotVecDirectActive.load(std::memory_order_acquire);
+                    if (wantRotVec != mVendorRotVecHwOn) {
+                        mVendorRotVecHwOn = wantRotVec;
+                        toggles.push_back({mVendorRotVecHandle, wantRotVec, &mVendorRotVecHwOn});
+                    }
+                    if (mVendorMagHandle >= 0) {
+                        const bool wantMag = enabled || mVendorMagDirectActive.load(std::memory_order_acquire);
+                        if (wantMag != mVendorMagHwOn) {
+                            mVendorMagHwOn = wantMag;
+                            toggles.push_back({mVendorMagHandle, wantMag, &mVendorMagHwOn});
+                        }
+                    }
+                } else {
+                    const bool wantAccel = enabled || mVendorAccelDirectActive.load(std::memory_order_acquire);
+                    if (wantAccel != mVendorAccelHwOn) {
+                        mVendorAccelHwOn = wantAccel;
+                        toggles.push_back({mVendorAccelHandle, wantAccel, &mVendorAccelHwOn});
+                    }
+                    const bool wantMag = enabled || mVendorMagDirectActive.load(std::memory_order_acquire);
+                    if (wantMag != mVendorMagHwOn) {
+                        mVendorMagHwOn = wantMag;
+                        toggles.push_back({mVendorMagHandle, wantMag, &mVendorMagHwOn});
+                    }
+                }
+            } else if (mVendorRotVecHandle >= 0 && sensorHandle == mVendorRotVecHandle) {
+                handledVirtualOrShared = true;
+                mVendorRotVecDirectActive.store(enabled, std::memory_order_release);
+                const bool wantVendor = mVirtualOrientationActive.load(std::memory_order_acquire) ||
+                                        mVendorRotVecDirectActive.load(std::memory_order_acquire);
+                if (wantVendor != mVendorRotVecHwOn) {
+                    mVendorRotVecHwOn = wantVendor;
+                    toggles.push_back({mVendorRotVecHandle, wantVendor, &mVendorRotVecHwOn});
+                }
+            } else if (mVendorMagHandle >= 0 && sensorHandle == mVendorMagHandle) {
+                handledVirtualOrShared = true;
+                mVendorMagDirectActive.store(enabled, std::memory_order_release);
+                const bool wantVendor = mVirtualOrientationActive.load(std::memory_order_acquire) ||
+                                        mVendorMagDirectActive.load(std::memory_order_acquire);
+                if (wantVendor != mVendorMagHwOn) {
+                    mVendorMagHwOn = wantVendor;
+                    toggles.push_back({mVendorMagHandle, wantVendor, &mVendorMagHwOn});
+                }
+            } else if (mVendorAccelHandle >= 0 && sensorHandle == mVendorAccelHandle) {
+                handledVirtualOrShared = true;
+                mVendorAccelDirectActive.store(enabled, std::memory_order_release);
+                const bool orientNeedsAccel = (mVendorRotVecHandle < 0) &&
+                                              mVirtualOrientationActive.load(std::memory_order_acquire);
+                const bool wantVendor = orientNeedsAccel ||
+                                        mVendorAccelDirectActive.load(std::memory_order_acquire);
+                if (wantVendor != mVendorAccelHwOn) {
+                    mVendorAccelHwOn = wantVendor;
+                    toggles.push_back({mVendorAccelHandle, wantVendor, &mVendorAccelHwOn});
+                }
             }
+        }
+        if (handledVirtualOrShared && toggles.empty()) {
+            return V1_0::Result::OK;
         }
         ScopedAIBinder b = getBackend();
         if (!b) return V1_0::Result::INVALID_OPERATION;
-        AParcel* in = nullptr;
-        AParcel* out = nullptr;
-        if (AIBinder_prepareTransaction(b.get(), &in) != STATUS_OK) return V1_0::Result::INVALID_OPERATION;
-        AParcel_writeInt32(in, targetHandle);
-        AParcel_writeBool(in, targetEnabled);
-        binder_status_t st = AIBinder_transact(b.get(), TX_ACTIVATE, &in, &out, 0);
-        AStatus* status = nullptr;
-        if (st == STATUS_OK && out) AParcel_readStatusHeader(out, &status);
-        V1_0::Result res = statusToHidlResult(status, st);
-        if (status) AStatus_delete(status);
-        if (out) AParcel_delete(out);
-        if (res != V1_0::Result::OK) {
-            std::lock_guard<std::mutex> lk(mEcgLock);
-            if (mVendorEcgHandle >= 0 && targetHandle == mVendorEcgHandle) {
-                mVendorEcgHwOn = !targetEnabled;
-            } else if (mVendorHrRawHandle >= 0 && targetHandle == mVendorHrRawHandle) {
-                mVendorHrRawHwOn = !targetEnabled;
+        if (!handledVirtualOrShared) {
+            return transactActivate(b.get(), sensorHandle, enabled);
+        }
+        V1_0::Result finalRes = V1_0::Result::OK;
+        for (const auto& t : toggles) {
+            V1_0::Result r = transactActivate(b.get(), t.handle, t.enable);
+            if (r != V1_0::Result::OK) {
+                std::lock_guard<std::mutex> lk(mEcgLock);
+                *(t.hwFlag) = !t.enable;
+                if (finalRes == V1_0::Result::OK) finalRes = r;
             }
         }
-        return res;
+        return finalRes;
     }
 
     Return<V1_0::Result> initialize(
@@ -1333,6 +1576,33 @@ public:
     Return<V1_0::Result> batch(int32_t sensorHandle,
                                int64_t samplingPeriodNs,
                                int64_t maxReportLatencyNs) override {
+        ScopedAIBinder b = getBackend();
+        if (!b) return V1_0::Result::INVALID_OPERATION;
+
+        if (sensorHandle == kVirtualOppoOrientationHandle) {
+            int32_t rotH = -1, magH = -1, accH = -1;
+            {
+                std::lock_guard<std::mutex> lk(mEcgLock);
+                rotH = mVendorRotVecHandle;
+                magH = mVendorMagHandle;
+                accH = mVendorAccelHandle;
+            }
+            const int64_t periodNs = (samplingPeriodNs < 20000000LL) ? 20000000LL : samplingPeriodNs;
+            if (rotH >= 0) {
+                V1_0::Result r = transactBatch(b.get(), rotH, periodNs, maxReportLatencyNs);
+                if (magH >= 0) {
+                    (void)transactBatch(b.get(), magH, periodNs, maxReportLatencyNs);
+                }
+                return r;
+            }
+            if (accH >= 0 && magH >= 0) {
+                V1_0::Result r1 = transactBatch(b.get(), accH, periodNs, maxReportLatencyNs);
+                V1_0::Result r2 = transactBatch(b.get(), magH, periodNs, maxReportLatencyNs);
+                return (r1 == V1_0::Result::OK) ? r2 : r1;
+            }
+            return V1_0::Result::BAD_VALUE;
+        }
+
         int32_t targetHandle = sensorHandle;
         if (isVirtualOppoPpgHandle(sensorHandle)) {
             std::lock_guard<std::mutex> lk(mEcgLock);
@@ -1343,26 +1613,23 @@ public:
             if (mVendorEcgHandle < 0) return V1_0::Result::BAD_VALUE;
             targetHandle = mVendorEcgHandle;
         }
-        ScopedAIBinder b = getBackend();
-        if (!b) return V1_0::Result::INVALID_OPERATION;
-        AParcel* in = nullptr;
-        AParcel* out = nullptr;
-        if (AIBinder_prepareTransaction(b.get(), &in) != STATUS_OK) return V1_0::Result::INVALID_OPERATION;
-        AParcel_writeInt32(in, targetHandle);
-        AParcel_writeInt64(in, samplingPeriodNs);
-        AParcel_writeInt64(in, maxReportLatencyNs);
-        binder_status_t st = AIBinder_transact(b.get(), TX_BATCH, &in, &out, 0);
-        AStatus* status = nullptr;
-        if (st == STATUS_OK && out) AParcel_readStatusHeader(out, &status);
-        V1_0::Result res = statusToHidlResult(status, st);
-        if (status) AStatus_delete(status);
-        if (out) AParcel_delete(out);
-        return res;
+        return transactBatch(b.get(), targetHandle, samplingPeriodNs, maxReportLatencyNs);
     }
 
     Return<V1_0::Result> flush(int32_t sensorHandle) override {
         int32_t targetHandle = sensorHandle;
-        if (isVirtualOppoPpgHandle(sensorHandle)) {
+        if (sensorHandle == kVirtualOppoOrientationHandle) {
+            std::lock_guard<std::mutex> lk(mEcgLock);
+            if (mVendorRotVecHandle >= 0) {
+                targetHandle = mVendorRotVecHandle;
+                mOrientationFlushPending = true;
+            } else if (mVendorMagHandle >= 0) {
+                targetHandle = mVendorMagHandle;
+                mOrientationFlushPending = true;
+            } else {
+                return V1_0::Result::BAD_VALUE;
+            }
+        } else if (isVirtualOppoPpgHandle(sensorHandle)) {
             std::lock_guard<std::mutex> lk(mEcgLock);
             if (mVendorHrRawHandle < 0) return V1_0::Result::OK;
             targetHandle = mVendorHrRawHandle;
@@ -1373,17 +1640,7 @@ public:
         }
         ScopedAIBinder b = getBackend();
         if (!b) return V1_0::Result::INVALID_OPERATION;
-        AParcel* in = nullptr;
-        AParcel* out = nullptr;
-        if (AIBinder_prepareTransaction(b.get(), &in) != STATUS_OK) return V1_0::Result::INVALID_OPERATION;
-        AParcel_writeInt32(in, targetHandle);
-        binder_status_t st = AIBinder_transact(b.get(), TX_FLUSH, &in, &out, 0);
-        AStatus* status = nullptr;
-        if (st == STATUS_OK && out) AParcel_readStatusHeader(out, &status);
-        V1_0::Result res = statusToHidlResult(status, st);
-        if (status) AStatus_delete(status);
-        if (out) AParcel_delete(out);
-        return res;
+        return transactFlush(b.get(), targetHandle);
     }
 
     Return<V1_0::Result> injectSensorData(const V1_0::Event& event) override {
@@ -1432,6 +1689,57 @@ public:
     }
 
 private:
+    static V1_0::Result transactActivate(AIBinder* binder, int32_t handle, bool enabled) {
+        if (!binder) return V1_0::Result::INVALID_OPERATION;
+        AParcel* in = nullptr;
+        AParcel* out = nullptr;
+        if (AIBinder_prepareTransaction(binder, &in) != STATUS_OK) return V1_0::Result::INVALID_OPERATION;
+        AParcel_writeInt32(in, handle);
+        AParcel_writeBool(in, enabled);
+        binder_status_t st = AIBinder_transact(binder, TX_ACTIVATE, &in, &out, 0);
+        AStatus* status = nullptr;
+        if (st == STATUS_OK && out) AParcel_readStatusHeader(out, &status);
+        V1_0::Result res = statusToHidlResult(status, st);
+        if (status) AStatus_delete(status);
+        if (out) AParcel_delete(out);
+        return res;
+    }
+
+    static V1_0::Result transactBatch(AIBinder* binder,
+                                      int32_t handle,
+                                      int64_t samplingPeriodNs,
+                                      int64_t maxReportLatencyNs) {
+        if (!binder) return V1_0::Result::INVALID_OPERATION;
+        AParcel* in = nullptr;
+        AParcel* out = nullptr;
+        if (AIBinder_prepareTransaction(binder, &in) != STATUS_OK) return V1_0::Result::INVALID_OPERATION;
+        AParcel_writeInt32(in, handle);
+        AParcel_writeInt64(in, samplingPeriodNs);
+        AParcel_writeInt64(in, maxReportLatencyNs);
+        binder_status_t st = AIBinder_transact(binder, TX_BATCH, &in, &out, 0);
+        AStatus* status = nullptr;
+        if (st == STATUS_OK && out) AParcel_readStatusHeader(out, &status);
+        V1_0::Result res = statusToHidlResult(status, st);
+        if (status) AStatus_delete(status);
+        if (out) AParcel_delete(out);
+        return res;
+    }
+
+    static V1_0::Result transactFlush(AIBinder* binder, int32_t handle) {
+        if (!binder) return V1_0::Result::INVALID_OPERATION;
+        AParcel* in = nullptr;
+        AParcel* out = nullptr;
+        if (AIBinder_prepareTransaction(binder, &in) != STATUS_OK) return V1_0::Result::INVALID_OPERATION;
+        AParcel_writeInt32(in, handle);
+        binder_status_t st = AIBinder_transact(binder, TX_FLUSH, &in, &out, 0);
+        AStatus* status = nullptr;
+        if (st == STATUS_OK && out) AParcel_readStatusHeader(out, &status);
+        V1_0::Result res = statusToHidlResult(status, st);
+        if (status) AStatus_delete(status);
+        if (out) AParcel_delete(out);
+        return res;
+    }
+
     ScopedAIBinder getBackend() {
         std::lock_guard<std::mutex> lk(mBackendLock);
         if (mAidlBinder && AIBinder_isAlive(mAidlBinder)) {
@@ -1473,17 +1781,42 @@ private:
                 readAidlSensorInfoVector(outParcel, out);
                 int32_t foundEcgHandle = -1;
                 int32_t foundHrRawHandle = -1;
+                int32_t foundRotVecHandle = -1;
+                bool foundRotVecWakeup = true;
+                int32_t foundMagHandle = -1;
+                bool foundMagWakeup = true;
+                int32_t foundAccelHandle = -1;
+                bool foundAccelWakeup = true;
+                bool hasOrientation = false;
                 bool hasOppoEcg = false;
                 bool hasOppoPpgG0 = false;
                 bool hasOppoPpgIr0 = false;
                 bool hasOppoPpgR0 = false;
                 for (const auto& info : *out) {
                     const int32_t t = static_cast<int32_t>(info.type);
+                    const bool isWakeup = ((info.flags & 1u) != 0u);
                     if (t == kSamsungEcgSensorType || info.typeAsString == "com.samsung.sensor.ecg") {
                         foundEcgHandle = info.sensorHandle;
                     } else if (info.typeAsString == "com.samsung.sensor.hr_raw" ||
                                info.typeAsString == "com.samsung.sensor.ppg") {
                         foundHrRawHandle = info.sensorHandle;
+                    } else if (t == static_cast<int32_t>(V2_1::SensorType::ORIENTATION)) {
+                        hasOrientation = true;
+                    } else if (t == static_cast<int32_t>(V2_1::SensorType::ROTATION_VECTOR)) {
+                        if (foundRotVecHandle < 0 || (foundRotVecWakeup && !isWakeup)) {
+                            foundRotVecHandle = info.sensorHandle;
+                            foundRotVecWakeup = isWakeup;
+                        }
+                    } else if (t == static_cast<int32_t>(V2_1::SensorType::MAGNETIC_FIELD)) {
+                        if (foundMagHandle < 0 || (foundMagWakeup && !isWakeup)) {
+                            foundMagHandle = info.sensorHandle;
+                            foundMagWakeup = isWakeup;
+                        }
+                    } else if (t == static_cast<int32_t>(V2_1::SensorType::ACCELEROMETER)) {
+                        if (foundAccelHandle < 0 || (foundAccelWakeup && !isWakeup)) {
+                            foundAccelHandle = info.sensorHandle;
+                            foundAccelWakeup = isWakeup;
+                        }
                     } else if (t == kOppoEcgSensorType) {
                         hasOppoEcg = true;
                     } else if (t == kOppoPpgRawG0SensorType) {
@@ -1498,11 +1831,20 @@ private:
                     std::lock_guard<std::mutex> lk(mEcgLock);
                     if (foundEcgHandle >= 0) mVendorEcgHandle = foundEcgHandle;
                     if (foundHrRawHandle >= 0) mVendorHrRawHandle = foundHrRawHandle;
+                    if (foundRotVecHandle >= 0) mVendorRotVecHandle = foundRotVecHandle;
+                    if (foundMagHandle >= 0) mVendorMagHandle = foundMagHandle;
+                    if (foundAccelHandle >= 0) mVendorAccelHandle = foundAccelHandle;
                 }
                 if (foundEcgHandle >= 0 && !hasOppoEcg) {
                     out->push_back(makeVirtualOppoEcgSensorInfo());
                     ALOGI("getSensorsList: exposed virtual OPPO ECG (0x110b4 handle=0x%x) backed by SM-L705F AFE4510S (handle=%d)",
                           kVirtualOppoEcgHandle, foundEcgHandle);
+                }
+                if (!hasOrientation &&
+                    (foundRotVecHandle >= 0 || (foundAccelHandle >= 0 && foundMagHandle >= 0))) {
+                    out->push_back(makeVirtualOppoOrientationSensorInfo());
+                    ALOGI("getSensorsList: exposed virtual ORIENTATION (type=3 handle=0x%x) backed by rotVec=%d mag=%d accel=%d",
+                          kVirtualOppoOrientationHandle, foundRotVecHandle, foundMagHandle, foundAccelHandle);
                 }
                 // Expose virtual OPPO PPG raw sensors required by HeyResearch PwvSensorReader (60s checkup).
                 // Never fabricates fake medical readings; forwards real com.samsung.sensor.hr_raw when present.
@@ -1521,8 +1863,8 @@ private:
                         kVirtualOppoPpgR0Handle, kOppoPpgRawR0SensorType,
                         "OPPO Virtual PPG Raw R0 (Bridge)", "com.oplus.sensor.ppg_raw_r0"));
                 }
-                ALOGI("getSensorsList: bridged %zu sensors from SM-L705F multihal (vendorHrRaw=%d)",
-                      out->size(), foundHrRawHandle);
+                ALOGI("getSensorsList: bridged %zu sensors from SM-L705F multihal (vendorHrRaw=%d rotVec=%d mag=%d)",
+                      out->size(), foundHrRawHandle, foundRotVecHandle, foundMagHandle);
             } else {
                 ALOGW("getSensorsList AIDL error: %s", status ? AStatus_getDescription(status) : "null");
             }
@@ -1702,6 +2044,7 @@ private:
         uint8_t fullPkt[128];
         int64_t pktTs = aev.timestamp;
         uint32_t logIdx = 0;
+        uint32_t leadOnLogIdx = 0;
         bool shouldNotifyLead = false;
         bool notifyLeadVal = false;
         ParsedSamsungEcgPacket parsed{};
@@ -1722,6 +2065,12 @@ private:
                 ++mEcgLoggedPackets;
             }
             translateSamsungEcgPacketToOppo(fullPkt, pktTs, &mEcgStreamState, out, &parsed);
+            if (parsed.leadOn) {
+                leadOnLogIdx = mEcgLoggedLeadOnPackets;
+                if (mEcgLoggedLeadOnPackets < 6u) {
+                    ++mEcgLoggedLeadOnPackets;
+                }
+            }
             const int curLeadInt = parsed.leadOn ? 1 : 0;
             if (curLeadInt != mEcgStreamState.lastNotifiedLeadOn) {
                 mEcgStreamState.lastNotifiedLeadOn = curLeadInt;
@@ -1732,15 +2081,147 @@ private:
         if (!ready) return;
 
         if (shouldNotifyLead) {
-            ALOGI("AFE4510S ECG electrode transition -> leadOn=%d (pkt[58]=0x%02x cntFlag=%u adcOff=%d)",
-                  notifyLeadVal ? 1 : 0, parsed.rawLeadOffByte, parsed.countFlag, parsed.adcOffset);
+            ALOGI("AFE4510S ECG electrode transition -> leadOn=%d (pkt[58]=0x%02x cntFlag=%u adcOff=%d railSat=%d)",
+                  notifyLeadVal ? 1 : 0, parsed.rawLeadOffByte, parsed.countFlag,
+                  parsed.adcOffset, parsed.railSaturated ? 1 : 0);
             notifyDccEcgLeadState(notifyLeadVal);
         }
-        if (logIdx < 6u) {
-            ALOGI("AFE4510S ECG v1 pkt#%u ts=%lld leadOn=%d(b58=0x%02x) cntFlag=%u acc=%u adcOff=%d s250[0]=%.0f s250[1]=%.0f",
-                  logIdx, static_cast<long long>(pktTs), parsed.leadOn ? 1 : 0,
-                  parsed.rawLeadOffByte, parsed.countFlag, parsed.accuracy, parsed.adcOffset,
-                  parsed.oppoSamples250[0], parsed.oppoSamples250[1]);
+        if (logIdx < 6u || (parsed.leadOn && leadOnLogIdx < 6u)) {
+            ALOGI("AFE4510S ECG v1 pkt#%u(on#%u) ts=%lld leadOn=%d(b58=0x%02x) railSat=%d cntFlag=%u acc=%u adcOff=%d s250=[%.0f,%.0f,%.0f,%.0f,%.0f]",
+                  logIdx, leadOnLogIdx, static_cast<long long>(pktTs), parsed.leadOn ? 1 : 0,
+                  parsed.rawLeadOffByte, parsed.railSaturated ? 1 : 0, parsed.countFlag,
+                  parsed.accuracy, parsed.adcOffset,
+                  parsed.oppoSamples250[0], parsed.oppoSamples250[1], parsed.oppoSamples250[2],
+                  parsed.oppoSamples250[3], parsed.oppoSamples250[4]);
+        }
+    }
+
+    void handleVendorRotVecForOrientation(const AidlSensorEvent& aev, std::vector<V2_1::Event>* out) {
+        if (!out) return;
+        float qx = 0.0f, qy = 0.0f, qz = 0.0f, qw = 0.0f, headingAcc = 0.0f;
+        bool hasQw = false;
+        if (aev.payload.tag == TAG_VEC4) {
+            qx = aev.payload.u.vec4.x;
+            qy = aev.payload.u.vec4.y;
+            qz = aev.payload.u.vec4.z;
+            qw = aev.payload.u.vec4.w;
+            hasQw = (std::fabs(qw) > 1e-6f) || ((qx * qx + qy * qy + qz * qz) < 0.999f);
+        } else if (aev.payload.tag == TAG_DATA) {
+            qx = aev.payload.u.data.values[0];
+            qy = aev.payload.u.data.values[1];
+            qz = aev.payload.u.data.values[2];
+            qw = aev.payload.u.data.values[3];
+            headingAcc = aev.payload.u.data.values[4];
+            hasQw = (std::fabs(qw) > 1e-6f);
+        } else {
+            return;
+        }
+        float az = 0.0f, pitch = 0.0f, roll = 0.0f;
+        if (!computeAndroidOrientationDegFromQuaternion(qx, qy, qz, qw, hasQw, &az, &pitch, &roll)) {
+            return;
+        }
+        V1_0::SensorStatus status = V1_0::SensorStatus::UNRELIABLE;
+        uint32_t logIdx = 0;
+        {
+            std::lock_guard<std::mutex> lk(mEcgLock);
+            if (mHasMagStatus) {
+                status = mLatestMagStatus;
+            } else if (headingAcc > 0.0f) {
+                status = headingAccuracyRadToSensorStatus(headingAcc);
+            }
+            logIdx = mOrientationLoggedEvents;
+            if (mOrientationLoggedEvents < 3u) ++mOrientationLoggedEvents;
+        }
+        V2_1::Event ev{};
+        ev.timestamp = aev.timestamp;
+        ev.sensorHandle = kVirtualOppoOrientationHandle;
+        ev.sensorType = V2_1::SensorType::ORIENTATION;
+        ev.u.vec3.x = az;
+        ev.u.vec3.y = pitch;
+        ev.u.vec3.z = roll;
+        ev.u.vec3.status = status;
+        out->push_back(ev);
+        if (logIdx < 3u) {
+            ALOGI("Virtual ORIENTATION (rotVec) #%u: az=%.1f pitch=%.1f roll=%.1f status=%d",
+                  logIdx, az, pitch, roll, static_cast<int>(status));
+        }
+    }
+
+    void handleVendorMagForOrientation(const AidlSensorEvent& aev,
+                                       bool synthesizeFromAccelMag,
+                                       std::vector<V2_1::Event>* out) {
+        if (aev.payload.tag != TAG_VEC3) return;
+        float ax = 0.0f, ay = 0.0f, azVal = 0.0f;
+        bool haveAccel = false;
+        V1_0::SensorStatus magStatus = static_cast<V1_0::SensorStatus>(aev.payload.u.vec3.status);
+        {
+            std::lock_guard<std::mutex> lk(mEcgLock);
+            mLatestMagStatus = magStatus;
+            mHasMagStatus = true;
+            mLastMag[0] = aev.payload.u.vec3.x;
+            mLastMag[1] = aev.payload.u.vec3.y;
+            mLastMag[2] = aev.payload.u.vec3.z;
+            mHasLastMag = true;
+            if (synthesizeFromAccelMag && mHasLastAccel) {
+                ax = mLastAccel[0];
+                ay = mLastAccel[1];
+                azVal = mLastAccel[2];
+                haveAccel = true;
+            }
+        }
+        if (synthesizeFromAccelMag && haveAccel && out) {
+            float az = 0.0f, pitch = 0.0f, roll = 0.0f;
+            if (computeAndroidOrientationDegFromAccelMag(
+                    ax, ay, azVal,
+                    aev.payload.u.vec3.x, aev.payload.u.vec3.y, aev.payload.u.vec3.z,
+                    &az, &pitch, &roll)) {
+                V2_1::Event ev{};
+                ev.timestamp = aev.timestamp;
+                ev.sensorHandle = kVirtualOppoOrientationHandle;
+                ev.sensorType = V2_1::SensorType::ORIENTATION;
+                ev.u.vec3.x = az;
+                ev.u.vec3.y = pitch;
+                ev.u.vec3.z = roll;
+                ev.u.vec3.status = magStatus;
+                out->push_back(ev);
+            }
+        }
+    }
+
+    void handleVendorAccelForOrientation(const AidlSensorEvent& aev, std::vector<V2_1::Event>* out) {
+        if (aev.payload.tag != TAG_VEC3) return;
+        float mx = 0.0f, my = 0.0f, mz = 0.0f;
+        bool haveMag = false;
+        V1_0::SensorStatus magStatus = V1_0::SensorStatus::UNRELIABLE;
+        {
+            std::lock_guard<std::mutex> lk(mEcgLock);
+            mLastAccel[0] = aev.payload.u.vec3.x;
+            mLastAccel[1] = aev.payload.u.vec3.y;
+            mLastAccel[2] = aev.payload.u.vec3.z;
+            mHasLastAccel = true;
+            if (mHasLastMag) {
+                mx = mLastMag[0];
+                my = mLastMag[1];
+                mz = mLastMag[2];
+                magStatus = mLatestMagStatus;
+                haveMag = true;
+            }
+        }
+        if (haveMag && out) {
+            float az = 0.0f, pitch = 0.0f, roll = 0.0f;
+            if (computeAndroidOrientationDegFromAccelMag(
+                    aev.payload.u.vec3.x, aev.payload.u.vec3.y, aev.payload.u.vec3.z,
+                    mx, my, mz, &az, &pitch, &roll)) {
+                V2_1::Event ev{};
+                ev.timestamp = aev.timestamp;
+                ev.sensorHandle = kVirtualOppoOrientationHandle;
+                ev.sensorType = V2_1::SensorType::ORIENTATION;
+                ev.u.vec3.x = az;
+                ev.u.vec3.y = pitch;
+                ev.u.vec3.z = roll;
+                ev.u.vec3.status = magStatus;
+                out->push_back(ev);
+            }
         }
     }
 
@@ -1806,35 +2287,104 @@ private:
                 hidl21Out.clear();
                 const int32_t vendorEcgH = mVendorEcgHandle;
                 const int32_t vendorHrRawH = mVendorHrRawHandle;
+                const int32_t vendorRotVecH = mVendorRotVecHandle;
+                const int32_t vendorMagH = mVendorMagHandle;
+                const int32_t vendorAccelH = mVendorAccelHandle;
                 const bool virtualEcgOn = mVirtualEcgActive.load(std::memory_order_acquire);
                 const bool directEcgOn = mVendorEcgDirectActive.load(std::memory_order_acquire);
                 const bool virtualPpgOn = mVirtualPpgG0Active.load(std::memory_order_acquire) ||
                                           mVirtualPpgIr0Active.load(std::memory_order_acquire) ||
                                           mVirtualPpgR0Active.load(std::memory_order_acquire);
                 const bool directHrRawOn = mVendorHrRawDirectActive.load(std::memory_order_acquire);
+                const bool virtualOrientOn = mVirtualOrientationActive.load(std::memory_order_acquire);
+                const bool directRotVecOn = mVendorRotVecDirectActive.load(std::memory_order_acquire);
+                const bool directMagOn = mVendorMagDirectActive.load(std::memory_order_acquire);
+                const bool directAccelOn = mVendorAccelDirectActive.load(std::memory_order_acquire);
 
                 for (size_t i = 0; i < toRead; ++i) {
-                    if (vendorEcgH >= 0 && aidlBuf[i].sensorHandle == vendorEcgH) {
+                    const auto& aev = aidlBuf[i];
+                    if (aev.payload.tag == TAG_META) {
+                        const bool isOrientFlushSource =
+                            (vendorRotVecH >= 0 && aev.sensorHandle == vendorRotVecH) ||
+                            (vendorRotVecH < 0 && vendorMagH >= 0 && aev.sensorHandle == vendorMagH);
+                        if (isOrientFlushSource) {
+                            bool emitVirtualFlush = false;
+                            {
+                                std::lock_guard<std::mutex> lk(mEcgLock);
+                                if (mOrientationFlushPending) {
+                                    mOrientationFlushPending = false;
+                                    emitVirtualFlush = true;
+                                }
+                            }
+                            if (emitVirtualFlush) {
+                                V2_1::Event fev{};
+                                convertAidlEventToHidl(aev, &fev);
+                                fev.sensorHandle = kVirtualOppoOrientationHandle;
+                                hidl21Out.push_back(fev);
+                            }
+                            const bool forwardDirect =
+                                (vendorRotVecH >= 0 && aev.sensorHandle == vendorRotVecH) ? directRotVecOn : directMagOn;
+                            if (forwardDirect) {
+                                V2_1::Event ev{};
+                                convertAidlEventToHidl(aev, &ev);
+                                hidl21Out.push_back(ev);
+                            }
+                            continue;
+                        }
+                        V2_1::Event ev{};
+                        convertAidlEventToHidl(aev, &ev);
+                        hidl21Out.push_back(ev);
+                        continue;
+                    }
+
+                    if (vendorEcgH >= 0 && aev.sensorHandle == vendorEcgH) {
                         if (virtualEcgOn) {
-                            handleVendorEcgEvent(aidlBuf[i], &hidl21Out);
+                            handleVendorEcgEvent(aev, &hidl21Out);
                         }
                         if (directEcgOn) {
                             V2_1::Event ev{};
-                            convertAidlEventToHidl(aidlBuf[i], &ev);
+                            convertAidlEventToHidl(aev, &ev);
                             hidl21Out.push_back(ev);
                         }
-                    } else if (vendorHrRawH >= 0 && aidlBuf[i].sensorHandle == vendorHrRawH) {
+                    } else if (vendorHrRawH >= 0 && aev.sensorHandle == vendorHrRawH) {
                         if (virtualPpgOn) {
-                            handleVendorHrRawEvent(aidlBuf[i], &hidl21Out);
+                            handleVendorHrRawEvent(aev, &hidl21Out);
                         }
                         if (directHrRawOn) {
                             V2_1::Event ev{};
-                            convertAidlEventToHidl(aidlBuf[i], &ev);
+                            convertAidlEventToHidl(aev, &ev);
+                            hidl21Out.push_back(ev);
+                        }
+                    } else if (vendorRotVecH >= 0 && aev.sensorHandle == vendorRotVecH) {
+                        if (virtualOrientOn) {
+                            handleVendorRotVecForOrientation(aev, &hidl21Out);
+                        }
+                        if (directRotVecOn) {
+                            V2_1::Event ev{};
+                            convertAidlEventToHidl(aev, &ev);
+                            hidl21Out.push_back(ev);
+                        }
+                    } else if (vendorMagH >= 0 && aev.sensorHandle == vendorMagH) {
+                        if (virtualOrientOn) {
+                            handleVendorMagForOrientation(aev, (vendorRotVecH < 0), &hidl21Out);
+                        }
+                        if (directMagOn) {
+                            V2_1::Event ev{};
+                            convertAidlEventToHidl(aev, &ev);
+                            hidl21Out.push_back(ev);
+                        }
+                    } else if (vendorRotVecH < 0 && vendorAccelH >= 0 && aev.sensorHandle == vendorAccelH) {
+                        if (virtualOrientOn) {
+                            handleVendorAccelForOrientation(aev, &hidl21Out);
+                        }
+                        if (directAccelOn) {
+                            V2_1::Event ev{};
+                            convertAidlEventToHidl(aev, &ev);
                             hidl21Out.push_back(ev);
                         }
                     } else {
                         V2_1::Event ev{};
-                        convertAidlEventToHidl(aidlBuf[i], &ev);
+                        convertAidlEventToHidl(aev, &ev);
                         hidl21Out.push_back(ev);
                     }
                 }
@@ -1918,7 +2468,8 @@ private:
     std::thread mEventPumpThread;
     std::thread mWakeLockPumpThread;
 
-    // Virtual OPPO ECG (0x110b4) <- SM-L705F AFE4510S ECG (69669) + PPG Raw (0x110a9/ab/ae) state
+    // Virtual OPPO ECG (0x110b4) <- SM-L705F AFE4510S ECG (69669), PPG Raw (0x110a9/ab/ae),
+    // and Virtual ORIENTATION (type=3 for HeyCompass) <- ROTATION_VECTOR (11) + MAGNETIC_FIELD (2)
     std::mutex mEcgLock;
     int32_t mVendorEcgHandle = -1;
     bool mVendorEcgHwOn = false;
@@ -1930,12 +2481,31 @@ private:
     std::atomic<bool> mVirtualPpgIr0Active{false};
     std::atomic<bool> mVirtualPpgR0Active{false};
     std::atomic<bool> mVendorHrRawDirectActive{false};
+    int32_t mVendorRotVecHandle = -1;
+    bool mVendorRotVecHwOn = false;
+    std::atomic<bool> mVendorRotVecDirectActive{false};
+    int32_t mVendorMagHandle = -1;
+    bool mVendorMagHwOn = false;
+    std::atomic<bool> mVendorMagDirectActive{false};
+    int32_t mVendorAccelHandle = -1;
+    bool mVendorAccelHwOn = false;
+    std::atomic<bool> mVendorAccelDirectActive{false};
+    std::atomic<bool> mVirtualOrientationActive{false};
+    bool mOrientationFlushPending = false;
+    bool mHasMagStatus = false;
+    V1_0::SensorStatus mLatestMagStatus = V1_0::SensorStatus::UNRELIABLE;
+    bool mHasLastMag = false;
+    float mLastMag[3] = {0.0f, 0.0f, 0.0f};
+    bool mHasLastAccel = false;
+    float mLastAccel[3] = {0.0f, 0.0f, 0.0f};
+    uint32_t mOrientationLoggedEvents = 0;
     uint32_t mPpgFrameSeq = 0;
     bool mEcgHalfValid = false;
     int64_t mEcgHalfTs = 0;
     uint8_t mEcgHalfBytes[64] = {};
     SamsungEcgStreamState mEcgStreamState{};
     uint32_t mEcgLoggedPackets = 0;
+    uint32_t mEcgLoggedLeadOnPackets = 0;
 };
 
 static bool runSelfTest() {
@@ -2095,8 +2665,8 @@ static bool runSelfTest() {
 
     // 8. Verify virtual OPPO ECG (0x110b4) + PPG raw (0x110a9/ab/ae), Samsung ECGHandler Version 1
     //    128B packet decoding (pkt[58] lead_off, pkt[61] 500->250Hz decimation, pkt[116] adc_offset,
-    //    mV * 65000 OPPO gain), mandatory size=0 lead-on handshake for HeyEcg EcgMeasureManager.r,
-    //    uniform 2-sample batching across 1-sample carry, and raw int32 frameSeq.
+    //    exact libecgprocess.so 4438.42 counts/mV gain, +-200mV DC non-clipping, startup rail guard),
+    //    mandatory size=0 lead-on handshake, uniform 2-sample batching across 1-sample carry, and frameSeq.
     {
         const V2_1::SensorInfo ecgInfo = makeVirtualOppoEcgSensorInfo();
         const V2_1::SensorInfo ppgG0 = makeVirtualOppoPpgSensorInfo(
@@ -2115,22 +2685,38 @@ static bool runSelfTest() {
             return false;
         }
         uint8_t pkt[128] = {0};
-        // Configure Samsung ECGHandler v1 packet: lead_off=0 (lead-on), count_flag=1 (10 samples @ 500 Hz),
-        // adc_offset=1000, pair 0=(4757, 4757) -> +1.000 mV -> +65000 OPPO counts,
-        // pair 1=(-2757, -2757) -> -1.000 mV -> -65000 OPPO counts, pairs 2..4 = 1000 -> 0 counts.
+        // Startup rail-saturation transient guard: raw=1,012,074 right on AFE enable must be
+        // skipped before emitting size=0 handshake so libecgprocess.so ecg_first_data isn't poisoned.
         pkt[58] = 0u;
         pkt[61] = 1u;
         const int32_t adcOff = 1000;
         std::memcpy(pkt + 116, &adcOff, 4);
-        const int32_t raw10[10] = {4757, 4757, -2757, -2757, 1000, 1000, 1000, 1000, 2879, 2879};
+        const int32_t satRaw = 1012074;
+        for (size_t i = 0; i < 10u; ++i) {
+            std::memcpy(pkt + 16u + i * 4u, &satRaw, 4);
+        }
+        SamsungEcgStreamState st{};
+        std::vector<V2_1::Event> outSat;
+        translateSamsungEcgPacketToOppo(pkt, 980000000LL, &st, &outSat);
+        if (!outSat.empty() || st.leadOnEstablished || st.startupGuardPackets != 1u) {
+            fprintf(stderr, "[FAIL] ECG startup rail-transient guard failed (out=%zu guard=%u)\n",
+                    outSat.size(), st.startupGuardPackets);
+            return false;
+        }
+
+        // Settled Samsung ECGHandler v1 packet: lead_off=0 (lead-on), count_flag=1 (10 samples @ 500 Hz),
+        // adc_offset=1000, pair 0=(4757, 4757) -> +1.000 mV -> +4438 counts (exact libecgprocess.so gain),
+        // pair 1=(-2757, -2757) -> -1.000 mV -> -4438 counts, pair 2=(752478, 752478) -> +200 mV DC
+        // -> +887,683 counts (well inside +-8,388,607, NEVER rail-clipped!), pair 3=1000 -> 0,
+        // pair 4=(2879, 2879) -> +0.500 mV -> +2220 counts.
+        const int32_t raw10[10] = {4757, 4757, -2757, -2757, 752478, 752478, 1000, 1000, 2879, 2879};
         for (size_t i = 0; i < 10u; ++i) {
             std::memcpy(pkt + 16u + i * 4u, &raw10[i], 4);
         }
 
-        SamsungEcgStreamState st{};
         std::vector<V2_1::Event> outPkt1;
         translateSamsungEcgPacketToOppo(pkt, 1000000000LL, &st, &outPkt1);
-        // Packet 1 (rising lead-on): 1 handshake (size=0) + 2 sample batches (size=2) = 3 events, 1 sample carried
+        // Packet 1 (settled rising lead-on): 1 handshake (size=0) + 2 sample batches (size=2) = 3 events, 1 sample carried
         uint32_t seq0 = 999u, seq2 = 999u;
         if (outPkt1.size() == 3u) {
             std::memcpy(&seq0, &outPkt1[0].u.data[7], sizeof(uint32_t));
@@ -2139,23 +2725,27 @@ static bool runSelfTest() {
         if (outPkt1.size() != 3u || !st.leadOnEstablished || !st.carryValid ||
             outPkt1[0].u.data[0] != 1.0f || outPkt1[0].u.data[1] != 1.0f || outPkt1[0].u.data[2] != 0.0f ||
             outPkt1[1].u.data[2] != 2.0f ||
-            std::fabs(outPkt1[1].u.data[3] - 65000.0f) > 30.0f ||
-            std::fabs(outPkt1[1].u.data[4] - (-65000.0f)) > 30.0f ||
-            outPkt1[2].u.data[2] != 2.0f || outPkt1[2].u.data[3] != 0.0f || outPkt1[2].u.data[4] != 0.0f ||
+            std::fabs(outPkt1[1].u.data[3] - 4438.0f) > 5.0f ||
+            std::fabs(outPkt1[1].u.data[4] - (-4438.0f)) > 5.0f ||
+            outPkt1[2].u.data[2] != 2.0f ||
+            std::fabs(outPkt1[2].u.data[3] - 887683.0f) > 50.0f ||
+            outPkt1[2].u.data[4] != 0.0f ||
             seq0 != 0u || seq2 != 2u) {
-            fprintf(stderr, "[FAIL] translateSamsungEcgPacketToOppo pkt1 handshake/scaling mismatch (n=%zu)\n",
-                    outPkt1.size());
+            fprintf(stderr, "[FAIL] translateSamsungEcgPacketToOppo pkt1 handshake/scaling mismatch (n=%zu s0=%.1f s2=%.1f)\n",
+                    outPkt1.size(),
+                    outPkt1.size() > 1 ? outPkt1[1].u.data[3] : -1.0f,
+                    outPkt1.size() > 2 ? outPkt1[2].u.data[3] : -1.0f);
             return false;
         }
 
-        // Packet 2 (steady lead-on): carried sample + 5 new = 6 samples -> 3 uniform size=2 events, carry=false
+        // Packet 2 (steady lead-on): carried sample (+0.5 mV -> +2220) + 5 new = 6 samples -> 3 uniform size=2 events
         std::vector<V2_1::Event> outPkt2;
         translateSamsungEcgPacketToOppo(pkt, 1020000000LL, &st, &outPkt2);
         if (outPkt2.size() != 3u || st.carryValid ||
             outPkt2[0].u.data[2] != 2.0f || outPkt2[1].u.data[2] != 2.0f || outPkt2[2].u.data[2] != 2.0f ||
-            std::fabs(outPkt2[0].u.data[3] - 32505.0f) > 30.0f) {
-            fprintf(stderr, "[FAIL] translateSamsungEcgPacketToOppo pkt2 carry/250Hz mismatch (n=%zu)\n",
-                    outPkt2.size());
+            std::fabs(outPkt2[0].u.data[3] - 2220.0f) > 5.0f) {
+            fprintf(stderr, "[FAIL] translateSamsungEcgPacketToOppo pkt2 carry/250Hz mismatch (n=%zu c=%.1f)\n",
+                    outPkt2.size(), outPkt2.empty() ? -1.0f : outPkt2[0].u.data[3]);
             return false;
         }
 
@@ -2165,7 +2755,7 @@ static bool runSelfTest() {
         translateSamsungEcgPacketToOppo(pkt, 1040000000LL, &st, &outOff);
         uint32_t offSeq = 0u;
         if (!outOff.empty()) std::memcpy(&offSeq, &outOff[0].u.data[7], sizeof(uint32_t));
-        if (outOff.size() != 1u || st.leadOnEstablished || st.carryValid ||
+        if (outOff.size() != 1u || st.leadOnEstablished || st.carryValid || st.startupGuardPackets != 0u ||
             outOff[0].u.data[0] != 2.0f || outOff[0].u.data[1] != 0.0f || outOff[0].u.data[2] != 0.0f ||
             offSeq != 6u) {
             fprintf(stderr, "[FAIL] translateSamsungEcgPacketToOppo lead-off reset mismatch\n");
@@ -2173,10 +2763,73 @@ static bool runSelfTest() {
         }
     }
 
+    // 9. Verify virtual ORIENTATION (SensorType::ORIENTATION = 3) for HeyCompass
+    {
+        const V2_1::SensorInfo orientInfo = makeVirtualOppoOrientationSensorInfo();
+        if (orientInfo.sensorHandle != kVirtualOppoOrientationHandle ||
+            orientInfo.type != V2_1::SensorType::ORIENTATION ||
+            orientInfo.typeAsString != "android.sensor.orientation") {
+            fprintf(stderr, "[FAIL] virtual ORIENTATION SensorInfo mismatch\n");
+            return false;
+        }
+        float az = -1.0f, pitch = 0.0f, roll = 0.0f;
+        // Identity quaternion -> North (0 deg), flat pitch=0, roll=0
+        if (!computeAndroidOrientationDegFromQuaternion(0.0f, 0.0f, 0.0f, 1.0f, true, &az, &pitch, &roll) ||
+            std::fabs(az - 0.0f) > 0.5f || std::fabs(pitch) > 0.5f || std::fabs(roll) > 0.5f) {
+            fprintf(stderr, "[FAIL] ORIENTATION quat North mismatch (az=%.2f p=%.2f r=%.2f)\n", az, pitch, roll);
+            return false;
+        }
+        // -90 deg around +Z (top of watch pointing East) -> Azimuth = 90 deg
+        const float s45 = 0.70710678f;
+        if (!computeAndroidOrientationDegFromQuaternion(0.0f, 0.0f, -s45, s45, true, &az, &pitch, &roll) ||
+            std::fabs(az - 90.0f) > 0.5f) {
+            fprintf(stderr, "[FAIL] ORIENTATION quat East mismatch (az=%.2f)\n", az);
+            return false;
+        }
+        // 180 deg around +Z -> South (180 deg)
+        if (!computeAndroidOrientationDegFromQuaternion(0.0f, 0.0f, 1.0f, 0.0f, true, &az, &pitch, &roll) ||
+            std::fabs(az - 180.0f) > 0.5f) {
+            fprintf(stderr, "[FAIL] ORIENTATION quat South mismatch (az=%.2f)\n", az);
+            return false;
+        }
+        // +90 deg around +Z -> West (270 deg)
+        if (!computeAndroidOrientationDegFromQuaternion(0.0f, 0.0f, s45, s45, true, &az, &pitch, &roll) ||
+            std::fabs(az - 270.0f) > 0.5f) {
+            fprintf(stderr, "[FAIL] ORIENTATION quat West mismatch (az=%.2f)\n", az);
+            return false;
+        }
+        // +30 deg around +X (top tilted up) -> Pitch = -30 deg
+        if (!computeAndroidOrientationDegFromQuaternion(std::sin(15.0f * 3.14159265f / 180.0f), 0.0f, 0.0f,
+                                                        std::cos(15.0f * 3.14159265f / 180.0f), true,
+                                                        &az, &pitch, &roll) ||
+            std::fabs(pitch - (-30.0f)) > 0.5f) {
+            fprintf(stderr, "[FAIL] ORIENTATION quat Pitch mismatch (p=%.2f)\n", pitch);
+            return false;
+        }
+        // Accel+Mag fallback: flat watch (A=(0,0,9.81)), magnetic field pointing North along +Y (M=(0,30,-40)) -> az=0
+        if (!computeAndroidOrientationDegFromAccelMag(0.0f, 0.0f, 9.81f, 0.0f, 30.0f, -40.0f, &az, &pitch, &roll) ||
+            std::fabs(az - 0.0f) > 0.5f) {
+            fprintf(stderr, "[FAIL] ORIENTATION accel+mag North mismatch (az=%.2f)\n", az);
+            return false;
+        }
+        // Flat watch pointing East (+Y=East -> magnetic North is to the left along -X: M=(-30,0,-40)) -> az=90
+        if (!computeAndroidOrientationDegFromAccelMag(0.0f, 0.0f, 9.81f, -30.0f, 0.0f, -40.0f, &az, &pitch, &roll) ||
+            std::fabs(az - 90.0f) > 0.5f) {
+            fprintf(stderr, "[FAIL] ORIENTATION accel+mag East mismatch (az=%.2f)\n", az);
+            return false;
+        }
+        // Flat watch pointing West (+Y=West -> magnetic North is to the right along +X: M=(30,0,-40)) -> az=270
+        if (!computeAndroidOrientationDegFromAccelMag(0.0f, 0.0f, 9.81f, 30.0f, 0.0f, -40.0f, &az, &pitch, &roll) ||
+            std::fabs(az - 270.0f) > 0.5f) {
+            fprintf(stderr, "[FAIL] ORIENTATION accel+mag West mismatch (az=%.2f)\n", az);
+            return false;
+        }
+    }
+
     sp<Sensors21Bridge> svc = new Sensors21Bridge();
     sp<Sensors21Bridge> svc2 = new Sensors21Bridge();
     svc2.clear();
-    printf("[PASS] oww251 sensors@2.1 -> AIDL ISensors V3 bridge instantiated (%p) + sizeof(Event)=96B + memfd FMQ + class/status(-12) + SSENSOR remap + Samsung ECG v1(size=0 handshake/250Hz/65k-gain) & PPG(0x110a9/ab/ae) OK\n",
+    printf("[PASS] oww251 sensors@2.1 -> AIDL ISensors V3 bridge instantiated (%p) + sizeof(Event)=96B + memfd FMQ + class/status(-12) + SSENSOR remap + Samsung ECG v1(size=0/250Hz/4438-gain/rail-guard) + Virtual ORIENTATION(type=3) & PPG(0x110a9/ab/ae) OK\n",
            svc.get());
     return true;
 }

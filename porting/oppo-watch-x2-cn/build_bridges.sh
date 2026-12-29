@@ -354,6 +354,11 @@ python3 "$SCRIPT_DIR/shims/patch_stagefright_codec2.py" "$WORK/libstagefright_or
 debugfs -R "dump /system/lib/libsensorservice.so $WORK/libsensorservice_orig.so" "$OWW_SYSTEM" >/dev/null
 python3 "$SCRIPT_DIR/shims/patch_sensorservice_fusionlight.py" "$WORK/libsensorservice_orig.so" "$LIB_OUT/libsensorservice.so"
 
+# 7c. Patch OWW251 mediaswcodec libcodec2_soft_avcdec.so initial output.delay 8 -> 16
+#     Fixes Codec2 pipeline deadlock on VUI bitstream_restriction=0 H.264 MP4s (HeyRelax gl.mp4, HeyOxygen MP.mp4)
+debugfs -R "dump /system/apex/com.android.media.swcodec/lib/libcodec2_soft_avcdec.so $WORK/libcodec2_soft_avcdec_orig.so" "$OWW_SYSTEM" >/dev/null
+python3 "$SCRIPT_DIR/shims/patch_swcodec_avc_delay.py" "$WORK/libcodec2_soft_avcdec_orig.so" "$LIB_OUT/libcodec2_soft_avcdec.so"
+
 # 8. libion.so -> /dev/dma_heap/system compatibility shim for Linux 6.1 GKI (C2AllocatorIon)
 "$CLANG" "${C_BASE_FLAGS[@]}" \
     -I"$AOSP_SRC/system/logging/liblog/include" \
