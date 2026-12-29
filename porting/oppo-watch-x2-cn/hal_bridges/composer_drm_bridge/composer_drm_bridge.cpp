@@ -28,6 +28,10 @@
 
 #define LOG_TAG "oww251-composer-drm"
 
+#include <android/binder_ibinder.h>
+#include <android/binder_manager.h>
+#include <android/binder_parcel.h>
+#include <android/binder_status.h>
 #include <android/hardware/graphics/common/1.0/types.h>
 #include <android/hardware/graphics/common/1.1/types.h>
 #include <android/hardware/graphics/common/1.2/types.h>
@@ -163,9 +167,15 @@ struct DisplayBacklightTargets {
 enum class DisplayPowerRequest { Off, On, Unsupported };
 template <typename Mode>
 static DisplayPowerRequest classifyPowerMode(Mode mode) {
-    if (mode == Mode::OFF) return DisplayPowerRequest::Off;
+    if (mode == Mode::OFF || mode == Mode::DOZE || mode == Mode::DOZE_SUSPEND) {
+        // Watchface / HeyAodService can request DOZE or DOZE_SUSPEND even when
+        // getDozeSupport=false; returning UNSUPPORTED leaves SurfaceFlinger in
+        // PowerMode::ON forever (keeping CRTC + VSync + drmdsim awake). Map
+        // DOZE/DOZE_SUSPEND to a clean CRTC power-off so Watchface sleeps too.
+        return DisplayPowerRequest::Off;
+    }
     if (mode == Mode::ON) return DisplayPowerRequest::On;
-    // Hardware DOZE/DOZE_SUSPEND/ON_SUSPEND are not advertised/supported.
+    // ON_SUSPEND (composer@2.2) is not supported.
     return DisplayPowerRequest::Unsupported;
 }
 
@@ -468,6 +478,11 @@ public:
 
     void shutdown() {
         std::lock_guard<std::mutex> lock(mLock);
+        if (mPowerHalBinder) {
+            AIBinder_decStrong(mPowerHalBinder);
+            mPowerHalBinder = nullptr;
+            mPowerHalLastInteractive = -1;
+        }
         if (mFd < 0) return;
         if (mPrevPrime.fb_id) {
             drmModeRmFB(mFd, mPrevPrime.fb_id);
@@ -592,6 +607,54 @@ public:
         }
     }
 
+    void sendSamsungPowerModeLocked(AIBinder* binder, int32_t mode, bool enabled) {
+        if (!binder) return;
+        AParcel* in = nullptr;
+        AParcel* out = nullptr;
+        if (AIBinder_prepareTransaction(binder, &in) != STATUS_OK || !in) return;
+        if (AParcel_writeInt32(in, mode) != STATUS_OK ||
+            AParcel_writeBool(in, enabled) != STATUS_OK) {
+            AParcel_delete(in);
+            return;
+        }
+        static constexpr transaction_code_t kTxPowerSetMode = FIRST_CALL_TRANSACTION + 0;
+        static constexpr binder_flags_t kPowerFlagOneway = 0x01;
+        (void)AIBinder_transact(binder, kTxPowerSetMode, &in, &out, kPowerFlagOneway);
+        if (out) AParcel_delete(out);
+    }
+
+    void notifySamsungPowerHalInteractiveLocked(bool interactive) {
+        if (mSelfTestMock) return;
+        const int want = interactive ? 1 : 0;
+        if (mPowerHalLastInteractive == want) return;
+        if (!mPowerHalBinder || !AIBinder_isAlive(mPowerHalBinder)) {
+            if (mPowerHalBinder) {
+                AIBinder_decStrong(mPowerHalBinder);
+                mPowerHalBinder = nullptr;
+            }
+            AIBinder* b = AServiceManager_checkService("android.hardware.power.IPower/default");
+            if (!b) return;
+            static AIBinder_Class* powerCls = AIBinder_Class_define(
+                "android.hardware.power.IPower",
+                [](void* a) -> void* { return a; },
+                [](void*) {},
+                [](AIBinder*, transaction_code_t, const AParcel*, AParcel*) -> binder_status_t {
+                    return STATUS_UNKNOWN_TRANSACTION;
+                });
+            if (powerCls) AIBinder_associateClass(b, powerCls);
+            mPowerHalBinder = b;
+        }
+        /* android.hardware.power.Mode enum (AIDL V1..V5):
+         *   LOW_POWER = 1, INTERACTIVE = 7, DISPLAY_INACTIVE = 9. */
+        static constexpr int32_t kPowerModeLowPower = 1;
+        static constexpr int32_t kPowerModeInteractive = 7;
+        static constexpr int32_t kPowerModeDisplayInactive = 9;
+        sendSamsungPowerModeLocked(mPowerHalBinder, kPowerModeInteractive, interactive);
+        sendSamsungPowerModeLocked(mPowerHalBinder, kPowerModeDisplayInactive, !interactive);
+        sendSamsungPowerModeLocked(mPowerHalBinder, kPowerModeLowPower, !interactive);
+        mPowerHalLastInteractive = want;
+    }
+
     void writeDisplayStateSideEffects(bool displayOn) {
         if (mSelfTestMock) return;
         {
@@ -604,12 +667,11 @@ public:
             std::ofstream lcd("/sys/class/power_supply/battery/lcd");
             if (lcd) lcd << (displayOn ? "1" : "0");
         }
-        {
-            /* Power-gate Samsung Zinitix ZTM730 touch IC on screen off (~15-20 mA
-             * saved + prevents stray palm/touch wakeups) and re-enable on wake. */
-            std::ofstream tsp("/sys/class/sec/tsp/input/enabled");
-            if (tsp) tsp << (displayOn ? "1" : "0");
-        }
+        /* Do NOT write /sys/class/sec/tsp/input/enabled here: Samsung exynos-drm's
+         * kernel panel notifier already suspends/resumes ZTM730 on CRTC blank/unblank,
+         * and a second userspace write triggers a duplicate 100ms baseline reset right
+         * as the user's finger hits the screen on wake. */
+        notifySamsungPowerHalInteractiveLocked(displayOn);
     }
 
     /* Power off Samsung Exynos AMOLED panel via DRM atomic modeset (matches SM-L705F
@@ -1140,6 +1202,8 @@ private:
     DumbBuffer mDumb[2];
     int mDumbIdx = 0;
     PrimeFbCache mPrevPrime;
+    AIBinder* mPowerHalBinder = nullptr;
+    int mPowerHalLastInteractive = -1;
 };
 
 /* Safe FMQ allocator: tries Android ashmem_create_region() first, then falls back
@@ -2439,30 +2503,43 @@ static int runFmqProtocolSelfTest(const std::shared_ptr<DrmDisplay>& drm) {
         return 1;
     }
 
-    /* Step 3: Explicit self-test DRM mock acknowledges OFF; DOZE is unsupported. */
+    /* Step 3: Explicit self-test DRM mock acknowledges OFF, DOZE, and DOZE_SUSPEND;
+     * ON_SUSPEND stays UNSUPPORTED so Watchface DOZE always powers off CRTC cleanly. */
     if (drm->isDisplayOff()) {
         std::fprintf(stderr, "[FAIL] initial isDisplayOff() expected false\n");
-        return 1;
-    }
-    if (client->setPowerMode(kPrimaryDisplay, IComposerClient::PowerMode::OFF) != Error::NONE ||
-        !drm->isDisplayOff()) {
-        std::fprintf(stderr, "[FAIL] setPowerMode(OFF) did not set isDisplayOff=true\n");
         return 1;
     }
     bool dozeSupported = true;
     client->getDozeSupport(kPrimaryDisplay, [&](Error e, bool support) {
         dozeSupported = (e != Error::NONE || support);
     });
-    if (dozeSupported ||
-        client->setPowerMode(kPrimaryDisplay, IComposerClient::PowerMode::DOZE) != Error::UNSUPPORTED ||
-        client->setPowerMode_2_2(kPrimaryDisplay, IComposerClient22::PowerMode::DOZE_SUSPEND) != Error::UNSUPPORTED ||
+    if (dozeSupported) {
+        std::fprintf(stderr, "[FAIL] getDozeSupport expected false\n");
+        return 1;
+    }
+    if (client->setPowerMode(kPrimaryDisplay, IComposerClient::PowerMode::DOZE) != Error::NONE ||
         !drm->isDisplayOff()) {
-        std::fprintf(stderr, "[FAIL] unsupported DOZE must leave OFF request intact\n");
+        std::fprintf(stderr, "[FAIL] setPowerMode(DOZE) must power off display cleanly\n");
         return 1;
     }
     if (client->setPowerMode(kPrimaryDisplay, IComposerClient::PowerMode::ON) != Error::NONE ||
         drm->isDisplayOff()) {
-        std::fprintf(stderr, "[FAIL] setPowerMode(ON) after unsupported DOZE failed\n");
+        std::fprintf(stderr, "[FAIL] setPowerMode(ON) after DOZE failed\n");
+        return 1;
+    }
+    if (client->setPowerMode_2_2(kPrimaryDisplay, IComposerClient22::PowerMode::DOZE_SUSPEND) != Error::NONE ||
+        !drm->isDisplayOff()) {
+        std::fprintf(stderr, "[FAIL] setPowerMode_2_2(DOZE_SUSPEND) must power off display cleanly\n");
+        return 1;
+    }
+    if (client->setPowerMode_2_2(kPrimaryDisplay, IComposerClient22::PowerMode::ON_SUSPEND) != Error::UNSUPPORTED ||
+        !drm->isDisplayOff()) {
+        std::fprintf(stderr, "[FAIL] unsupported ON_SUSPEND must leave OFF request intact\n");
+        return 1;
+    }
+    if (client->setPowerMode(kPrimaryDisplay, IComposerClient::PowerMode::ON) != Error::NONE ||
+        drm->isDisplayOff()) {
+        std::fprintf(stderr, "[FAIL] setPowerMode(ON) after ON_SUSPEND failed\n");
         return 1;
     }
     if (client->setPowerMode(kPrimaryDisplay, IComposerClient::PowerMode::OFF) != Error::NONE ||

@@ -92,7 +92,7 @@ LINK_LIBS=(
     libaudioclient.so libaudiofoundation.so libaudiomanager.so libaudiopolicy.so
     libaudioutils.so libevent.so libmedia_helper.so libmediametrics.so
     libmediautils.so libnblog.so libprotobuf-cpp-lite.so libspeexresampler.so
-    libvibrator.so libsensor.so capture_state_listener-aidl-V1-cpp.so
+    libvibrator.so libsensor.so libnfc-nci.so capture_state_listener-aidl-V1-cpp.so
     android.hidl.memory@1.0.so
     android.hidl.safe_union@1.0.so
     android.hidl.token@1.0.so
@@ -365,6 +365,18 @@ python3 "$SCRIPT_DIR/shims/patch_sensorservice_fusionlight.py" "$WORK/libsensors
     -L"$SYSROOT/lib" -llog -lc -lm -ldl "$RT_BUILTINS" "$CRT_SO_END" \
     -o "$LIB_OUT/libion.so"
 
+# 9. libnfc_nci_jni.so -> direct donor libnfc-nci.so (HIDL nfc@1.2 -> SM-L705F AIDL INfc, 0 eRPC)
+"$CLANGPP" "${CXX_BASE_FLAGS[@]}" \
+    -I"$AOSP_SRC/libnativehelper/include_jni" \
+    -I"$AOSP_SRC/libnativehelper/include" \
+    -c "$SCRIPT_DIR/hal_bridges/nfc_bridge/nfc_nci_jni_bridge.cpp" -o "$OBJ/nfc_nci_jni_bridge.o"
+"$CLANGPP" --target=armv7a-linux-androideabi30 -fuse-ld=lld -nostdlib -shared \
+    -Wl,-soname,libnfc_nci_jni.so \
+    -Wl,--hash-style=gnu -Wl,--no-undefined \
+    "$CRT_SO_BEG" "$OBJ/nfc_nci_jni_bridge.o" \
+    -L"$SYSROOT/lib" -lnfc-nci -llog -lc++ -lc -ldl -lm "$RT_BUILTINS" "$CRT_SO_END" \
+    -o "$LIB_OUT/libnfc_nci_jni.so"
+
 # Helper to link ARM32 Android 11 PIE executables
 link_exe() {
     local obj="$1"
@@ -395,7 +407,7 @@ link_exe "$OBJ/composer_drm_bridge.o" "$BIN_OUT/android.hardware.graphics.compos
     -l:android.hardware.graphics.common@1.1.so \
     -l:android.hardware.graphics.common@1.0.so \
     -l:android.hardware.graphics.mapper@4.0.so \
-    -lhidlbase -lfmq -ldrm -lsync -lcutils -lutils -llog
+    -lhidlbase -lbinder_ndk -lfmq -ldrm -lsync -lcutils -lutils -llog
 
 "$CLANGPP" "${CXX_BASE_FLAGS[@]}" -c "$SCRIPT_DIR/hal_bridges/keymaster_soft/keymaster4_soft_service.cpp" -o "$OBJ/keymaster4_soft.o"
 link_exe "$OBJ/keymaster4_soft.o" "$BIN_OUT/android.hardware.keymaster@4.0-service.soft" \

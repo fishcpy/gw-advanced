@@ -59,11 +59,13 @@
 #include <binder/IServiceManager.h>
 #include <binder/Parcel.h>
 #include <binder/ProcessState.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <log/log.h>
 #include <poll.h>
 #include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -133,10 +135,11 @@ static const char* const kOafDmBridgeSocketName = "gw_oww251_oaf_dm_bridge";
 static const char* const kDccEventsSocketName = "gw_oww251_dcc_events";
 
 static constexpr int32_t kMaxPayloadBytes = 16364;  // Matches McuData.readFromParcel cap (0x3fec)
-static constexpr size_t kOafDmBridgeMaxPayload = 460;  // Fits single unfragmented BLE MTU=517 OAF frame
+static constexpr size_t kOafDmBridgeMaxPayload = 16364; // Supports full multi-KB HeyHealthService sync payloads over RFCOMM & BLE
 static constexpr uint8_t kOafDmBridgeMagic[4] = {'G', 'W', 'D', 'M'};
 static constexpr uint8_t kDccEventMagic[4] = {'G', 'W', 'E', 'V'};
 static constexpr uint8_t kDccEventTypeAncs = 1u;
+static constexpr uint8_t kDccEventTypeEcgLead = 2u;
 static constexpr uint8_t kOafBridgeChanDm = 0u;
 static constexpr uint8_t kOafBridgeChanHealth = 1u;
 static constexpr uint8_t kOafBridgeChanSports = 2u;
@@ -146,10 +149,12 @@ static constexpr uint32_t kDefaultResponseDelayMs = 30;
 static constexpr uint32_t kLogFirstN = 200;
 static constexpr uint32_t kLogEveryN = 100;
 
-// Verified A.319/AOSP-11 IPowerManager transaction codes (framework.jar IPowerManager$Stub).
+// Verified A.319/AOSP-11 IPowerManager transaction codes (framework.jar IPowerManager$Stub$Proxy).
 static constexpr uint32_t kPowerTxWakeUp = 12u;
+static constexpr uint32_t kPowerTxGoToSleep = 13u;
 static constexpr uint32_t kPowerTxIsInteractive = 16u;
-static constexpr int32_t kWakeReasonGesture = 4;  // PowerManager.WAKE_REASON_GESTURE
+static constexpr int32_t kWakeReasonGesture = 4;        // PowerManager.WAKE_REASON_GESTURE
+static constexpr int32_t kGoToSleepReasonTimeout = 2;   // PowerManager.GO_TO_SLEEP_REASON_TIMEOUT
 
 // Verified OWW251 MCU message IDs (raw msgType or (classId << 8) | msgId).
 static constexpr int32_t kMcuMsgOwSwitchResp = 405;       // PreferenceProvider$ResponseOWSwitchStatus
@@ -207,13 +212,16 @@ static constexpr int32_t kSemTypeStress = 32;         // StressSensor
 static constexpr int32_t kSemTypeSpo2Manual = 35;     // SPO2ManualSensor
 static constexpr int32_t kSemTypeHrVariability = 57;  // HRVariabilitySensor (lib_hrvariability)
 static constexpr int32_t kSemClientIdDcc = 0x4f57;    // Unique clientId for oww_dcc_stub
-static constexpr const char* kEcgLeadOffSysfsPath = "/sys/class/sensors/ecg_sensor/leadoff";
 static constexpr const char* kDisplayOffGuardPath = "/dev/.oww251_display_off";
 
 // Standard sensor timing/retention policy (strictly on-demand, zero idle drain).
 static constexpr int64_t kHrMeasureMaxDurationMs = 75000;   // Safety cap if HeyHeartRate dies without enable=0
+static constexpr int64_t kHrOpticalWarmupMs = 12000;        // Samsung BioActive PPG optical AGC cold-start lock window
+static constexpr int64_t kHrFreshOffbodyGraceMs = 5000;     // Grace window even after fresh post-start Offbody=0
 static constexpr int64_t kHrOneShotTimeoutMs = 15000;       // Brief on-demand HR read for stats/complications
 static constexpr int64_t kSpo2MeasureMaxDurationMs = 45000; // Safety cap + honest timeout for SpO2 manual measure
+static constexpr int64_t kSpo2OpticalWarmupMs = 5000;       // Red/IR PPG AGC settle before surfacing LOWSQ warning
+static constexpr int64_t kSpo2ProgressMinIntervalMs = 1000; // Throttle 25Hz SPO2Manual WAIT/READY progress updates to 1 Hz
 static constexpr int64_t kHrvMeasureMaxDurationMs = 65000;  // Safety cap for HRV/Stress & 60s checkup
 static constexpr int64_t kAssessmentLeadWatchMaxMs = 30000; // Capped 30s on-demand ECG leadoff watcher (also auto-cancels on screen-off)
 static constexpr int64_t kBaroSampleDurationMs = 15000;     // Keep barometer active 15s on Altitude app open
@@ -618,82 +626,68 @@ std::vector<uint8_t> encodeCombinedStatsProto(const std::vector<uint8_t>& dailyP
 // ============================================================================
 
 struct ParsedSamsungSpo2 {
-    bool hasValidSpo2 = false;
-    bool noWearOrFail = false;
+    bool isComplete = false;
+    bool isMeasuring = false;
+    bool isMotionWarning = false;
+    bool isLowSignal = false;
+    bool isTimeout = false;
     uint32_t spo2Pct = 0u;
+    uint32_t hrBpm = 0u;
     uint32_t reliability = 0u;
     uint8_t dataType = 0u;
+    int8_t flag = 0;
+    int8_t accuracy = 0;
 };
 
-// Verified against SM-L705F sensors.default.so SPO2ManualSensor::parse:
-//   28-byte CHUB packet with byte[4] = data_type (0, 1, 2).
-//   In Exynos BioActive CHUB SPO2 manual events, final/live SpO2 percentage (70..100)
-//   is carried as an integer or float field after the header; off-wrist / measurement error
-//   uses negative status or data_type == 2. Strictly rejects out-of-range values (zero fake data).
+// Verified byte-for-byte from SM-L705F semsensorservice.jar SPO2ManualHandler.parseSPO2ManualNormalEvent
+// (0x090270..0x090678) + wear-sem-sensormanager-lib.jar SemSpo2ManualSensorParam$Flag (0x0307c8):
+//   28-byte packet from ISemSensorServices semType=35 (SPO2ManualSensor):
+//     data[4]:      event_type (1 = NormalEvent 28B, 2 = MetaInfo JSON version header -> ignore!)
+//     data[5]:      int8_t accuracy (0 = Accuracy.NORMAL, !=0 = Accuracy.ERROR)
+//     data[6]:      uint8_t count
+//     data[8..11]:  int32_t LE ir_raw
+//     data[12..15]: int32_t LE red_raw
+//     data[16..21]: int16_t LE acc_x, acc_y, acc_z
+//     data[22..23]: int16_t LE red_loffset_setting
+//     data[24]:     uint8_t external_hr
+//     data[25]:     int8_t SemSpo2ManualSensorParam$Flag:
+//                     0 = WAIT (AGC settling / measuring)
+//                     1 = READY (pulse locked, accumulating SpO2 / measuring)
+//                     2 = COMPLETE (final converged SpO2 result!)
+//                     3 = COMPLETE_NOTILT (final converged SpO2 result!)
+//                    -4 = MOTION (motion artifact warning)
+//                    -5 = LOWSQ (low signal quality / loose wear)
+//                    -6 = TIMEOUT (measurement timed out)
+//     data[26]:     uint8_t spo2 (70..100, valid ONLY when flag == 2 or flag == 3)
+//     data[27]:     uint8_t hr (bpm)
 ParsedSamsungSpo2 parseSamsungSpo2ManualPacket(const uint8_t* data, size_t len) {
     ParsedSamsungSpo2 r{};
-    if (!data || len < 8u) return r;
+    if (!data || len < 5u) return r;
     r.dataType = data[4];
-    if (r.dataType == 2u) {
-        r.noWearOrFail = true;
+    // dataType == 2 is MetaInfo JSON version string; dataType == 0 is idle/header. Only 1 is NormalEvent.
+    if (r.dataType != 1u || len < 28u) {
         return r;
     }
-    // Primary CHUB SPO2 manual layout (len == 28):
-    //   [0..3]: uint32 ts/header, [4]: data_type (0=progress/raw, 1=result),
-    //   [5]: status/err or confidence, [8..11] or [12..15]: float or int32 spo2 (70..100).
-    // Check float slots first (offsets 8, 12, 16, 20), then integer slots (offsets 5, 6, 8, 12)
-    // only when dataType == 1 (result) or when an explicit clean float in [70.0, 100.0] is present.
-    auto checkFloatAt = [&](size_t off) -> uint32_t {
-        if (off + 4u > len) return 0u;
-        float f = 0.0f;
-        std::memcpy(&f, data + off, 4u);
-        if (std::isfinite(f) && f >= 70.0f && f <= 100.0f) {
-            return static_cast<uint32_t>(std::lround(f));
-        }
-        return 0u;
-    };
-    auto checkInt32At = [&](size_t off) -> uint32_t {
-        if (off + 4u > len) return 0u;
-        int32_t v = 0;
-        std::memcpy(&v, data + off, 4u);
-        if (v >= 70 && v <= 100) {
-            return static_cast<uint32_t>(v);
-        }
-        return 0u;
-    };
-    if (r.dataType == 1u) {
-        // Result packet: check float & int32 slots, then uint8/int16 slots.
-        const size_t kOffsets[] = {8u, 12u, 16u, 20u};
-        for (size_t off : kOffsets) {
-            uint32_t v = checkFloatAt(off);
-            if (v == 0u) v = checkInt32At(off);
-            if (v >= 70u && v <= 100u) {
-                r.hasValidSpo2 = true;
-                r.spo2Pct = v;
-                r.reliability = 3u;
-                return r;
-            }
-        }
-        for (size_t off : {5u, 6u, 7u, 8u, 10u}) {
-            if (off < len && data[off] >= 70u && data[off] <= 100u) {
-                r.hasValidSpo2 = true;
-                r.spo2Pct = data[off];
-                r.reliability = 2u;
-                return r;
-            }
-        }
-    } else if (r.dataType == 0u && len >= 20u) {
-        // Progress/status packet: only accept an explicit IEEE-754 float in [70.0, 100.0]
-        // (avoids mistaking raw PPG ADC integers or timestamps for SpO2%).
-        for (size_t off : {8u, 12u, 16u}) {
-            uint32_t v = checkFloatAt(off);
-            if (v >= 70u && v <= 100u) {
-                r.hasValidSpo2 = true;
-                r.spo2Pct = v;
-                r.reliability = 2u;
-                return r;
-            }
-        }
+    r.accuracy = static_cast<int8_t>(data[5]);
+    r.flag = static_cast<int8_t>(data[25]);
+    const uint8_t rawSpo2 = data[26];
+    const uint8_t rawHr = data[27];
+    if (rawHr >= 30u && rawHr <= 240u) {
+        r.hrBpm = rawHr;
+    }
+
+    if ((r.flag == 2 || r.flag == 3) && r.accuracy == 0 && rawSpo2 >= 70u && rawSpo2 <= 100u) {
+        r.isComplete = true;
+        r.spo2Pct = rawSpo2;
+        r.reliability = (r.flag == 3) ? 3u : 2u;
+    } else if (r.flag == 0 || r.flag == 1) {
+        r.isMeasuring = true;
+    } else if (r.flag == -4) {
+        r.isMotionWarning = true;
+    } else if (r.flag == -5) {
+        r.isLowSignal = true;
+    } else if (r.flag == -6) {
+        r.isTimeout = true;
     }
     return r;
 }
@@ -781,27 +775,6 @@ uint32_t deriveStressFromRealHrv(uint32_t rmssdMs, uint32_t sdnnMs) {
     const double raw = 158.0 - 31.0 * lnVal;
     const int32_t clamped = std::max<int32_t>(1, std::min<int32_t>(99, static_cast<int32_t>(std::lround(raw))));
     return static_cast<uint32_t>(clamped);
-}
-
-bool readSamsungEcgLeadOnSysfs(bool* outReadOk = nullptr) {
-    if (outReadOk) *outReadOk = false;
-    FILE* fp = std::fopen(kEcgLeadOffSysfsPath, "r");
-    if (!fp) return false;
-    char buf[128] = {0};
-    const size_t nr = std::fread(buf, 1, sizeof(buf) - 1, fp);
-    std::fclose(fp);
-    if (nr == 0u) return false;
-    int vals[5] = {0, 0, 0, 0, 0};
-    int n = std::sscanf(buf, "%d %d %d %d %d", &vals[0], &vals[1], &vals[2], &vals[3], &vals[4]);
-    if (n < 2) {
-        const char* colon = std::strchr(buf, ':');
-        if (colon) {
-            n = std::sscanf(colon + 1, "%d %d %d %d %d", &vals[0], &vals[1], &vals[2], &vals[3], &vals[4]);
-        }
-    }
-    if (n < 2) return false;
-    if (outReadOk) *outReadOk = true;
-    return (vals[1] != 5);  // EcgDiagnosis::checkElectrode(): 5 = electrode lead-off
 }
 
 int64_t monotonicMs() {
@@ -1118,6 +1091,9 @@ bool mapMcuMsgToOafDmCmd(int32_t msgId, size_t payloadLen, uint8_t* outCmd) {
         case 1054:  // (4<<8)+30: FindPhoneMessageHandler -> commandId 15
             *outCmd = 15u;
             return true;
+        case 1095:  // (4<<8)+71: A.319 KeepAliveMessageHandler -> commandId 73
+            *outCmd = 73u;
+            return true;
         case 1105:  // (4<<8)+81: A.319 PeerDeviceInfoHandler -> commandId 35
             *outCmd = 35u;
             return true;
@@ -1129,16 +1105,16 @@ bool mapMcuMsgToOafDmCmd(int32_t msgId, size_t payloadLen, uint8_t* outCmd) {
     }
 }
 
-// On A.319 (ColorOS 17.0.0), HeyDeviceCompanion's SystemInfo/Battery/PeerDeviceInfo/TouchTransferWF
+// On A.319 (ColorOS 17.0.0), HeyDeviceCompanion's SystemInfo/Battery/KeepAlive/PeerDeviceInfo/TouchTransferWF
 // handlers call AbsMessageHandler.e(), prepending a 5-byte Multi-Link mChannel header
 // ({0x00, 0x00, 0x00, 0x00, deviceSequence=1|2}) before sending to McuManager. Strip it so the
-// iPhone receives pure protobuf over 0000aa15 OAF while keeping A.125 raw payloads untouched.
+// phone receives pure protobuf over BLE 0000aa15 / Classic BT RFCOMM OAF while keeping A.125 raw payloads untouched.
 void stripA319DmChannelPrefix(int32_t msgId, const uint8_t* payload, size_t payloadLen,
                               const uint8_t** outPayload, size_t* outLen) {
     if (outPayload) *outPayload = payload;
     if (outLen) *outLen = payloadLen;
     if (!payload || payloadLen < 5u) return;
-    if (msgId != 1038 && msgId != 1040 && msgId != 1105 && msgId != 1118) return;
+    if (msgId != 1038 && msgId != 1040 && msgId != 1095 && msgId != 1105 && msgId != 1118) return;
     if (payload[0] == 0x00u && payload[1] == 0x00u && payload[2] == 0x00u && payload[3] == 0x00u &&
         (payload[4] == 0x01u || payload[4] == 0x02u)) {
         if (outPayload) *outPayload = payload + 5;
@@ -1146,9 +1122,9 @@ void stripA319DmChannelPrefix(int32_t msgId, const uint8_t* payload, size_t payl
     }
 }
 
-// Extended multi-channel MCU->OAF mapper (v0.2.25 / v0.3.3 A.319):
-//   - Channel 0 (wear:devicemanager): 1034->5, 1038->7, 1040->8/73, 1054->15, 1105->35, 1118->166
-//   - Channel 1 (wear:health):        9907 ((38<<8)+179) -> 135 (HeyHealthService Lk4/e;.b)
+// Extended multi-channel MCU->OAF mapper (v0.2.25 / v0.3.3 / v0.4.1 A.319):
+//   - Channel 0 (wear:devicemanager): 1034->5, 1038->7, 1040->8/73, 1054->15, 1095->73, 1105->35, 1118->166
+//   - Channel 1 (wear:health):        7941 ((31<<8)+5, A.319 LS2/j;.c) & 9907 ((38<<8)+179, A.125) -> 135
 //   - Channel 2 (wear:sports):        10007 ((39<<8)+23) -> 12,
 //                                     10011 ((39<<8)+27) -> 14,
 //                                     10000 ((39<<8)+16) -> 44
@@ -1159,7 +1135,8 @@ bool mapMcuMsgToOafBridge(int32_t msgId, size_t payloadLen, uint8_t* outChannel,
         return true;
     }
     switch (msgId) {
-        case 9907:   // (38<<8)+179: HeyHealthService wear:health cmd 135
+        case 7941:   // (31<<8)+5:  A.319 HeyHealthService McuMessageSender (LS2/j;.c) wear:health cmd 135
+        case 9907:   // (38<<8)+179: A.125 HeyHealthService wear:health cmd 135
             *outChannel = kOafBridgeChanHealth;
             *outCmd = 135u;
             return true;
@@ -2099,9 +2076,11 @@ public:
                         android::sp<DccStubService> self = weakSelf.promote();
                         if (!self) return;
                         if (self->mOffbodyDebounceEpoch.load(std::memory_order_acquire) != epoch) return;
+                        const int64_t offConfirmMs = monotonicMs();
                         bool pushOff = false;
                         {
                             std::lock_guard<std::mutex> lk(self->mSensorLock);
+                            self->mLastOffbodyOffMs = offConfirmMs;
                             if (!self->mHasOffbody || self->mOnWristState != 0u) {
                                 self->mHasOffbody = true;
                                 self->mOnWristState = 0u;
@@ -2121,6 +2100,9 @@ public:
                 bool changed = false;
                 {
                     std::lock_guard<std::mutex> lk(mSensorLock);
+                    if (newState == 0u) {
+                        mLastOffbodyOffMs = nowMs;
+                    }
                     if (!mHasOffbody || mOnWristState != newState) {
                         mHasOffbody = true;
                         mOnWristState = newState;
@@ -2177,12 +2159,18 @@ public:
                 const bool validBpm = (!noContact && bpmInt >= 30 && bpmInt <= 240);
                 bool pushRealtime = false;
                 bool pushStats = false;
+                bool pushOnWristRecovery = false;
                 uint32_t rtHr = 0u, rtAcc = 0u, rtState = 3u;
                 std::vector<uint8_t> statsProto;
                 {
                     std::lock_guard<std::mutex> lk(mSensorLock);
                     if (validBpm) {
                         const uint32_t ubpm = static_cast<uint32_t>(bpmInt);
+                        if (!mHasOffbody || mOnWristState != 1u) {
+                            mHasOffbody = true;
+                            mOnWristState = 1u;
+                            pushOnWristRecovery = true;
+                        }
                         mLatestHrBpm = ubpm;
                         mLatestHrTs = nowSec;
                         mLatestHrMonoMs = nowMs;
@@ -2215,9 +2203,14 @@ public:
                         rtAcc = 0u;
                         // Verified in A.319 HeyHeartRate MeasureViewModel:
                         //   3 = measuring/acquiring (keepScreen=true), 2 = OFF-WRIST ("请佩戴手表测量")!
-                        // During initial 4s PPG green-LED warmup while worn, treat transient NO_CONTACT as measuring (3).
+                        // Samsung's PPG green-LED sensor emits transient NO_CONTACT for 6..10s during cold-start
+                        // optical AGC lock (and mOnWristState may be stale-0 before re-priming sOffbody completes).
+                        // Use 12s optical warmup unless sOffbody freshly confirmed OFF-WRIST after measurement start.
+                        const bool freshOffWrist =
+                            (mOnWristState == 0u && mHrMeasureStartMs > 0 && mLastOffbodyOffMs >= mHrMeasureStartMs);
+                        const int64_t warmupWindowMs = freshOffWrist ? kHrFreshOffbodyGraceMs : kHrOpticalWarmupMs;
                         const bool inWarmup =
-                            (mOnWristState == 1u && mHrMeasureStartMs > 0 && (nowMs - mHrMeasureStartMs) < 4000LL);
+                            (mHrMeasureStartMs > 0 && (nowMs - mHrMeasureStartMs) < warmupWindowMs);
                         rtState = inWarmup ? 3u : 2u;
                     } else {
                         rtHr = 0u;
@@ -2227,6 +2220,10 @@ public:
                     if (mHrMeasureActive) {
                         pushRealtime = true;
                     }
+                }
+                if (pushOnWristRecovery) {
+                    scheduleDynamicResponseAsync(kMcuMsgOwStatusReq, kMcuMsgOwStatusResp,
+                                                 encodeSimpleStatusProto(1u), 0);
                 }
                 if (pushRealtime) {
                     scheduleDynamicResponseAsync(kMcuMsgHrSwitchReq, kMcuMsgHrRealtimeResp,
@@ -2427,11 +2424,24 @@ public:
             const ParsedSamsungSpo2 p = parseSamsungSpo2ManualPacket(data, len);
             int32_t altM = 0;
             bool active = false;
+            bool emitResp = false;
+            bool stopHardware = false;
+            uint32_t emitSpo2 = 0u;
+            uint32_t emitRel = 0u;
+            uint32_t emitStatus = 1u;
             {
                 std::lock_guard<std::mutex> lk(mSensorLock);
                 active = mSpo2MeasureActive;
                 if (mHasBaro) altM = mCurAlt.altitudeM;
-                if (p.hasValidSpo2 && p.spo2Pct >= 70u && p.spo2Pct <= 100u) {
+                if (!active) return;
+
+                // Exact A.319 HeyOxygen SpO2MeasureViewModel (Lo0/b$a;.a) status codes:
+                //   0 = COMPLETE (stops sensor + shows OxygenBean result)
+                //   1 = MEASURING (keeps red LED on during ~25-30s optical acquisition)
+                //   2 = OFF-WRIST / WEAR LOOSE warning (dismissed if status returns to 1)
+                //   3 = MOTION / KEEP STILL warning
+                //   4 = TIMEOUT / FAILED (stops sensor + shows retry UI)
+                if (p.isComplete && p.spo2Pct >= 70u && p.spo2Pct <= 100u) {
                     mLatestSpo2Pct = p.spo2Pct;
                     mLatestSpo2Ts = nowSec;
                     mLatestSpo2MonoMs = nowMs;
@@ -2448,17 +2458,60 @@ public:
                         if (mSpo2History.size() >= kMaxHealthHistory) mSpo2History.pop_front();
                         mSpo2History.push_back(Spo2HistoryItem{nowSec, p.spo2Pct});
                     }
+                    if (p.hrBpm >= 40u && p.hrBpm <= 220u) {
+                        mLatestHrBpm = p.hrBpm;
+                        mLatestHrTs = nowSec;
+                        mLatestHrMonoMs = nowMs;
+                    }
                     mSpo2GotResult = true;
+                    mSpo2MeasureActive = false;
+                    mSpo2MeasureDeadlineMs = 0;
+                    mSensorConfigDirty = true;
+                    stopHardware = true;
+                    emitResp = true;
+                    emitSpo2 = p.spo2Pct;
+                    emitRel = p.reliability;
+                    emitStatus = 0u;
+                } else if (p.isTimeout) {
+                    mSpo2MeasureActive = false;
+                    mSpo2MeasureDeadlineMs = 0;
+                    mSensorConfigDirty = true;
+                    stopHardware = true;
+                    emitResp = true;
+                    emitStatus = 4u;
+                } else if (p.isMotionWarning) {
+                    if (nowMs - mLastSpo2ProgressMs >= 1500LL) {
+                        mLastSpo2ProgressMs = nowMs;
+                        emitResp = true;
+                        emitStatus = 3u;
+                    }
+                } else if (p.isLowSignal) {
+                    const bool inWarmup =
+                        (mSpo2MeasureStartMs > 0 && (nowMs - mSpo2MeasureStartMs) < kSpo2OpticalWarmupMs);
+                    const int64_t minGap = inWarmup ? kSpo2ProgressMinIntervalMs : 1500LL;
+                    if (nowMs - mLastSpo2ProgressMs >= minGap) {
+                        mLastSpo2ProgressMs = nowMs;
+                        emitResp = true;
+                        emitStatus = inWarmup ? 1u : 2u;
+                    }
+                } else if (p.isMeasuring) {
+                    if (nowMs - mLastSpo2ProgressMs >= kSpo2ProgressMinIntervalMs) {
+                        mLastSpo2ProgressMs = nowMs;
+                        emitResp = true;
+                        emitStatus = 1u;
+                    }
                 }
             }
-            if (!active) return;
-            if (p.noWearOrFail) {
+            if (stopHardware) {
+                wakeSensorLooper();
+            }
+            if (emitResp) {
+                if (emitStatus == 0u) {
+                    ALOGI("SensorHubBridge: real SpO2 COMPLETE=%u%% (hr=%u, rel=%u, alt=%dm)",
+                          emitSpo2, p.hrBpm, emitRel, altM);
+                }
                 scheduleDynamicResponseAsync(kMcuMsgSpo2MeasureReq, kMcuMsgSpo2MeasureResp,
-                                             encodeSpo2MeasureRespProto(altM, 0u, 0u, 3u /*NO_WEAR_WARNING*/), 0);
-            } else if (p.hasValidSpo2) {
-                ALOGI("SensorHubBridge: real SpO2=%u%% (rel=%u, alt=%dm)", p.spo2Pct, p.reliability, altM);
-                scheduleDynamicResponseAsync(kMcuMsgSpo2MeasureReq, kMcuMsgSpo2MeasureResp,
-                                             encodeSpo2MeasureRespProto(altM, p.spo2Pct, p.reliability, 0u /*STATUS_NORMAL*/), 0);
+                                             encodeSpo2MeasureRespProto(altM, emitSpo2, emitRel, emitStatus), 0);
             }
             return;
         }
@@ -2711,16 +2764,22 @@ public:
                     mSpo2MeasureActive = start;
                     mSpo2MeasureDeadlineMs = start ? (nowMs + kSpo2MeasureMaxDurationMs) : 0;
                     if (start) {
+                        mSpo2MeasureStartMs = nowMs;
+                        mLastSpo2ProgressMs = 0;
                         mSpo2GotResult = false;
+                        mReprimeOffbodyPending = true;
+                    } else {
+                        mSpo2MeasureStartMs = 0;
                     }
                     mSensorConfigDirty = true;
                 }
                 ALOGI("SensorHubBridge: SpO2 manual measure -> %s (onWrist=%u)", start ? "START" : "STOP", onWrist);
                 wakeSensorLooper();
                 if (start) {
-                    const uint32_t initStatus = (onWrist == 0u) ? 3u /*NO_WEAR_WARNING*/ : 1u /*MEASURING*/;
+                    // Always enter MEASURING (status=1) immediately so HeyOxygen lights red LED and awaits
+                    // Samsung SPO2ManualSensor's real optical signal/off-wrist flags rather than stale mOnWristState.
                     scheduleDynamicResponseAsync(msgId, kMcuMsgSpo2MeasureResp,
-                                                 encodeSpo2MeasureRespProto(altM, 0u, 0u, initStatus),
+                                                 encodeSpo2MeasureRespProto(altM, 0u, 0u, 1u /*MEASURING*/),
                                                  kDefaultResponseDelayMs);
                 }
                 return true;
@@ -2781,29 +2840,26 @@ public:
                 uint64_t status = 0;
                 (void)pbFindVarintField(payload.data(), payload.size(), 1u, &status);
                 const bool active = (status != 0u);
+                int liveLead = -1;
                 {
                     std::lock_guard<std::mutex> lk(mSensorLock);
                     mAssessmentLeadWatchActive = active;
                     mAssessmentLeadWatchDeadlineMs = active ? (nowMs + kAssessmentLeadWatchMaxMs) : 0;
                     mLastReportedEcgLeadOn = -1;
+                    if (active && mLiveEcgLeadOn >= 0) {
+                        liveLead = mLiveEcgLeadOn;
+                        mLastReportedEcgLeadOn = liveLead;
+                    }
                     mSensorConfigDirty = true;
                 }
-                ALOGI("SensorHubBridge: 60s Assessment status=%llu -> on-demand ECG lead-on watch=%s (PWV hardware absent on SM-L705F, no fake PWV)",
+                ALOGI("SensorHubBridge: 60s Assessment status=%llu -> live ECG lead-on watch=%s (via oww_sensors_bridge GWEV, zero factory sysfs reset)",
                       static_cast<unsigned long long>(status), active ? "ON" : "OFF");
                 wakeSensorLooper();
-                if (active) {
-                    bool readOk = false;
-                    const bool leadOn = readSamsungEcgLeadOnSysfs(&readOk);
-                    if (readOk) {
-                        {
-                            std::lock_guard<std::mutex> lk(mSensorLock);
-                            mLastReportedEcgLeadOn = leadOn ? 1 : 0;
-                        }
-                        const uint64_t nowWallMs = static_cast<uint64_t>(nowSec) * 1000ULL;
-                        scheduleDynamicResponseAsync(msgId, kMcuMsgEcgLeadOnResp,
-                                                     encodeEcgLeadOnStatusProto(leadOn ? 1u : 0u, nowWallMs),
-                                                     kDefaultResponseDelayMs);
-                    }
+                if (active && liveLead >= 0) {
+                    const uint64_t nowWallMs = static_cast<uint64_t>(nowSec) * 1000ULL;
+                    scheduleDynamicResponseAsync(msgId, kMcuMsgEcgLeadOnResp,
+                                                 encodeEcgLeadOnStatusProto(static_cast<uint32_t>(liveLead), nowWallMs),
+                                                 kDefaultResponseDelayMs);
                 }
                 return true;
             }
@@ -2819,6 +2875,7 @@ public:
                     mHrMeasureActive = enable;
                     if (enable) {
                         mHrMeasureStartMs = nowMs;
+                        mReprimeOffbodyPending = true;
                         pushOnWrist = (mOnWristState == 1u);
                     }
                     mHrMeasureDeadlineMs = enable ? (nowMs + kHrMeasureMaxDurationMs) : 0;
@@ -2966,6 +3023,191 @@ public:
         }
     }
 
+    void onEcgLeadEvent(bool leadOn) {
+        const int curLead = leadOn ? 1 : 0;
+        bool shouldPush = false;
+        {
+            std::lock_guard<std::mutex> lk(mSensorLock);
+            mLiveEcgLeadOn = curLead;
+            if (mAssessmentLeadWatchActive && curLead != mLastReportedEcgLeadOn) {
+                mLastReportedEcgLeadOn = curLead;
+                shouldPush = true;
+            }
+        }
+        if (shouldPush) {
+            const uint64_t nowWallMs = static_cast<uint64_t>(wallClockSec()) * 1000ULL;
+            ALOGI("SensorHubBridge: live ECG lead-on event from oww_sensors_bridge -> %d (MCU %d)",
+                  curLead, kMcuMsgEcgLeadOnResp);
+            scheduleDynamicResponseAsync(kMcuMsgAssessmentPwvReq, kMcuMsgEcgLeadOnResp,
+                                         encodeEcgLeadOnStatusProto(static_cast<uint32_t>(curLead), nowWallMs), 0);
+        }
+    }
+
+    // Detects when HeyLauncher's Watchface is the focused top window with QuickCenter closed
+    // so leaked FLAG_KEEP_SCREEN_ON from QuickCenterContentView (La8/l;.b -> La8/c0;.p(true))
+    // or VideoViewWatchFaceEngine (TextureVideoView.setScreenOnWhilePlaying(true)) can be timed out
+    // cleanly without touching any other app (Workouts, HR, SpO2, ECG, Settings, etc.).
+    static bool isWatchfaceHoldingScreenIdle(const std::string& winDump,
+                                             const std::string& quickCenterShow) {
+        if (quickCenterShow == "1") {
+            return false;
+        }
+        size_t pos = 0;
+        bool sawCurrentFocus = false;
+        while ((pos = winDump.find("mCurrentFocus=", pos)) != std::string::npos) {
+            sawCurrentFocus = true;
+            const size_t eol = winDump.find('\n', pos);
+            const std::string line = (eol == std::string::npos)
+                ? winDump.substr(pos)
+                : winDump.substr(pos, eol - pos);
+            if (line.find("com.heytap.wearable.launcher/com.heytap.wearable.launcher.Launcher") !=
+                std::string::npos) {
+                return true;
+            }
+            pos = (eol == std::string::npos) ? winDump.size() : (eol + 1u);
+        }
+        (void)sawCurrentFocus;
+        return false;
+    }
+
+    void startWatchfaceIdleMonitor() {
+        android::sp<DccStubService> self(this);
+        std::thread([self]() {
+            ALOGI("Started zero-idle-wakeup Watchface screen-off timeout monitor");
+            const int ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+            if (ifd >= 0) {
+                (void)inotify_add_watch(ifd, "/dev", IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM);
+            }
+
+            std::vector<int> inputFds;
+            auto closeInputs = [&]() {
+                for (int fd : inputFds) {
+                    if (fd >= 0) close(fd);
+                }
+                inputFds.clear();
+            };
+            auto openInputs = [&]() {
+                closeInputs();
+                DIR* dir = opendir("/dev/input");
+                if (!dir) return;
+                while (struct dirent* ent = readdir(dir)) {
+                    if (std::strncmp(ent->d_name, "event", 5) != 0) continue;
+                    std::string path = std::string("/dev/input/") + ent->d_name;
+                    int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+                    if (fd >= 0) {
+                        inputFds.push_back(fd);
+                        if (inputFds.size() >= 16u) break;
+                    }
+                }
+                closedir(dir);
+            };
+
+            int64_t lastInputMs = monotonicMs();
+            int64_t lastTimeoutReadMs = 0;
+            int64_t cachedTimeoutMs = 15000LL;
+            bool wasDisplayOff = true;
+
+            for (;;) {
+                if (isDisplayOffGuardActive()) {
+                    if (!wasDisplayOff) {
+                        closeInputs();
+                        wasDisplayOff = true;
+                    }
+                    // Block with ZERO CPU wakeups (-1 infinite poll) until composer_drm_bridge removes /dev/.oww251_display_off.
+                    if (ifd >= 0) {
+                        struct pollfd pfd{ifd, POLLIN, 0};
+                        int rc = poll(&pfd, 1, -1);
+                        if (rc > 0 && (pfd.revents & POLLIN)) {
+                            uint8_t ibuf[256];
+                            while (read(ifd, ibuf, sizeof(ibuf)) > 0) {}
+                        }
+                    } else {
+                        std::this_thread::sleep_for(std::chrono::seconds(5));
+                    }
+                    continue;
+                }
+
+                if (wasDisplayOff) {
+                    wasDisplayOff = false;
+                    openInputs();
+                    lastInputMs = monotonicMs();
+                    lastTimeoutReadMs = 0;
+                } else if (inputFds.empty()) {
+                    openInputs();
+                }
+
+                const int64_t nowMs = monotonicMs();
+                if (lastTimeoutReadMs == 0 || (nowMs - lastTimeoutReadMs) >= 30000LL) {
+                    lastTimeoutReadMs = nowMs;
+                    const std::string rawTo = readAndroidSetting("system", "screen_off_timeout");
+                    if (!rawTo.empty()) {
+                        char* endp = nullptr;
+                        const long long parsed = std::strtoll(rawTo.c_str(), &endp, 10);
+                        if (endp != rawTo.c_str() && parsed > 0) {
+                            cachedTimeoutMs = std::max<int64_t>(5000LL, std::min<int64_t>(120000LL, parsed));
+                        }
+                    }
+                }
+
+                const int64_t elapsedMs = nowMs - lastInputMs;
+                if (elapsedMs < cachedTimeoutMs) {
+                    std::vector<struct pollfd> pfds;
+                    pfds.reserve(inputFds.size() + 1u);
+                    for (int fd : inputFds) {
+                        pfds.push_back(struct pollfd{fd, POLLIN, 0});
+                    }
+                    if (ifd >= 0) {
+                        pfds.push_back(struct pollfd{ifd, POLLIN, 0});
+                    }
+                    const int waitMs = static_cast<int>(std::min<int64_t>(cachedTimeoutMs - elapsedMs, 30000LL));
+                    const int prc = pfds.empty()
+                        ? 0
+                        : poll(pfds.data(), static_cast<nfds_t>(pfds.size()), waitMs);
+                    if (pfds.empty()) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(waitMs));
+                    } else if (prc > 0) {
+                        bool sawInput = false;
+                        uint8_t drain[512];
+                        for (size_t i = 0; i < inputFds.size(); ++i) {
+                            if (pfds[i].revents & POLLIN) {
+                                while (read(inputFds[i], drain, sizeof(drain)) > 0) {}
+                                sawInput = true;
+                            }
+                        }
+                        if (ifd >= 0 && (pfds.back().revents & POLLIN)) {
+                            while (read(ifd, drain, sizeof(drain)) > 0) {}
+                        }
+                        if (sawInput) {
+                            lastInputMs = monotonicMs();
+                            // Coalesce high-rate (120Hz) touch swipe bursts with zero busy wakeups.
+                            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                            for (int fd : inputFds) {
+                                while (read(fd, drain, sizeof(drain)) > 0) {}
+                            }
+                            lastInputMs = monotonicMs();
+                        }
+                    }
+                    continue;
+                }
+
+                // Full screen_off_timeout elapsed with zero input while display is still ON.
+                const std::string qcShow = readAndroidSetting("global", "quick_center_show");
+                std::string winDump = runToolCapture({"/system/bin/dumpsys", "window", "displays"});
+                if (winDump.find("mCurrentFocus=") == std::string::npos) {
+                    winDump = runToolCapture({"/system/bin/dumpsys", "window", "windows"});
+                }
+                if (isWatchfaceHoldingScreenIdle(winDump, qcShow)) {
+                    ALOGI("WatchfaceIdleMonitor: Watchface idle %lld ms (timeout=%lld ms, qc=%s); calling IPowerManager.goToSleep(TIMEOUT)",
+                          static_cast<long long>(elapsedMs),
+                          static_cast<long long>(cachedTimeoutMs),
+                          qcShow.empty() ? "0" : qcShow.c_str());
+                    self->sleepDisplayForWatchfaceTimeout();
+                }
+                lastInputMs = monotonicMs();
+            }
+        }).detach();
+    }
+
     void startSensorHubBridge() {
         android::sp<DccStubService> self(this);
         std::thread([self]() { self->sensorHubWorkerLoop(); }).detach();
@@ -3028,6 +3270,8 @@ public:
                 }
                 if (evType == kDccEventTypeAncs) {
                     self->onAncsStateEvent(evVal != 0u, bleMac, btMac, true);
+                } else if (evType == kDccEventTypeEcgLead) {
+                    self->onEcgLeadEvent(evVal != 0u);
                 }
             }
         }).detach();
@@ -3244,6 +3488,38 @@ private:
         }
     }
 
+    void sleepDisplayForWatchfaceTimeout() {
+        android::sp<android::IServiceManager> sm = android::defaultServiceManager();
+        if (!sm) return;
+        android::sp<android::IBinder> pwr = sm->checkService(android::String16("power"));
+        if (!pwr) return;
+
+        // Verify IPowerManager::isInteractive() (tx 16) is still true before calling goToSleep.
+        {
+            android::Parcel req, rep;
+            req.writeInterfaceToken(android::String16(kPowerManagerDesc));
+            if (pwr->transact(kPowerTxIsInteractive, req, &rep, 0) == android::OK &&
+                rep.readExceptionCode() == 0) {
+                int32_t interactive = 0;
+                if (rep.readInt32(&interactive) == android::OK && interactive == 0) {
+                    return;
+                }
+            }
+        }
+        // Call IPowerManager::goToSleep(uptimeMillis, GO_TO_SLEEP_REASON_TIMEOUT, 0) (tx 13).
+        android::Parcel req, rep;
+        req.writeInterfaceToken(android::String16(kPowerManagerDesc));
+        req.writeInt64(monotonicMs());
+        req.writeInt32(kGoToSleepReasonTimeout);
+        req.writeInt32(0);
+        android::status_t st = pwr->transact(kPowerTxGoToSleep, req, &rep, 0);
+        if (st != android::OK) {
+            ALOGW("WatchfaceIdleMonitor: IPowerManager.goToSleep failed: %d", st);
+        } else {
+            ALOGI("WatchfaceIdleMonitor: put display to sleep via IPowerManager.goToSleep(TIMEOUT)");
+        }
+    }
+
     void sensorHubWorkerLoop() {
         const int wakeFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         if (wakeFd < 0) {
@@ -3368,6 +3644,7 @@ private:
                 bool wantSpo2 = false;
                 bool wantHrv = false;
                 bool wantAssessmentLead = false;
+                bool reprimeOffbody = false;
                 bool emitSpo2Timeout = false;
                 int32_t spo2TimeoutAlt = 0;
                 bool emitHrvTimeout = false;
@@ -3421,16 +3698,23 @@ private:
                     wantHr = mHrMeasureActive || mHrOneShotPending || mHrvMeasureActive;
                     wantBaro = (nowMs < mBaroDeadlineMs);
                     wantTemp = (nowMs < mTempDeadlineMs) && mTempOneShotPending;
-                    wantSpo2 = mSpo2MeasureActive && (mOnWristState != 0u);
+                    wantSpo2 = mSpo2MeasureActive;
                     wantHrv = mHrvMeasureActive;
                     wantAssessmentLead = mAssessmentLeadWatchActive;
+                    reprimeOffbody = mReprimeOffbodyPending;
+                    mReprimeOffbodyPending = false;
                     mSensorConfigDirty = false;
+                }
+
+                if (sOffbody && reprimeOffbody) {
+                    (void)queue->disableSensor(sOffbody);
+                    (void)queue->enableSensor(sOffbody);
                 }
 
                 if (emitSpo2Timeout) {
                     scheduleDynamicResponseAsync(
                         kMcuMsgSpo2MeasureReq, kMcuMsgSpo2MeasureResp,
-                        encodeSpo2MeasureRespProto(spo2TimeoutAlt, 0u, 0u, 6u /*TIMEOUT_WARNING*/), 0);
+                        encodeSpo2MeasureRespProto(spo2TimeoutAlt, 0u, 0u, 4u /*HeyOxygen Lo0/b$a;.c() TIMEOUT*/), 0);
                 }
                 if (emitHrvTimeout) {
                     scheduleDynamicResponseAsync(
@@ -3498,34 +3782,10 @@ private:
                     }
                 }
                 enAssessmentLead = wantAssessmentLead;
-                if (enAssessmentLead) {
-                    bool readOk = false;
-                    const bool leadOn = readSamsungEcgLeadOnSysfs(&readOk);
-                    if (readOk) {
-                        const int curLead = leadOn ? 1 : 0;
-                        bool changed = false;
-                        {
-                            std::lock_guard<std::mutex> lk(mSensorLock);
-                            if (curLead != mLastReportedEcgLeadOn) {
-                                mLastReportedEcgLeadOn = curLead;
-                                changed = true;
-                            }
-                        }
-                        if (changed) {
-                            const uint64_t nowWallMs = static_cast<uint64_t>(nowSec) * 1000ULL;
-                            ALOGI("SensorHubBridge: ECG electrode lead-on transition -> %d", curLead);
-                            scheduleDynamicResponseAsync(
-                                kMcuMsgAssessmentPwvReq, kMcuMsgEcgLeadOnResp,
-                                encodeEcgLeadOnStatusProto(static_cast<uint32_t>(curLead), nowWallMs), 0);
-                        }
-                    }
-                }
 
                 // Zero idle wakeups when no timed on-demand sensor is active (infinite poll(-1) on eventfd+qfd).
                 const bool anyTimed = enHr || enBaro || enTemp || enSpo2 || enHrv || enAssessmentLead;
-                const int pollTimeoutMs = enAssessmentLead
-                    ? 500
-                    : (anyTimed ? 1000 : ((wakeFd >= 0) ? -1 : 5000));
+                const int pollTimeoutMs = anyTimed ? 1000 : ((wakeFd >= 0) ? -1 : 5000);
                 struct pollfd pfds[2];
                 pfds[0].fd = qfd;
                 pfds[0].events = POLLIN;
@@ -3689,7 +3949,9 @@ private:
     std::mutex mSensorLock;
     bool mSensorConfigDirty = false;
     bool mHasOffbody = false;
+    bool mReprimeOffbodyPending = false;
     uint32_t mOnWristState = 1u;  // Default ON-WRIST until Offbody sensor reports actual state
+    int64_t mLastOffbodyOffMs = 0;
     std::atomic<uint32_t> mOffbodyDebounceEpoch{0u};
     bool mLiftWristEnabled = true;
     int64_t mLastLiftWakeMs = 0;
@@ -3736,7 +3998,9 @@ private:
     // On-demand SpO2 / HRV / Stress / 60s Assessment state
     bool mSpo2MeasureActive = false;
     bool mSpo2GotResult = false;
+    int64_t mSpo2MeasureStartMs = 0;
     int64_t mSpo2MeasureDeadlineMs = 0;
+    int64_t mLastSpo2ProgressMs = 0;
     uint32_t mLatestSpo2Pct = 0u;
     uint32_t mLatestSpo2Ts = 0u;
     int64_t mLatestSpo2MonoMs = 0;
@@ -3758,6 +4022,7 @@ private:
     bool mAssessmentLeadWatchActive = false;
     int64_t mAssessmentLeadWatchDeadlineMs = 0;
     int mLastReportedEcgLeadOn = -1;
+    int mLiveEcgLeadOn = -1;
 
     uint32_t mSemSpo2Logged = 0u;
     uint32_t mSemHrvLogged = 0u;
@@ -4055,6 +4320,7 @@ int runSelfTest() {
             !mapMcuMsgToOafDmCmd(1040, 12, &cmd) || cmd != 8 ||
             !mapMcuMsgToOafDmCmd(1040, 0, &cmd) || cmd != 73 ||
             !mapMcuMsgToOafDmCmd(1054, 2, &cmd) || cmd != 15 ||
+            !mapMcuMsgToOafDmCmd(1095, 5, &cmd) || cmd != 73 ||
             !mapMcuMsgToOafDmCmd(1105, 7, &cmd) || cmd != 35 ||
             !mapMcuMsgToOafDmCmd(1118, 9, &cmd) || cmd != 166 ||
             mapMcuMsgToOafDmCmd(1052, 8, &cmd)) {
@@ -4064,12 +4330,18 @@ int runSelfTest() {
         // Verify A.319 5-byte Multi-Link mChannel prefix strip (and no-op on A.125 raw payloads).
         {
             const uint8_t a319Prefixed[] = {0x00, 0x00, 0x00, 0x00, 0x01, 0x0a, 0x06, 'b', 't'};
+            const uint8_t a319KeepAlive5[] = {0x00, 0x00, 0x00, 0x00, 0x01};
             const uint8_t a125Raw[] = {0x0a, 0x06, 'b', 't', '_', '1'};
             const uint8_t* outP = nullptr;
             size_t outL = 0;
             stripA319DmChannelPrefix(1038, a319Prefixed, sizeof(a319Prefixed), &outP, &outL);
             if (outP != a319Prefixed + 5 || outL != 4) {
                 std::fprintf(stderr, "[FAIL] stripA319DmChannelPrefix failed on A.319 prefixed 1038\n");
+                return 1;
+            }
+            stripA319DmChannelPrefix(1095, a319KeepAlive5, sizeof(a319KeepAlive5), &outP, &outL);
+            if (outP != a319KeepAlive5 + 5 || outL != 0) {
+                std::fprintf(stderr, "[FAIL] stripA319DmChannelPrefix failed on A.319 prefixed 1095\n");
                 return 1;
             }
             stripA319DmChannelPrefix(1105, a319Prefixed, sizeof(a319Prefixed), &outP, &outL);
@@ -4088,7 +4360,8 @@ int runSelfTest() {
                 return 1;
             }
         }
-        if (!mapMcuMsgToOafBridge(9907, 16, &ch, &cmd) || ch != kOafBridgeChanHealth || cmd != 135 ||
+        if (!mapMcuMsgToOafBridge(7941, 2048, &ch, &cmd) || ch != kOafBridgeChanHealth || cmd != 135 ||
+            !mapMcuMsgToOafBridge(9907, 16, &ch, &cmd) || ch != kOafBridgeChanHealth || cmd != 135 ||
             !mapMcuMsgToOafBridge(10007, 8, &ch, &cmd) || ch != kOafBridgeChanSports || cmd != 12 ||
             !mapMcuMsgToOafBridge(10011, 8, &ch, &cmd) || ch != kOafBridgeChanSports || cmd != 14 ||
             !mapMcuMsgToOafBridge(10000, 8, &ch, &cmd) || ch != kOafBridgeChanSports || cmd != 44 ||
@@ -4114,16 +4387,21 @@ int runSelfTest() {
             std::fprintf(stderr, "[FAIL] self-test bridge receiver bind() failed errno=%d\n", errno);
             return 1;
         }
-        uint8_t sampleDm7[189];
-        for (size_t i = 0; i < sizeof(sampleDm7); ++i) sampleDm7[i] = static_cast<uint8_t>((i * 7 + 3) & 0xffu);
-        ssize_t sent = forwardDmPayloadToOafBridge(1038, 7, sampleDm7, sizeof(sampleDm7), testSock);
-        uint8_t rxBuf[256];
-        ssize_t got = recv(rfd, rxBuf, sizeof(rxBuf), MSG_DONTWAIT);
+        std::vector<uint8_t> sampleHealth2K(2048);
+        for (size_t i = 0; i < sampleHealth2K.size(); ++i) {
+            sampleHealth2K[i] = static_cast<uint8_t>((i * 7 + 3) & 0xffu);
+        }
+        ssize_t sent = forwardDmPayloadToOafBridge(7941, 135, sampleHealth2K.data(),
+                                                   sampleHealth2K.size(), testSock,
+                                                   kOafBridgeChanHealth);
+        std::vector<uint8_t> rxBuf(2064);
+        ssize_t got = recv(rfd, rxBuf.data(), rxBuf.size(), MSG_DONTWAIT);
         close(rfd);
-        if (sent != static_cast<ssize_t>(8 + sizeof(sampleDm7)) || got != sent ||
-            std::memcmp(rxBuf, kOafDmBridgeMagic, 4) != 0 ||
-            rxBuf[4] != 7 || rxBuf[5] != kOafBridgeChanDm || rxBuf[6] != 0 || rxBuf[7] != 189) {
-            std::fprintf(stderr, "[FAIL] self-test DM bridge SOCK_DGRAM round-trip failed\n");
+        if (sent != static_cast<ssize_t>(8 + sampleHealth2K.size()) || got != sent ||
+            std::memcmp(rxBuf.data(), kOafDmBridgeMagic, 4) != 0 ||
+            rxBuf[4] != 135 || rxBuf[5] != kOafBridgeChanHealth ||
+            rxBuf[6] != 0x08 || rxBuf[7] != 0x00) {
+            std::fprintf(stderr, "[FAIL] self-test multi-KB health bridge SOCK_DGRAM round-trip failed\n");
             return 1;
         }
     }
@@ -4202,9 +4480,13 @@ int runSelfTest() {
         const uint8_t liftOn[2] = {0x08, 0x01};
         if (!callSendInfo(kMcuMsgLiftWristSwitchReq, liftOn, 2)) return 1;
 
-        // 9c. HeartRate realtime measure: 2317(enable=1) -> 2318(state=3 measuring), then HW 76 BPM -> 2318(hr=76, acc=3, state=0), then 2311 -> 2312
+        // 9c. HeartRate realtime measure: even if stale Offbody was 0 BEFORE start, cold-start NO_CONTACT must emit
+        //     state=3 ("measuring", NEVER state=2 "请佩戴手表测量"), then HW 76 BPM recovers onWrist=1 & emits state=0!
+        svc->onHardwareSensorSample(kSensorTypeLowLatencyOffbody, 0.0f, 3, 0, false);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
         const uint8_t hrStart[4] = {0x08, 0x01, 0x10, 0x01};
         if (!callSendInfo(kMcuMsgHrSwitchReq, hrStart, sizeof(hrStart))) return 1;
+        svc->onHardwareSensorSample(kSensorTypeHeartRate, 0.0f, ASENSOR_STATUS_NO_CONTACT, 0, false);
         svc->onHardwareSensorSample(kSensorTypeHeartRate, 76.0f, 3, 0, false);
         const uint8_t hrStop[2] = {0x08, 0x00};
         if (!callSendInfo(kMcuMsgHrSwitchReq, hrStop, sizeof(hrStop))) return 1;
@@ -4237,7 +4519,8 @@ int runSelfTest() {
         }
         auto evs = listener->snapshot();
         bool saw405 = false, saw407Off = false, saw407On = false, saw410Drop = false, saw412On = false;
-        bool saw2318Meas = false, saw2318Valid = false, saw2312 = false, saw15106 = false, saw15109 = false;
+        bool saw2318Meas = false, saw2318FalseOffWrist = false, saw2318Valid = false;
+        bool saw2312 = false, saw15106 = false, saw15109 = false;
         bool saw1796 = false, saw15878 = false, saw7944 = false, saw28209Ack = false;
         for (size_t i = base; i < evs.size(); ++i) {
             const auto& e = evs[i];
@@ -4248,8 +4531,9 @@ int runSelfTest() {
             if (e.msgType == kMcuMsgLiftWristUpdate && e.bytes == std::vector<uint8_t>({0x08, 0x00})) saw410Drop = true;
             if (e.msgType == kMcuMsgLiftWristSwitchResp && e.bytes == std::vector<uint8_t>({0x08, 0x01})) saw412On = true;
             if (e.msgType == kMcuMsgHrRealtimeResp &&
-                pbFindVarintField(e.bytes.data(), e.bytes.size(), 3u, &f3) && f3 == 3u) {
-                saw2318Meas = true;
+                pbFindVarintField(e.bytes.data(), e.bytes.size(), 3u, &f3)) {
+                if (f3 == 3u) saw2318Meas = true;
+                if (f3 == 2u) saw2318FalseOffWrist = true;
             }
             if (e.msgType == kMcuMsgHrRealtimeResp &&
                 pbFindVarintField(e.bytes.data(), e.bytes.size(), 1u, &f1) && f1 == 76u &&
@@ -4274,12 +4558,14 @@ int runSelfTest() {
             if (e.msgType == kMcuMsgTempStatsResp && !e.bytes.empty()) saw15878 = true;
             if (e.msgType == kMcuMsgCombinedStatsResp && !e.bytes.empty()) saw7944 = true;
         }
-        if (!(saw405 && saw407Off && saw407On && saw410Drop && saw412On &&
+        if (saw2318FalseOffWrist ||
+            !(saw405 && saw407Off && saw407On && saw410Drop && saw412On &&
               saw2318Meas && saw2318Valid && saw28209Ack && saw2312 && saw15106 && saw15109 &&
               saw1796 && saw15878 && saw7944)) {
             std::fprintf(stderr,
-                         "[FAIL] SensorHubBridge self-test missing response(s): "
+                         "[FAIL] SensorHubBridge self-test mismatch: falseOff=%d "
                          "405=%d 407off=%d 407on=%d 410=%d 412=%d 2318m=%d 2318v=%d 28209=%d 2312=%d 15106=%d 15109=%d 1796=%d 15878=%d 7944=%d\n",
+                         saw2318FalseOffWrist ? 1 : 0,
                          saw405, saw407Off, saw407On, saw410Drop, saw412On,
                          saw2318Meas, saw2318Valid, saw28209Ack, saw2312, saw15106, saw15109,
                          saw1796, saw15878, saw7944);
@@ -4400,22 +4686,37 @@ int runSelfTest() {
         svc->removeListener(listener, "self-test sleep/dnd cleanup");
     }
 
-    // 13. Verify SpO2 (1547->1548), HRV/Stress (1307/1309->1308/1318/1310),
-    //     60s Assessment (1553), ECG LeadOn (3386), and CombinedStats (7944) fields 3 & 5.
+    // 13. Verify SpO2 (1547->1548 Samsung 28B SPO2Manual lifecycle), HRV/Stress (1307/1309->1308/1318/1310),
+    //     60s Assessment (1553), live ECG LeadOn (3386), and CombinedStats (7944) fields 3 & 5.
     {
         svc->addListener(listener, -1);
         const size_t before = listener->snapshot().size();
 
-        // 13a. SpO2 start (1547 switch=1) -> MEASURING (status=1), then real Samsung SPO2Manual packet -> 98% (status=0)
+        // 13a. SpO2 start (1547 switch=1) -> MEASURING (status=1):
+        //      - data_type=2 JSON MetaInfo containing ASCII 'c' (99) MUST NOT emit false 99%!
+        //      - data_type=1 flag=0 (WAIT) with data[26]=95 MUST emit status=1 (MEASURING), NOT complete!
+        //      - data_type=1 flag=2 (COMPLETE) with data[26]=98 MUST emit status=0 (COMPLETE, spo2=98)!
         const uint8_t spo2Start[] = {0x08, 0x01, 0x10, 0x01};
         if (!callSendInfo(kMcuMsgSpo2MeasureReq, spo2Start, sizeof(spo2Start))) return 1;
+        uint8_t samMeta[28] = {0};
+        samMeta[4] = 2u;  // MetaInfo JSON packet
+        std::memcpy(samMeta + 5, "{\"alg_ver\":\"c1\"}", 16u);  // 'c' == 99!
+        svc->onSemSensorData(kSemTypeSpo2Manual, samMeta, sizeof(samMeta), 500LL);
+
+        uint8_t samWait[28] = {0};
+        samWait[4] = 1u;   // NormalEvent
+        samWait[5] = 1u;   // accuracy
+        samWait[25] = 0u;  // flag=0 (WAIT / still acquiring)
+        samWait[26] = 95u; // preliminary internal byte must NOT trigger premature completion!
+        svc->onSemSensorData(kSemTypeSpo2Manual, samWait, sizeof(samWait), 1000LL);
+
         uint8_t samSpo2[28] = {0};
-        samSpo2[4] = 1u;  // data_type=1 (result)
-        float realSpo2 = 98.0f;
-        std::memcpy(samSpo2 + 8, &realSpo2, 4u);
-        svc->onSemSensorData(kSemTypeSpo2Manual, samSpo2, sizeof(samSpo2), 1000LL);
-        const uint8_t spo2Stop[] = {0x08, 0x00};
-        if (!callSendInfo(kMcuMsgSpo2MeasureReq, spo2Stop, sizeof(spo2Stop))) return 1;
+        samSpo2[4] = 1u;   // NormalEvent
+        samSpo2[5] = 3u;   // accuracy
+        samSpo2[25] = 2u;  // flag=2 (COMPLETE)
+        samSpo2[26] = 98u; // final SpO2 = 98%
+        samSpo2[27] = 74u; // HR = 74 BPM
+        svc->onSemSensorData(kSemTypeSpo2Manual, samSpo2, sizeof(samSpo2), 25000LL);
 
         // 13b. HRV/Stress start (1307 mode=1) -> 1308, then real Samsung 61B HRV packet (SDNN=52, RMSSD=42) -> 1318, then stop 1309 -> 1310
         const uint8_t hrvStart[] = {0x08, 0x01};
@@ -4430,18 +4731,12 @@ int runSelfTest() {
         svc->onSemSensorData(kSemTypeHrVariability, samHrv, sizeof(samHrv), 2000LL);
         if (!callSendInfo(kMcuMsgHrvMeasureCloseReq, nullptr, 0)) return 1;
 
-        // 13c. 60s Assessment PwvStatusSetRequest (1553) & EcgLeadOnStatus proto check
+        // 13c. 60s Assessment PwvStatusSetRequest (1553) & live GWEV ECG LeadOn event -> 3386
         const uint8_t pwvStart[] = {0x08, 0x01};
         const uint8_t pwvStop[] = {0x08, 0x00};
-        if (!callSendInfo(kMcuMsgAssessmentPwvReq, pwvStart, sizeof(pwvStart)) ||
-            !callSendInfo(kMcuMsgAssessmentPwvReq, pwvStop, sizeof(pwvStop))) return 1;
-        const auto leadProto = encodeEcgLeadOnStatusProto(1u, 1700000000000ULL);
-        uint64_t leadSt = 0, leadTs = 0;
-        if (!pbFindVarintField(leadProto.data(), leadProto.size(), 1u, &leadSt) || leadSt != 1u ||
-            !pbFindVarintField(leadProto.data(), leadProto.size(), 2u, &leadTs) || leadTs != 1700000000000ULL) {
-            std::fprintf(stderr, "[FAIL] encodeEcgLeadOnStatusProto verification failed\n");
-            return 1;
-        }
+        if (!callSendInfo(kMcuMsgAssessmentPwvReq, pwvStart, sizeof(pwvStart))) return 1;
+        svc->onEcgLeadEvent(true);
+        if (!callSendInfo(kMcuMsgAssessmentPwvReq, pwvStop, sizeof(pwvStop))) return 1;
 
         // 13d. CombinedStats (7943 -> 7944) must now carry field 3 (stress) and field 5 (spo2)
         if (!callSendInfo(kMcuMsgCombinedStatsReq, nullptr, 0)) return 1;
@@ -4451,16 +4746,25 @@ int runSelfTest() {
         }
 
         auto evs = listener->snapshot();
-        bool sawSpo2Meas = false, sawSpo2Valid = false;
+        bool sawSpo2Meas = false, sawSpo2Valid = false, sawSpo2BogusComplete = false;
         bool sawHrvStart = false, sawHrvData = false, sawHrvStop = false;
-        bool sawCombStressAndSpo2 = false;
+        bool sawEcgLead3386 = false, sawCombStressAndSpo2 = false;
         for (size_t i = before; i < evs.size(); ++i) {
             const auto& e = evs[i];
             uint64_t f1 = 0, f2 = 0, f4 = 0, f5 = 0;
             if (e.msgType == kMcuMsgSpo2MeasureResp) {
-                if (pbFindVarintField(e.bytes.data(), e.bytes.size(), 5u, &f5) && f5 == 1u) sawSpo2Meas = true;
-                if (pbFindVarintField(e.bytes.data(), e.bytes.size(), 2u, &f2) && f2 == 98u &&
-                    pbFindVarintField(e.bytes.data(), e.bytes.size(), 5u, &f5) && f5 == 0u) sawSpo2Valid = true;
+                const bool hasF5 = pbFindVarintField(e.bytes.data(), e.bytes.size(), 5u, &f5);
+                const uint64_t st = hasF5 ? f5 : 0u;  // proto3 omits status=0
+                (void)pbFindVarintField(e.bytes.data(), e.bytes.size(), 2u, &f2);
+                if (st == 1u) sawSpo2Meas = true;
+                if (st == 0u) {
+                    if (f2 == 98u) sawSpo2Valid = true;
+                    else sawSpo2BogusComplete = true;
+                }
+            }
+            if (e.msgType == kMcuMsgEcgLeadOnResp &&
+                pbFindVarintField(e.bytes.data(), e.bytes.size(), 1u, &f1) && f1 == 1u) {
+                sawEcgLead3386 = true;
             }
             if (e.msgType == kMcuMsgHrvMeasureStartResp &&
                 pbFindVarintField(e.bytes.data(), e.bytes.size(), 1u, &f1) && f1 == 1u) {
@@ -4501,16 +4805,37 @@ int runSelfTest() {
                 if (hasF3 && hasF5) sawCombStressAndSpo2 = true;
             }
         }
-        if (!(sawSpo2Meas && sawSpo2Valid && sawHrvStart && sawHrvData && sawHrvStop && sawCombStressAndSpo2)) {
+        if (sawSpo2BogusComplete ||
+            !(sawSpo2Meas && sawSpo2Valid && sawEcgLead3386 &&
+              sawHrvStart && sawHrvData && sawHrvStop && sawCombStressAndSpo2)) {
             std::fprintf(stderr,
-                         "[FAIL] SpO2/HRV/Assessment self-test mismatch: spo2Meas=%d spo2Val=%d hrvStart=%d hrvData=%d hrvStop=%d comb35=%d\n",
-                         sawSpo2Meas, sawSpo2Valid, sawHrvStart, sawHrvData, sawHrvStop, sawCombStressAndSpo2);
+                         "[FAIL] SpO2/HRV/Assessment self-test mismatch: bogusSpo2=%d spo2Meas=%d spo2Val=%d ecg3386=%d hrvStart=%d hrvData=%d hrvStop=%d comb35=%d\n",
+                         sawSpo2BogusComplete ? 1 : 0,
+                         sawSpo2Meas, sawSpo2Valid, sawEcgLead3386,
+                         sawHrvStart, sawHrvData, sawHrvStop, sawCombStressAndSpo2);
             return 1;
         }
         svc->removeListener(listener, "self-test spo2/hrv cleanup");
     }
 
-    std::printf("[PASS] oww251 dccservice_stub self-test: KSC(389/391), ANCS(7215/7216 3-field+MAC-preserve), GuideUnlock, OAF(DM/health/sports/oobe), DetailFetchers(17/17), Sleep/DND(3329->3383/3407), SensorHubBridge(Offbody 405/407, Wrist 410/412, HR 2317/2318/2311/2312, SpO2 1547/1548, HRV/Stress 1307/1308/1309/1310/1318, ECGLead 3386, Baro/Alt 15105/15106/15109, Steps 1795/1796, SkinTemp 15877/15878, CombinedStats 7943/7944) OK\n");
+    // 14. Verify Watchface idle screen-off focus predicate (must match ONLY HeyLauncher Watchface with QuickCenter closed).
+    {
+        const std::string wfFocus =
+            "  mCurrentFocus=Window{74000b6 u0 com.heytap.wearable.launcher/com.heytap.wearable.launcher.Launcher}\n";
+        const std::string ecgFocus =
+            "  mCurrentFocus=Window{8cbda50 u0 com.heytap.wearable.ecg/com.heytap.wearable.ecg.view.EcgMainActivity}\n";
+        const std::string nullFocus = "  mCurrentFocus=null\n";
+        if (!DccStubService::isWatchfaceHoldingScreenIdle(wfFocus, "0") ||
+            !DccStubService::isWatchfaceHoldingScreenIdle(wfFocus, "") ||
+            DccStubService::isWatchfaceHoldingScreenIdle(wfFocus, "1") ||
+            DccStubService::isWatchfaceHoldingScreenIdle(ecgFocus, "0") ||
+            DccStubService::isWatchfaceHoldingScreenIdle(nullFocus, "0")) {
+            std::fprintf(stderr, "[FAIL] isWatchfaceHoldingScreenIdle predicate mismatch\n");
+            return 1;
+        }
+    }
+
+    std::printf("[PASS] oww251 dccservice_stub self-test: KSC(389/391), ANCS(7215/7216 3-field+MAC-preserve), GuideUnlock, WatchfaceIdle, OAF(DM 1095+health 7941/9907 16KB+sports+oobe), DetailFetchers(17/17), Sleep/DND(3329->3383/3407), SensorHubBridge(Offbody 405/407, Wrist 410/412, HR 2317/2318 12s-warmup, SpO2 1547/1548 28B-NormalEvent, HRV/Stress 1307/1308/1309/1310/1318, ECGLead 3386, Baro/Alt 15105/15106/15109, Steps 1795/1796, SkinTemp 15877/15878, CombinedStats 7943/7944) OK\n");
     return 0;
 }
 
@@ -4521,7 +4846,7 @@ int main(int argc, char** argv) {
         return runSelfTest();
     }
 
-    ALOGI("Starting OWW251 deamonserver/dccservice with KSC + 3-field ANCS + OOBE watchdog + 17 DetailFetchers + multi-channel OAF + SM-L705F SensorHubBridge");
+    ALOGI("Starting OWW251 deamonserver/dccservice with KSC + 3-field ANCS + OOBE watchdog + WatchfaceIdleMonitor + 17 DetailFetchers + multi-channel OAF + SM-L705F SensorHubBridge");
     android::sp<android::ProcessState> proc(android::ProcessState::self());
     android::sp<android::IServiceManager> sm = android::defaultServiceManager();
     if (!sm) {
@@ -4547,6 +4872,7 @@ int main(int argc, char** argv) {
 
     svc->startEventListener();
     svc->startOobeCompletionWatchdog();
+    svc->startWatchfaceIdleMonitor();
     svc->startSensorHubBridge();
 
     proc->startThreadPool();

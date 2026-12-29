@@ -35,6 +35,7 @@
 #include <android/log.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -132,11 +133,21 @@
 #define GW_OAF_SC_REJECT_STATUS             0x04u
 #define GW_OAF_DM_BRIDGE_SOCK_NAME          "gw_oww251_oaf_dm_bridge"
 #define GW_DCC_EVENTS_SOCK_NAME             "gw_oww251_dcc_events"
-#define GW_OAF_DM_BRIDGE_MAX_PAYLOAD        460u
+#define GW_OAF_DM_BRIDGE_MAX_PAYLOAD        16364u
+#define GW_OAF_BLE_MAX_UNFRAG_PAYLOAD       480u
+#define GW_OAF_FRAG_NONE                    0u
+#define GW_OAF_FRAG_FIRST                   1u
+#define GW_OAF_FRAG_MIDDLE                  2u
+#define GW_OAF_FRAG_LAST                    3u
 #define GW_OAF_BRIDGE_CHAN_DM               0u
 #define GW_OAF_BRIDGE_CHAN_HEALTH           1u
 #define GW_OAF_BRIDGE_CHAN_SPORTS           2u
 #define GW_OAF_BRIDGE_CHAN_OOBE             3u
+#define GW_BTSOCK_RFCOMM                    1
+#define GW_MAX_BTSOCK_IFACE_WORDS           16u
+#define GW_BTSOCK_SLOT_LISTEN               1u
+#define GW_BTSOCK_SLOT_CONNECT              2u
+#define GW_MAX_RFCOMM_PROXIES               4u
 
 typedef struct {
     int type;
@@ -320,6 +331,42 @@ static uint64_t g_mcu_ping_seq = 0;
 static uint32_t g_hf_client_iface[OPPO_HF_CLI_WORDS];
 static int g_hf_client_ready = 0;
 
+typedef int (*btsock_listen_fn)(int type, const char* service_name,
+                                const uint8_t* service_uuid, int channel,
+                                int* sock_fd, int flags, int calling_uid);
+typedef int (*btsock_connect_fn)(const uint8_t* bd_addr, int type,
+                                 const uint8_t* uuid, int channel,
+                                 int* sock_fd, int flags, int calling_uid);
+
+static uint32_t g_btsock_iface[GW_MAX_BTSOCK_IFACE_WORDS];
+static btsock_listen_fn g_orig_btsock_listen = NULL;
+static btsock_connect_fn g_orig_btsock_connect = NULL;
+static int g_btsock_ready = 0;
+
+typedef struct {
+    int lock_inited;
+    int in_use;
+    int alive;
+    int is_bb15;
+    int has_connect_sig;
+    int bt_fd;
+    int app_fd;
+    int has_bt_bda;
+    uint8_t bt_bda[6];
+    uint16_t dm_session_id;
+    uint16_t health_session_id;
+    uint16_t sports_session_id;
+    uint16_t oobe_session_id;
+    uint32_t dm_wm_seq;
+    pthread_mutex_t tx_lock;
+} gw_rfcomm_oaf_proxy_t;
+
+static gw_rfcomm_oaf_proxy_t g_rfcomm_proxy_pool[GW_MAX_RFCOMM_PROXIES];
+static gw_rfcomm_oaf_proxy_t* g_rfcomm_proxies[GW_MAX_RFCOMM_PROXIES];
+static int g_rfcomm_ancs_active = 0;
+static uint8_t g_rfcomm_bt_bda[6];
+static int g_rfcomm_has_bt = 0;
+
 static uint32_t g_gatt_iface[AOSP_GATT_IFACE_WORDS];
 static uint32_t g_gatt_server_iface[AOSP_GATT_SERVER_WORDS];
 static bt_gatt_init_fn g_orig_gatt_init = NULL;
@@ -454,13 +501,12 @@ static size_t g_bb15_capex_rsp_len = 0;
 static uint8_t g_bb15_capex_rsp_body[GW_MAX_BB15_CAPEX_BODY];
 
 /*
- * Active 0000aa15 OAF sessions & MCU->OAF multi-channel bridge (v0.2.24 / v0.2.25):
- *   - Channel 0 (wear:devicemanager): 1034/1038/1040/1054/1105/1118 -> cmd 5/7/8/73/15/35/166
- *   - Channel 1 (wear:health):        9907 -> cmd 135 (HeyHealthService Lk4/e;.b)
+ * Active 0000aa15 / RFCOMM OAF sessions & MCU->OAF multi-channel bridge:
+ *   - Channel 0 (wear:devicemanager): 1034/1038/1040/1054/1095/1105/1118 -> cmd 5/7/8/73/15/35/166
+ *   - Channel 1 (wear:health):        7941 / 9907 -> cmd 135 (up to 16 KB HeyHealthService sync)
  *   - Channel 2 (wear:sports):        10007/10011/10000 -> cmd 12/14/44
- *   Plus dynamic ANCS link state (g_aa15_ancs_conn_id) pushed over abstract
- *   SOCK_DGRAM @gw_oww251_dcc_events -> dccservice_stub (7216 {0x08, 0x01/0x00})
- *   so HeyLauncher/HeySystemUI/HeyThemeStore see connectState=1 on iOS.
+ *   Plus dynamic BLE/RFCOMM link state pushed over abstract SOCK_DGRAM @gw_oww251_dcc_events ->
+ *   dccservice_stub (7216) for both iOS BLE and Android Classic BT RFCOMM HeyTap Health.
  */
 static uint16_t g_aa15_dm_session_id = 0;
 static int g_aa15_dm_conn_id = -1;
@@ -486,6 +532,7 @@ static void load_aosp_backend_once(void);
 static void reset_bb15_shadow_locked(void);
 static void notify_dcc_ancs_state(int connected);
 static int is_coloros17_multilink_dm(void);
+static void ensure_dm_bridge_started(void);
 static void schedule_a319_bb15_adv_start(const char* reason, int delay_ms, uint32_t retry);
 static void a319_bb15_adv_unregister_now(void* adv_iface, int adv_id, const char* reason);
 
@@ -603,11 +650,13 @@ static void shim_adapter_state_changed_cb(int state) {
         g_bdname_committed_on = 0;
         g_bdname_committed_with_mac = 0;
     } else if (state == BT_STATE_OFF) {
+        int was_rfcomm_ancs = g_rfcomm_ancs_active;
         g_bt_state_on = 0;
         g_bdname_committed_on = 0;
         g_bdname_committed_with_mac = 0;
         g_pending_mcu_ping_reply = 0;
-        if (g_aa15_ancs_conn_id >= 0) {
+        g_rfcomm_ancs_active = 0;
+        if (g_aa15_ancs_conn_id >= 0 || was_rfcomm_ancs) {
             notify_ancs_off = 1;
         }
         reset_bb15_shadow_locked();
@@ -1436,14 +1485,38 @@ static size_t build_oaf_dm_data_frame(uint8_t* out, size_t out_cap, uint16_t ses
     if (payload_len > 0u && !payload) {
         return 0u;
     }
-    uint8_t body[GW_OAF_DM_BRIDGE_MAX_PAYLOAD + 4u];
+    uint8_t* body = (uint8_t*)malloc(payload_len + 4u);
+    if (!body) {
+        return 0u;
+    }
     write_be16(body, (uint16_t)(session_id << 2));
     body[2] = 0x00u; /* OAF app-layer data sub-header */
     body[3] = cmd_id;
     if (payload_len > 0u) {
         memcpy(body + 4u, payload, payload_len);
     }
-    return oaf_wrap_frame(out, body, 4u + payload_len);
+    size_t flen = oaf_wrap_frame(out, body, 4u + payload_len);
+    free(body);
+    return flen;
+}
+
+/*
+ * Build a single BLE AFFragmenter OAF fragment frame (ProtocolFrameUtils.formProtocolHeader):
+ *   frag_mode: 1 = FIRST_FRAGMENT, 2 = MIDDLE_FRAGMENT, 3 = LAST_FRAGMENT.
+ *   chunk points into the [0x00, cmd_id, protobuf...] stream.
+ */
+static size_t build_oaf_ble_fragment_frame(uint8_t* out, size_t out_cap, uint16_t session_id,
+                                           uint8_t frag_mode,
+                                           const uint8_t* chunk, size_t chunk_len) {
+    if (!out || !chunk || chunk_len == 0u || session_id == 0u || session_id > 0x3fffu ||
+        chunk_len > GW_OAF_BLE_MAX_UNFRAG_PAYLOAD + 2u ||
+        out_cap < chunk_len + 8u) {
+        return 0u;
+    }
+    uint8_t body[GW_OAF_BLE_MAX_UNFRAG_PAYLOAD + 4u];
+    write_be16(body, (uint16_t)((session_id << 2) | (frag_mode & 0x03u)));
+    memcpy(body + 2u, chunk, chunk_len);
+    return oaf_wrap_frame(out, body, 2u + chunk_len);
 }
 
 static int aa15_live_conn_get_bda_locked(int conn_id, uint8_t out_bda[6]) {
@@ -1459,12 +1532,19 @@ static int aa15_live_conn_get_bda_locked(int conn_id, uint8_t out_bda[6]) {
 
 static void notify_dcc_ancs_state(int connected) {
     uint8_t ble_bda[6];
+    uint8_t bt_bda[6];
     int has_ble = 0;
+    int has_bt = 0;
     memset(ble_bda, 0, sizeof(ble_bda));
+    memset(bt_bda, 0, sizeof(bt_bda));
     pthread_mutex_lock(&g_shim_lock);
     if (g_aa15_ancs_has_ble) {
         memcpy(ble_bda, g_aa15_ancs_ble_bda, 6);
         has_ble = 1;
+    }
+    if (g_rfcomm_has_bt) {
+        memcpy(bt_bda, g_rfcomm_bt_bda, 6);
+        has_bt = 1;
     }
     pthread_mutex_unlock(&g_shim_lock);
 
@@ -1482,7 +1562,7 @@ static void notify_dcc_ancs_state(int connected) {
     const socklen_t addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1u + name_len);
 
     /* v2 18B GWEV packet: [0..3]='GWEV', [4]=type(1=ANCS), [5]=val(0/1),
-     * [6..11]=ble_bda (or zeros), [12..17]=bt_bda (zeros -> resolved in dccservice_stub). */
+     * [6..11]=ble_bda (or zeros), [12..17]=bt_bda (or zeros -> resolved in dccservice_stub). */
     uint8_t pkt[18];
     memset(pkt, 0, sizeof(pkt));
     pkt[0] = (uint8_t)'G';
@@ -1494,6 +1574,9 @@ static void notify_dcc_ancs_state(int connected) {
     if (has_ble) {
         memcpy(pkt + 6, ble_bda, 6);
     }
+    if (has_bt) {
+        memcpy(pkt + 12, bt_bda, 6);
+    }
     ssize_t rc = sendto(fd, pkt, sizeof(pkt), MSG_DONTWAIT,
                         (const struct sockaddr*)&addr, addr_len);
     int saved_err = errno;
@@ -1501,11 +1584,13 @@ static void notify_dcc_ancs_state(int connected) {
     if (rc < 0) {
         ALOGI("ANCS event sendto(@%s, state=%d) deferred errno=%d",
               GW_DCC_EVENTS_SOCK_NAME, connected ? 1 : 0, saved_err);
-    } else if (has_ble) {
-        ALOGI("Notified dccservice_stub ANCS=%d (ble=%02X:%02X:%02X:%02X:%02X:%02X) over @%s",
+    } else if (has_ble || has_bt) {
+        ALOGI("Notified dccservice_stub ANCS=%d (ble=%02X:%02X:%02X:%02X:%02X:%02X, bt=%02X:%02X:%02X:%02X:%02X:%02X) over @%s",
               connected ? 1 : 0,
               (unsigned)ble_bda[0], (unsigned)ble_bda[1], (unsigned)ble_bda[2],
               (unsigned)ble_bda[3], (unsigned)ble_bda[4], (unsigned)ble_bda[5],
+              (unsigned)bt_bda[0], (unsigned)bt_bda[1], (unsigned)bt_bda[2],
+              (unsigned)bt_bda[3], (unsigned)bt_bda[4], (unsigned)bt_bda[5],
               GW_DCC_EVENTS_SOCK_NAME);
     } else {
         ALOGI("Notified dccservice_stub ANCS=%d over @%s",
@@ -2525,7 +2610,9 @@ static void shim_gatts_connection_cb(int conn_id, int server_if, int connected, 
         if (g_aa15_ancs_conn_id == conn_id ||
             (server_if == g_aa15_server_if && aa15_live_conn_count_locked() == 0u)) {
             g_aa15_ancs_conn_id = -1;
-            notify_ancs_off = 1;
+            if (!g_rfcomm_ancs_active) {
+                notify_ancs_off = 1;
+            }
         }
         if (was_bb15 || was_handed_off || g_dm_session_conn_id == conn_id) {
             if (g_dm_session_conn_id == conn_id) {
@@ -2963,6 +3050,61 @@ static int gw_parse_dm_bridge_packet(const uint8_t* pkt, size_t n, uint8_t* out_
     return 1;
 }
 
+static int rfcomm_write_all(int fd, const uint8_t* buf, size_t len) {
+    size_t sent = 0u;
+    while (sent < len) {
+        ssize_t n = send(fd, buf + sent, len - sent, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                struct pollfd pfd;
+                pfd.fd = fd;
+                pfd.events = POLLOUT;
+                pfd.revents = 0;
+                if (poll(&pfd, 1, 2000) <= 0) {
+                    return -1;
+                }
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
+            return -1;
+        }
+        sent += (size_t)n;
+    }
+    return 0;
+}
+
+static int lookup_rfcomm_channel_locked(uint8_t channel,
+                                        gw_rfcomm_oaf_proxy_t** out_proxy,
+                                        uint16_t* out_sess) {
+    for (unsigned i = 0; i < GW_MAX_RFCOMM_PROXIES; ++i) {
+        gw_rfcomm_oaf_proxy_t* p = g_rfcomm_proxies[i];
+        if (!p || !p->in_use || !p->alive || p->bt_fd < 0) {
+            continue;
+        }
+        uint16_t sess = 0u;
+        if (channel == GW_OAF_BRIDGE_CHAN_DM) {
+            sess = p->dm_session_id;
+        } else if (channel == GW_OAF_BRIDGE_CHAN_HEALTH) {
+            sess = p->health_session_id;
+        } else if (channel == GW_OAF_BRIDGE_CHAN_SPORTS) {
+            sess = p->sports_session_id;
+        } else if (channel == GW_OAF_BRIDGE_CHAN_OOBE) {
+            sess = p->oobe_session_id;
+        }
+        if (sess != 0u) {
+            *out_proxy = p;
+            *out_sess = sess;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int lookup_aa15_channel_locked(uint8_t channel, int* out_conn_id,
                                       uint16_t* out_sess, int* out_is_bb15) {
     if (g_aa15_server_if < 0) {
@@ -3042,26 +3184,11 @@ static int is_oaf_channel_alive_locked(uint8_t channel, int conn_id, uint16_t se
     return 0;
 }
 
-static int send_oaf_dm_bridged_frame(uint8_t channel, uint8_t cmd_id,
-                                     const uint8_t* payload, size_t payload_len) {
-    if (payload_len > GW_OAF_DM_BRIDGE_MAX_PAYLOAD || (payload_len > 0u && !payload)) {
-        return 1;
-    }
-
-    int target_conn_id = -1;
-    uint16_t target_sess = 0u;
-    int target_is_bb15 = 0;
-
-    pthread_mutex_lock(&g_shim_lock);
-    (void)lookup_aa15_channel_locked(channel, &target_conn_id, &target_sess, &target_is_bb15);
-    pthread_mutex_unlock(&g_shim_lock);
-
-    if (target_sess == 0u || target_conn_id < 0) {
-        ALOGI("MCU->OAF bridge drop: no live %s session (cmd=%u, len=%zu)",
-              oaf_bridge_channel_name(channel), (unsigned)cmd_id, payload_len);
-        return 1;
-    }
-
+static int send_ble_oaf_single_frame(uint8_t channel, int target_conn_id,
+                                     uint16_t target_sess, int target_is_bb15,
+                                     uint8_t cmd_id, const uint8_t* frame,
+                                     size_t frame_len, size_t total_payload_len,
+                                     unsigned frag_idx, unsigned frag_cnt) {
     /* Wait up to 500 ms for in-flight notifications on target_conn_id to drain. */
     for (int i = 0; i < 50; ++i) {
         pthread_mutex_lock(&g_shim_lock);
@@ -3077,13 +3204,6 @@ static int send_oaf_dm_bridged_frame(uint8_t channel, uint8_t cmd_id,
             break;
         }
         usleep(10000);
-    }
-
-    uint8_t frame[GW_OAF_DM_BRIDGE_MAX_PAYLOAD + 16u];
-    size_t frame_len = build_oaf_dm_data_frame(frame, sizeof(frame), target_sess,
-                                               cmd_id, payload, payload_len);
-    if (frame_len == 0u) {
-        return 1;
     }
 
     pthread_mutex_lock(&g_gatts_ind_call_lock);
@@ -3146,30 +3266,135 @@ static int send_oaf_dm_bridged_frame(uint8_t channel, uint8_t cmd_id,
                 }
             }
             if (rc != 0) {
-                ALOGE("MCU->OAF bridge send_indication failed rc=%d (ch=%s, conn_id=%d, hdl=%u, cmd=%u)",
+                ALOGE("MCU->OAF bridge send_indication failed rc=%d (ch=%s, conn_id=%d, hdl=%u, cmd=%u, frag=%u/%u)",
                       rc, oaf_bridge_channel_name(channel), target_conn_id,
-                      (unsigned)tx_hdl, (unsigned)cmd_id);
+                      (unsigned)tx_hdl, (unsigned)cmd_id, frag_idx + 1u, frag_cnt);
                 pthread_mutex_lock(&g_shim_lock);
                 gatts_ind_q_remove_last_locked(target_conn_id, 1);
                 pthread_mutex_unlock(&g_shim_lock);
-            } else {
-                char hex[65];
-                size_t hpos = 0u;
-                size_t show = frame_len < 32u ? frame_len : 32u;
-                for (size_t i = 0; i < show && hpos + 3u < sizeof(hex); ++i) {
-                    hpos += (size_t)snprintf(hex + hpos, sizeof(hex) - hpos, "%02X",
-                                             (unsigned)frame[i]);
-                }
-                hex[hpos] = '\0';
-                ALOGI("Sent MCU->OAF %s reply on %s (conn_id=%d, sess=%u, cmd=%u, payload=%zu, frame=%zu, hdl=%u, hex=%s)",
+            } else if (frag_idx == 0u || frag_idx + 1u == frag_cnt) {
+                ALOGI("Sent MCU->OAF %s reply on %s (conn_id=%d, sess=%u, cmd=%u, payload=%zu, frame=%zu, frag=%u/%u)",
                       oaf_bridge_channel_name(channel),
                       target_is_bb15 ? "0000bb15" : "0000aa15",
                       target_conn_id, (unsigned)target_sess, (unsigned)cmd_id,
-                      payload_len, frame_len, (unsigned)tx_hdl, hex);
+                      total_payload_len, frame_len, frag_idx + 1u, frag_cnt);
             }
         }
     }
     pthread_mutex_unlock(&g_gatts_ind_call_lock);
+    return rc;
+}
+
+static int send_oaf_dm_bridged_frame(uint8_t channel, uint8_t cmd_id,
+                                     const uint8_t* payload, size_t payload_len) {
+    if (payload_len > GW_OAF_DM_BRIDGE_MAX_PAYLOAD || (payload_len > 0u && !payload)) {
+        return 1;
+    }
+
+    /* 1. Prefer live Classic BT RFCOMM OAF session (Android HeyTap Health primary transport). */
+    gw_rfcomm_oaf_proxy_t* rf_proxy = NULL;
+    uint16_t rf_sess = 0u;
+    pthread_mutex_lock(&g_shim_lock);
+    (void)lookup_rfcomm_channel_locked(channel, &rf_proxy, &rf_sess);
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (rf_proxy != NULL && rf_sess != 0u) {
+        size_t cap = payload_len + 16u;
+        uint8_t* frame = (uint8_t*)malloc(cap);
+        if (!frame) {
+            return 1;
+        }
+        size_t frame_len = build_oaf_dm_data_frame(frame, cap, rf_sess,
+                                                   cmd_id, payload, payload_len);
+        if (frame_len == 0u) {
+            free(frame);
+            return 1;
+        }
+        int wrc = -1;
+        pthread_mutex_lock(&rf_proxy->tx_lock);
+        if (rf_proxy->alive && rf_proxy->bt_fd >= 0) {
+            wrc = rfcomm_write_all(rf_proxy->bt_fd, frame, frame_len);
+        }
+        pthread_mutex_unlock(&rf_proxy->tx_lock);
+        free(frame);
+        if (wrc == 0) {
+            ALOGI("Sent MCU->OAF %s reply over Classic BT RFCOMM (sess=%u, cmd=%u, payload=%zu, frame=%zu)",
+                  oaf_bridge_channel_name(channel), (unsigned)rf_sess,
+                  (unsigned)cmd_id, payload_len, frame_len);
+            return 0;
+        }
+        ALOGE("MCU->OAF RFCOMM write failed (ch=%s, sess=%u, cmd=%u, len=%zu); checking BLE fallback",
+              oaf_bridge_channel_name(channel), (unsigned)rf_sess,
+              (unsigned)cmd_id, payload_len);
+    }
+
+    /* 2. Fall back to BLE GATT 0000aa15 / 0000bb15 (iOS & Android BLE OAF). */
+    int target_conn_id = -1;
+    uint16_t target_sess = 0u;
+    int target_is_bb15 = 0;
+
+    pthread_mutex_lock(&g_shim_lock);
+    (void)lookup_aa15_channel_locked(channel, &target_conn_id, &target_sess, &target_is_bb15);
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (target_sess == 0u || target_conn_id < 0) {
+        ALOGI("MCU->OAF bridge drop: no live %s session (cmd=%u, len=%zu)",
+              oaf_bridge_channel_name(channel), (unsigned)cmd_id, payload_len);
+        return 1;
+    }
+
+    if (payload_len <= GW_OAF_BLE_MAX_UNFRAG_PAYLOAD) {
+        uint8_t frame[GW_OAF_BLE_MAX_UNFRAG_PAYLOAD + 16u];
+        size_t frame_len = build_oaf_dm_data_frame(frame, sizeof(frame), target_sess,
+                                                   cmd_id, payload, payload_len);
+        if (frame_len == 0u) {
+            return 1;
+        }
+        return send_ble_oaf_single_frame(channel, target_conn_id, target_sess, target_is_bb15,
+                                         cmd_id, frame, frame_len, payload_len, 0u, 1u);
+    }
+
+    /* Multi-KB BLE OAF packet (e.g. HeyHealthService 7941 -> cmd 135): fragment via AFFragmenter (1/2/3). */
+    size_t stream_len = 2u + payload_len;
+    uint8_t* stream = (uint8_t*)malloc(stream_len);
+    if (!stream) {
+        return 1;
+    }
+    stream[0] = 0x00u;
+    stream[1] = cmd_id;
+    memcpy(stream + 2u, payload, payload_len);
+
+    const size_t max_chunk = GW_OAF_BLE_MAX_UNFRAG_PAYLOAD;
+    const unsigned frag_cnt = (unsigned)((stream_len + max_chunk - 1u) / max_chunk);
+    size_t off = 0u;
+    unsigned idx = 0u;
+    int rc = 0;
+    while (off < stream_len) {
+        size_t chunk_len = stream_len - off;
+        if (chunk_len > max_chunk) {
+            chunk_len = max_chunk;
+        }
+        uint8_t frag_mode = (idx == 0u)
+            ? (uint8_t)GW_OAF_FRAG_FIRST
+            : ((off + chunk_len >= stream_len) ? (uint8_t)GW_OAF_FRAG_LAST
+                                               : (uint8_t)GW_OAF_FRAG_MIDDLE);
+        uint8_t frag_frame[GW_OAF_BLE_MAX_UNFRAG_PAYLOAD + 16u];
+        size_t frag_len = build_oaf_ble_fragment_frame(frag_frame, sizeof(frag_frame),
+                                                       target_sess, frag_mode,
+                                                       stream + off, chunk_len);
+        if (frag_len == 0u) {
+            rc = 1;
+            break;
+        }
+        rc = send_ble_oaf_single_frame(channel, target_conn_id, target_sess, target_is_bb15,
+                                       cmd_id, frag_frame, frag_len, payload_len, idx, frag_cnt);
+        if (rc != 0) {
+            break;
+        }
+        off += chunk_len;
+        idx++;
+    }
+    free(stream);
     return rc;
 }
 
@@ -3214,12 +3439,20 @@ static void* dm_bridge_listener_thread(void* arg) {
         return NULL;
     }
 
-    ALOGI("Started MCU->OAF DM bridge listener on @%s (fd=%d)",
-          GW_OAF_DM_BRIDGE_SOCK_NAME, fd);
+    uint8_t* pkt = (uint8_t*)malloc(8u + GW_OAF_DM_BRIDGE_MAX_PAYLOAD);
+    if (!pkt) {
+        close(fd);
+        pthread_mutex_lock(&g_shim_lock);
+        g_dm_bridge_started = 0;
+        pthread_mutex_unlock(&g_shim_lock);
+        return NULL;
+    }
 
-    uint8_t pkt[8u + GW_OAF_DM_BRIDGE_MAX_PAYLOAD];
+    ALOGI("Started MCU->OAF DM bridge listener on @%s (fd=%d, max_payload=%u)",
+          GW_OAF_DM_BRIDGE_SOCK_NAME, fd, (unsigned)GW_OAF_DM_BRIDGE_MAX_PAYLOAD);
+
     for (;;) {
-        ssize_t n = recv(fd, pkt, sizeof(pkt), 0);
+        ssize_t n = recv(fd, pkt, 8u + GW_OAF_DM_BRIDGE_MAX_PAYLOAD, 0);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -3238,6 +3471,7 @@ static void* dm_bridge_listener_thread(void* arg) {
         }
         (void)send_oaf_dm_bridged_frame(channel, cmd_id, payload, payload_len);
     }
+    free(pkt);
     return NULL;
 }
 
@@ -3501,7 +3735,8 @@ static int maybe_inject_a319_dm_channel_prefix(const gw_byte_vec_t* vec,
     }
     const uint8_t* body = buf + 4u;
     uint16_t hdr16 = read_be16(body);
-    if ((hdr16 & 0x0003u) != 0u || (uint16_t)(hdr16 >> 2) != dm_session_id) {
+    uint16_t frag_bits = (uint16_t)(hdr16 & 0x0003u);
+    if ((frag_bits != 0u && frag_bits != 1u) || (uint16_t)(hdr16 >> 2) != dm_session_id) {
         return 0;
     }
     if (body[2] != 0x00u) {
@@ -4344,6 +4579,978 @@ static int shim_hf_client_set_filter(const void* data) {
     return 0;
 }
 
+/* ============================================================================
+ * Classic BT RFCOMM OAF Socket Proxy ("socket" / btsock_interface_t)
+ *
+ * Why Android HeyTap Health (欢太健康) could pair over BLE/BT yet fail to sync:
+ *   Unlike iOS (which keeps OAF on BLE GATT 0000aa15), Android HeyTap Health
+ *   switches OAF transport to Classic BT RFCOMM UUIDs:
+ *     - AP HeyAccessory BtServerListener: a49eaa15-cb06-495c-9f4f-bb80a90cdf00 ("AFP")
+ *     - Stock BES2700 MCU RFCOMM OAF:     a49ebb15-cb06-495c-9f4f-bb80a90cdf00
+ *   Previously, RFCOMM sockets bypassed libbluetooth_shim completely, causing:
+ *     1. No SDP/RFCOMM listener on a49ebb15 when HeyTap Health dialed the MCU UUID.
+ *     2. No OAF sessionId capture on RFCOMM for wear:devicemanager / wear:health /
+ *        wear:sports / wear:oobe -> all dccservice_stub replies (1038 SystemInfo,
+ *        1040 Battery, 1095 KeepAlive->cmd 73, 1105 PeerDeviceInfo, 7941/9907
+ *        HeyHealthService->cmd 135, 10007/10011/10000 Sports) dropped with
+ *        "no live session"!
+ *     3. Missing A.319 5-byte Multi-Link mChannel {0,0,0,0,1} prefix on incoming
+ *        RFCOMM wear:devicemanager cmd 7, 8, 35, 166 frames.
+ *     4. BLE disconnect during BLE->RFCOMM handoff dropping ANCS/connectState to 0.
+ *
+ * We interpose btsock_interface_t->listen and ->connect for OAF RFCOMM UUIDs,
+ * multiplex a shadow a49ebb15 RFCOMM listener into HeyAccessory's accept fd via
+ * SCM_RIGHTS, snoop session-1 SC/ST frames, inject the A.319 5B mChannel prefix,
+ * answer MCU-only varint DM_WORK_MODE(35) queries, and serialize outgoing OAF
+ * frames under proxy->tx_lock so bridged health/DM replies never interleave.
+ * ============================================================================ */
+
+#define GW_RFCOMM_STREAM_BUF_CAP 66048u
+
+static const uint8_t kOafRfcommAa15UuidBe[16] = {
+    0xa4u, 0x9eu, 0xaau, 0x15u, 0xcbu, 0x06u, 0x49u, 0x5cu,
+    0x9fu, 0x4fu, 0xbbu, 0x80u, 0xa9u, 0x0cu, 0xdfu, 0x00u
+};
+static const uint8_t kOafRfcommBb15UuidBe[16] = {
+    0xa4u, 0x9eu, 0xbbu, 0x15u, 0xcbu, 0x06u, 0x49u, 0x5cu,
+    0x9fu, 0x4fu, 0xbbu, 0x80u, 0xa9u, 0x0cu, 0xdfu, 0x00u
+};
+static const uint8_t kOafRfcommAa15UuidLe[16] = {
+    0x00u, 0xdfu, 0x0cu, 0xa9u, 0x80u, 0xbbu, 0x4fu, 0x9fu,
+    0x5cu, 0x49u, 0x06u, 0xcbu, 0x15u, 0xaau, 0x9eu, 0xa4u
+};
+static const uint8_t kOafRfcommBb15UuidLe[16] = {
+    0x00u, 0xdfu, 0x0cu, 0xa9u, 0x80u, 0xbbu, 0x4fu, 0x9fu,
+    0x5cu, 0x49u, 0x06u, 0xcbu, 0x15u, 0xbbu, 0x9eu, 0xa4u
+};
+
+static int is_oaf_rfcomm_aa15_uuid(const uint8_t* uuid, int* out_is_le) {
+    if (!uuid) {
+        return 0;
+    }
+    if (memcmp(uuid, kOafRfcommAa15UuidBe, 16u) == 0) {
+        if (out_is_le) *out_is_le = 0;
+        return 1;
+    }
+    if (memcmp(uuid, kOafRfcommAa15UuidLe, 16u) == 0) {
+        if (out_is_le) *out_is_le = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static int is_oaf_rfcomm_bb15_uuid(const uint8_t* uuid) {
+    if (!uuid) {
+        return 0;
+    }
+    return (memcmp(uuid, kOafRfcommBb15UuidBe, 16u) == 0 ||
+            memcmp(uuid, kOafRfcommBb15UuidLe, 16u) == 0);
+}
+
+static int rfcomm_read_exact(int fd, uint8_t* buf, size_t len, int timeout_ms) {
+    size_t got = 0u;
+    while (got < len) {
+        ssize_t n = recv(fd, buf + got, len - got, 0);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                struct pollfd pfd;
+                pfd.fd = fd;
+                pfd.events = POLLIN;
+                pfd.revents = 0;
+                if (poll(&pfd, 1, timeout_ms) <= 0) {
+                    return -1;
+                }
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
+            return -1;
+        }
+        got += (size_t)n;
+    }
+    return 0;
+}
+
+static int any_rfcomm_proxy_alive_locked(void) {
+    for (unsigned i = 0; i < GW_MAX_RFCOMM_PROXIES; ++i) {
+        gw_rfcomm_oaf_proxy_t* p = g_rfcomm_proxies[i];
+        if (p && p->in_use && p->alive) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void snoop_rfcomm_oaf_frame_locked(gw_rfcomm_oaf_proxy_t* p,
+                                          const uint8_t* buf, size_t total,
+                                          const char* dir, int* out_ancs_notify) {
+    if (!p || !buf || total < 16u || total > 1024u) {
+        return;
+    }
+    uint16_t frame_len = read_be16(buf);
+    if (frame_len < 10u || total != (size_t)frame_len + 6u) {
+        return;
+    }
+    if (oaf_crc16_arc(buf, 2u) != read_be16(buf + 2u)) {
+        return;
+    }
+    const uint8_t* body = buf + 4u;
+    if (body[0] != 0x00u || body[1] != 0x04u) {
+        return;
+    }
+    uint8_t msg_type = body[2];
+    if (msg_type < 0x01u || msg_type > 0x04u) {
+        return;
+    }
+    if (oaf_crc16_arc(body, frame_len) != read_be16(buf + 4u + frame_len)) {
+        return;
+    }
+    size_t semi = 0u;
+    for (size_t i = 7u; i < (size_t)frame_len; ++i) {
+        if (body[i] == (uint8_t)';') {
+            semi = i;
+            break;
+        }
+    }
+    if (semi <= 7u) {
+        return;
+    }
+
+    const int is_live_sc_req = (msg_type == 0x01u);
+    const int is_live_sc_rsp = (msg_type == 0x02u && (size_t)frame_len >= semi + 4u &&
+                                body[semi + 1u] == 0x00u);
+    if (is_live_sc_req || is_live_sc_rsp) {
+        if (p->has_bt_bda) {
+            memcpy(g_rfcomm_bt_bda, p->bt_bda, 6u);
+            g_rfcomm_has_bt = 1;
+        }
+        if (!g_rfcomm_ancs_active) {
+            g_rfcomm_ancs_active = 1;
+            if (out_ancs_notify) {
+                *out_ancs_notify = 1;
+            }
+        }
+    }
+    if (msg_type == 0x01u) {
+        return;
+    }
+
+    const uint8_t* prof = body + 7u;
+    size_t plen = semi - 7u;
+    uint16_t* slot_sess = NULL;
+    const char* chan_name = NULL;
+
+    if (oaf_profile_matches(prof, plen, "wear:devicemanager")) {
+        slot_sess = &p->dm_session_id;
+        chan_name = "wear:devicemanager";
+    } else if (oaf_profile_matches(prof, plen, "wear:health")) {
+        slot_sess = &p->health_session_id;
+        chan_name = "wear:health";
+    } else if (oaf_profile_matches(prof, plen, "wear:sports")) {
+        slot_sess = &p->sports_session_id;
+        chan_name = "wear:sports";
+    } else if (oaf_profile_matches(prof, plen, "wear:oobe")) {
+        slot_sess = &p->oobe_session_id;
+        chan_name = "wear:oobe";
+    } else {
+        return;
+    }
+
+    if (msg_type == 0x03u || msg_type == 0x04u) {
+        if (*slot_sess != 0u) {
+            ALOGI("Cleared RFCOMM %s sessionId=%u on %s ST(%u) (bb15=%d)",
+                  chan_name, (unsigned)*slot_sess, dir ? dir : "?",
+                  (unsigned)msg_type, p->is_bb15);
+            *slot_sess = 0u;
+        }
+        return;
+    }
+    if ((size_t)frame_len >= semi + 4u && body[semi + 1u] == 0x00u) {
+        uint16_t n_sessions = read_be16(body + semi + 2u);
+        if (n_sessions >= 1u && (size_t)frame_len >= semi + 4u + 2u * (size_t)n_sessions) {
+            uint16_t sess = read_be16(body + semi + 4u);
+            if (sess != 0u && sess <= 0x3fffu) {
+                *slot_sess = sess;
+                ALOGI("Captured RFCOMM %s OAF sessionId=%u (%s, bb15=%d, hdr=0x%04x)",
+                      chan_name, (unsigned)sess, dir ? dir : "?",
+                      p->is_bb15, (unsigned)(sess << 2));
+            }
+        }
+    }
+}
+
+/*
+ * Distinguish MCU-only DM_WORK_MODE(35) ({1: varint, 2: varint}, <= 12 B, varints only)
+ * from AP HeyDeviceCompanion PeerDeviceInfo(35) (carries length-delimited string fields).
+ */
+static int is_pure_varint_dm_work_mode_req(const uint8_t* pb, size_t len, uint32_t* out_f2) {
+    if (!pb || len < 2u || len > 12u || !out_f2) {
+        return 0;
+    }
+    *out_f2 = 0u;
+    size_t pos = 0u;
+    int saw_field = 0;
+    while (pos < len) {
+        uint64_t tag = 0u;
+        if (!parse_pb_varint64(pb, len, &pos, &tag)) {
+            return 0;
+        }
+        uint32_t fnum = (uint32_t)(tag >> 3);
+        uint32_t wtype = (uint32_t)(tag & 7u);
+        if (fnum == 0u || wtype != 0u) {
+            return 0;
+        }
+        uint64_t val = 0u;
+        if (!parse_pb_varint64(pb, len, &pos, &val)) {
+            return 0;
+        }
+        saw_field = 1;
+        if (fnum == 2u) {
+            *out_f2 = (uint32_t)val;
+        }
+    }
+    return saw_field;
+}
+
+static int maybe_handle_rfcomm_dm_work_mode(gw_rfcomm_oaf_proxy_t* p,
+                                            const uint8_t* buf, size_t total) {
+    if (!p || total < 10u || total > 64u) {
+        return 0;
+    }
+    uint16_t dm_sess = 0u;
+    pthread_mutex_lock(&g_shim_lock);
+    dm_sess = p->dm_session_id;
+    pthread_mutex_unlock(&g_shim_lock);
+    if (dm_sess == 0u) {
+        return 0;
+    }
+
+    uint16_t frame_len = read_be16(buf);
+    if (frame_len < 6u || total != (size_t)frame_len + 6u) {
+        return 0;
+    }
+    const uint8_t* body = buf + 4u;
+    uint16_t hdr16 = read_be16(body);
+    if ((hdr16 & 0x0003u) != 0u || (uint16_t)(hdr16 >> 2) != dm_sess) {
+        return 0;
+    }
+    if (body[2] != 0x00u || body[3] != (uint8_t)GW_OAF_DM_CMD_WORK_MODE) {
+        return 0;
+    }
+    if (oaf_crc16_arc(body, frame_len) != read_be16(buf + 4u + frame_len)) {
+        return 0;
+    }
+    uint32_t req_f2 = 0u;
+    if (!is_pure_varint_dm_work_mode_req(body + 4u, (size_t)frame_len - 4u, &req_f2)) {
+        return 0;
+    }
+
+    uint32_t seq = ++p->dm_wm_seq;
+    uint8_t reply[64];
+    size_t rlen = build_dm_work_mode_reply(reply, dm_sess, req_f2, seq);
+    if (rlen == 0u) {
+        return 0;
+    }
+    int wrc = -1;
+    pthread_mutex_lock(&p->tx_lock);
+    if (p->alive && p->bt_fd >= 0) {
+        wrc = rfcomm_write_all(p->bt_fd, reply, rlen);
+    }
+    pthread_mutex_unlock(&p->tx_lock);
+    ALOGI("Answered RFCOMM DM_WORK_MODE(35) -> SMART(1) (bb15=%d, sess=%u, req_f2=%u, seq=%u, rc=%d)",
+          p->is_bb15, (unsigned)dm_sess, (unsigned)req_f2, (unsigned)seq, wrc);
+    return 1;
+}
+
+static void* oaf_rfcomm_stream_proxy_thread(void* arg) {
+    gw_rfcomm_oaf_proxy_t* p = (gw_rfcomm_oaf_proxy_t*)arg;
+    if (!p) {
+        return NULL;
+    }
+
+    uint8_t* rx_buf = (uint8_t*)malloc(GW_RFCOMM_STREAM_BUF_CAP);
+    uint8_t* tx_buf = (uint8_t*)malloc(GW_RFCOMM_STREAM_BUF_CAP);
+    uint8_t* inj_buf = (uint8_t*)malloc(GW_RFCOMM_STREAM_BUF_CAP + 16u);
+    if (!rx_buf || !tx_buf || !inj_buf) {
+        ALOGE("RFCOMM OAF stream proxy OOM");
+        free(rx_buf);
+        free(tx_buf);
+        free(inj_buf);
+        goto cleanup;
+    }
+
+    /* Outbound connect() sockets start with 4B channel + sock_connect_signal_t from Fluoride. */
+    if (p->has_connect_sig) {
+        uint8_t ch_bytes[4];
+        if (rfcomm_read_exact(p->bt_fd, ch_bytes, 4u, 15000) != 0 ||
+            rfcomm_write_all(p->app_fd, ch_bytes, 4u) != 0) {
+            goto done_buffers;
+        }
+        uint8_t sig_buf[32];
+        if (rfcomm_read_exact(p->bt_fd, sig_buf, 2u, 20000) != 0) {
+            goto done_buffers;
+        }
+        int16_t sig_sz = (int16_t)((uint16_t)sig_buf[0] | ((uint16_t)sig_buf[1] << 8));
+        if (sig_sz < 16 || sig_sz > (int16_t)sizeof(sig_buf)) {
+            ALOGE("RFCOMM connect unexpected sock_connect_signal_t size=%d", (int)sig_sz);
+            (void)rfcomm_write_all(p->app_fd, sig_buf, 2u);
+            goto done_buffers;
+        }
+        if (rfcomm_read_exact(p->bt_fd, sig_buf + 2u, (size_t)sig_sz - 2u, 5000) != 0) {
+            goto done_buffers;
+        }
+        pthread_mutex_lock(&g_shim_lock);
+        memcpy(p->bt_bda, sig_buf + 2u, 6u);
+        p->has_bt_bda = 1;
+        pthread_mutex_unlock(&g_shim_lock);
+        if (rfcomm_write_all(p->app_fd, sig_buf, (size_t)sig_sz) != 0) {
+            goto done_buffers;
+        }
+    }
+
+    ALOGI("RFCOMM OAF stream proxy active (bb15=%d, outbound=%d, bt_fd=%d, app_fd=%d)",
+          p->is_bb15, p->has_connect_sig, p->bt_fd, p->app_fd);
+
+    size_t rx_len = 0u;
+    size_t tx_len = 0u;
+    for (;;) {
+        struct pollfd pfds[2];
+        pfds[0].fd = p->bt_fd;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        pfds[1].fd = p->app_fd;
+        pfds[1].events = POLLIN;
+        pfds[1].revents = 0;
+
+        int prc = poll(pfds, 2u, -1);
+        if (prc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+
+        /* 1. Peer phone -> watch app (RX) */
+        if ((pfds[0].revents & POLLIN) != 0) {
+            if (rx_len >= GW_RFCOMM_STREAM_BUF_CAP) {
+                if (rfcomm_write_all(p->app_fd, rx_buf, rx_len) != 0) {
+                    break;
+                }
+                rx_len = 0u;
+            }
+            ssize_t n = recv(p->bt_fd, rx_buf + rx_len, GW_RFCOMM_STREAM_BUF_CAP - rx_len, 0);
+            if (n <= 0) {
+                if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    /* spurious wakeup */
+                } else {
+                    break;
+                }
+            } else {
+                rx_len += (size_t)n;
+                while (rx_len >= 4u) {
+                    uint16_t flen = read_be16(rx_buf);
+                    uint16_t lcrc = read_be16(rx_buf + 2u);
+                    if (flen < 2u || oaf_crc16_arc(rx_buf, 2u) != lcrc) {
+                        /* Non-OAF bytes: pass straight through without stalling. */
+                        if (rfcomm_write_all(p->app_fd, rx_buf, rx_len) != 0) {
+                            goto done_buffers;
+                        }
+                        rx_len = 0u;
+                        break;
+                    }
+                    size_t total_frame = (size_t)flen + 6u;
+                    if (rx_len < total_frame) {
+                        break; /* Wait for remainder of OAF frame */
+                    }
+
+                    int ancs_notify = -1;
+                    uint16_t dm_sess = 0u;
+                    pthread_mutex_lock(&g_shim_lock);
+                    snoop_rfcomm_oaf_frame_locked(p, rx_buf, total_frame, "rx", &ancs_notify);
+                    dm_sess = p->dm_session_id;
+                    pthread_mutex_unlock(&g_shim_lock);
+                    if (ancs_notify >= 0) {
+                        notify_dcc_ancs_state(ancs_notify);
+                    }
+
+                    if (!maybe_handle_rfcomm_dm_work_mode(p, rx_buf, total_frame)) {
+                        const uint8_t* out_ptr = rx_buf;
+                        size_t out_len = total_frame;
+                        if (is_coloros17_multilink_dm() && dm_sess != 0u) {
+                            gw_byte_vec_t fvec = { rx_buf, rx_buf + total_frame, rx_buf + total_frame };
+                            size_t inj_len = 0u;
+                            uint8_t inj_cmd = 0u;
+                            if (maybe_inject_a319_dm_channel_prefix(
+                                    &fvec, dm_sess, inj_buf, GW_RFCOMM_STREAM_BUF_CAP + 16u,
+                                    &inj_len, &inj_cmd)) {
+                                out_ptr = inj_buf;
+                                out_len = inj_len;
+                                ALOGI("Injected A.319 5B mChannel prefix on RFCOMM wear:devicemanager cmd=%u (sess=%u, %zu B)",
+                                      (unsigned)inj_cmd, (unsigned)dm_sess, inj_len);
+                            }
+                        }
+                        if (rfcomm_write_all(p->app_fd, out_ptr, out_len) != 0) {
+                            goto done_buffers;
+                        }
+                    }
+
+                    if (rx_len > total_frame) {
+                        memmove(rx_buf, rx_buf + total_frame, rx_len - total_frame);
+                    }
+                    rx_len -= total_frame;
+                }
+            }
+        }
+
+        /* 2. Watch app -> peer phone (TX), serialized per OAF frame under p->tx_lock */
+        if ((pfds[1].revents & POLLIN) != 0) {
+            if (tx_len >= GW_RFCOMM_STREAM_BUF_CAP) {
+                int wrc = 0;
+                pthread_mutex_lock(&p->tx_lock);
+                wrc = (p->alive && p->bt_fd >= 0) ? rfcomm_write_all(p->bt_fd, tx_buf, tx_len) : -1;
+                pthread_mutex_unlock(&p->tx_lock);
+                if (wrc != 0) {
+                    break;
+                }
+                tx_len = 0u;
+            }
+            ssize_t n = recv(p->app_fd, tx_buf + tx_len, GW_RFCOMM_STREAM_BUF_CAP - tx_len, 0);
+            if (n <= 0) {
+                if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    /* spurious wakeup */
+                } else {
+                    break;
+                }
+            } else {
+                tx_len += (size_t)n;
+                while (tx_len >= 4u) {
+                    uint16_t flen = read_be16(tx_buf);
+                    uint16_t lcrc = read_be16(tx_buf + 2u);
+                    if (flen < 2u || oaf_crc16_arc(tx_buf, 2u) != lcrc) {
+                        int wrc = 0;
+                        pthread_mutex_lock(&p->tx_lock);
+                        wrc = (p->alive && p->bt_fd >= 0) ? rfcomm_write_all(p->bt_fd, tx_buf, tx_len) : -1;
+                        pthread_mutex_unlock(&p->tx_lock);
+                        if (wrc != 0) {
+                            goto done_buffers;
+                        }
+                        tx_len = 0u;
+                        break;
+                    }
+                    size_t total_frame = (size_t)flen + 6u;
+                    if (tx_len < total_frame) {
+                        break;
+                    }
+
+                    int ancs_notify = -1;
+                    pthread_mutex_lock(&g_shim_lock);
+                    snoop_rfcomm_oaf_frame_locked(p, tx_buf, total_frame, "tx", &ancs_notify);
+                    pthread_mutex_unlock(&g_shim_lock);
+                    if (ancs_notify >= 0) {
+                        notify_dcc_ancs_state(ancs_notify);
+                    }
+
+                    int wrc = 0;
+                    pthread_mutex_lock(&p->tx_lock);
+                    wrc = (p->alive && p->bt_fd >= 0)
+                        ? rfcomm_write_all(p->bt_fd, tx_buf, total_frame)
+                        : -1;
+                    pthread_mutex_unlock(&p->tx_lock);
+                    if (wrc != 0) {
+                        goto done_buffers;
+                    }
+
+                    if (tx_len > total_frame) {
+                        memmove(tx_buf, tx_buf + total_frame, tx_len - total_frame);
+                    }
+                    tx_len -= total_frame;
+                }
+            }
+        }
+
+        if ((pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 ||
+            (pfds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+            break;
+        }
+    }
+
+done_buffers:
+    free(rx_buf);
+    free(tx_buf);
+    free(inj_buf);
+
+cleanup: {
+    int notify_ancs_off = 0;
+    pthread_mutex_lock(&g_shim_lock);
+    p->alive = 0;
+    p->dm_session_id = 0u;
+    p->health_session_id = 0u;
+    p->sports_session_id = 0u;
+    p->oobe_session_id = 0u;
+    if (g_rfcomm_ancs_active && !any_rfcomm_proxy_alive_locked()) {
+        g_rfcomm_ancs_active = 0;
+        if (g_aa15_ancs_conn_id < 0) {
+            notify_ancs_off = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+
+    int bfd = -1;
+    pthread_mutex_lock(&p->tx_lock);
+    bfd = p->bt_fd;
+    p->bt_fd = -1;
+    pthread_mutex_unlock(&p->tx_lock);
+
+    int afd = p->app_fd;
+    p->app_fd = -1;
+    if (bfd >= 0) {
+        close(bfd);
+    }
+    if (afd >= 0) {
+        close(afd);
+    }
+
+    pthread_mutex_lock(&g_shim_lock);
+    p->in_use = 0;
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (notify_ancs_off) {
+        notify_dcc_ancs_state(0);
+    }
+    ALOGI("RFCOMM OAF stream proxy closed (bb15=%d, ancs_off=%d)", p->is_bb15, notify_ancs_off);
+    return NULL;
+}
+}
+
+static int spawn_oaf_rfcomm_stream_proxy(int bt_fd, int app_fd, int is_bb15,
+                                         int has_connect_sig, const uint8_t* peer_bda) {
+    gw_rfcomm_oaf_proxy_t* slot = NULL;
+    pthread_mutex_lock(&g_shim_lock);
+    for (unsigned i = 0; i < GW_MAX_RFCOMM_PROXIES; ++i) {
+        gw_rfcomm_oaf_proxy_t* cand = &g_rfcomm_proxy_pool[i];
+        if (!cand->lock_inited) {
+            pthread_mutex_init(&cand->tx_lock, NULL);
+            cand->lock_inited = 1;
+            g_rfcomm_proxies[i] = cand;
+        }
+        if (!cand->in_use) {
+            slot = cand;
+            slot->in_use = 1;
+            slot->alive = 1;
+            slot->is_bb15 = is_bb15;
+            slot->has_connect_sig = has_connect_sig;
+            slot->bt_fd = bt_fd;
+            slot->app_fd = app_fd;
+            slot->dm_session_id = 0u;
+            slot->health_session_id = 0u;
+            slot->sports_session_id = 0u;
+            slot->oobe_session_id = 0u;
+            slot->dm_wm_seq = 0u;
+            if (peer_bda) {
+                memcpy(slot->bt_bda, peer_bda, 6u);
+                slot->has_bt_bda = 1;
+            } else {
+                memset(slot->bt_bda, 0, 6u);
+                slot->has_bt_bda = 0;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (!slot) {
+        ALOGE("RFCOMM OAF proxy pool full (%u active)", (unsigned)GW_MAX_RFCOMM_PROXIES);
+        return -1;
+    }
+
+    ensure_dm_bridge_started();
+
+    pthread_t tid;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int prc = pthread_create(&tid, &attr, oaf_rfcomm_stream_proxy_thread, slot);
+    pthread_attr_destroy(&attr);
+    if (prc != 0) {
+        ALOGE("RFCOMM OAF stream proxy pthread_create failed rc=%d", prc);
+        pthread_mutex_lock(&g_shim_lock);
+        slot->alive = 0;
+        slot->bt_fd = -1;
+        slot->app_fd = -1;
+        slot->in_use = 0;
+        pthread_mutex_unlock(&g_shim_lock);
+        return -1;
+    }
+    return 0;
+}
+
+typedef struct {
+    int mux_fd;
+    int orig_aa_fd;
+    int shadow_bb_fd;
+} gw_rfcomm_accept_mux_t;
+
+static int send_accept_fd_with_signal(int mux_fd, const uint8_t* sig_buf,
+                                      size_t sig_len, int pass_fd) {
+    struct iovec iov;
+    iov.iov_base = (void*)sig_buf;
+    iov.iov_len = sig_len;
+
+    union {
+        struct cmsghdr cm;
+        char control[CMSG_SPACE(sizeof(int))];
+    } ctrl_un;
+    memset(&ctrl_un, 0, sizeof(ctrl_un));
+
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1u;
+    msg.msg_control = ctrl_un.control;
+    msg.msg_controllen = sizeof(ctrl_un.control);
+
+    struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cmsg), &pass_fd, sizeof(int));
+
+    for (;;) {
+        ssize_t rc = sendmsg(mux_fd, &msg, MSG_NOSIGNAL);
+        if (rc < 0 && errno == EINTR) {
+            continue;
+        }
+        return (rc == (ssize_t)sig_len) ? 0 : -1;
+    }
+}
+
+static int handle_rfcomm_listen_ready(int src_fd, int mux_fd, int is_bb15) {
+    uint8_t sig_buf[64];
+    struct iovec iov;
+    iov.iov_base = sig_buf;
+    iov.iov_len = sizeof(sig_buf);
+
+    union {
+        struct cmsghdr cm;
+        char control[CMSG_SPACE(sizeof(int) * 2u)];
+    } ctrl_un;
+    memset(&ctrl_un, 0, sizeof(ctrl_un));
+
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1u;
+    msg.msg_control = ctrl_un.control;
+    msg.msg_controllen = sizeof(ctrl_un.control);
+
+    ssize_t n = -1;
+    for (;;) {
+        n = recvmsg(src_fd, &msg, 0);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+    if (n <= 0) {
+        return -1;
+    }
+
+    int accepted_fd = -1;
+    for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+         cmsg != NULL;
+         cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS &&
+            cmsg->cmsg_len >= CMSG_LEN(sizeof(int))) {
+            int fds[2] = { -1, -1 };
+            size_t payload_bytes = cmsg->cmsg_len - CMSG_LEN(0);
+            size_t nfds = payload_bytes / sizeof(int);
+            if (nfds > 2u) {
+                nfds = 2u;
+            }
+            memcpy(fds, CMSG_DATA(cmsg), nfds * sizeof(int));
+            accepted_fd = fds[0];
+            for (size_t k = 1u; k < nfds; ++k) {
+                if (fds[k] >= 0) {
+                    close(fds[k]);
+                }
+            }
+        }
+    }
+
+    if (accepted_fd < 0) {
+        if (!is_bb15) {
+            (void)rfcomm_write_all(mux_fd, sig_buf, (size_t)n);
+        }
+        return 0;
+    }
+
+    const uint8_t* peer_bda = (n >= 8) ? (sig_buf + 2u) : NULL;
+    int sp[2] = { -1, -1 };
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) != 0) {
+        /* Fallback: pass raw Fluoride client fd through untouched rather than dropping link. */
+        (void)send_accept_fd_with_signal(mux_fd, sig_buf, (size_t)n, accepted_fd);
+        close(accepted_fd);
+        return 0;
+    }
+
+    if (spawn_oaf_rfcomm_stream_proxy(accepted_fd, sp[0], is_bb15, 0, peer_bda) != 0) {
+        close(sp[0]);
+        close(sp[1]);
+        (void)send_accept_fd_with_signal(mux_fd, sig_buf, (size_t)n, accepted_fd);
+        close(accepted_fd);
+        return 0;
+    }
+
+    int src = send_accept_fd_with_signal(mux_fd, sig_buf, (size_t)n, sp[1]);
+    close(sp[1]);
+    if (src != 0) {
+        ALOGE("RFCOMM accept mux sendmsg failed (bb15=%d)", is_bb15);
+        return -1;
+    }
+    if (peer_bda) {
+        ALOGI("Accepted OAF RFCOMM connection (%s, peer=%02X:%02X:%02X:%02X:%02X:%02X, sig=%zdB)",
+              is_bb15 ? "shadow a49ebb15" : "a49eaa15",
+              (unsigned)peer_bda[0], (unsigned)peer_bda[1], (unsigned)peer_bda[2],
+              (unsigned)peer_bda[3], (unsigned)peer_bda[4], (unsigned)peer_bda[5], n);
+    }
+    return 0;
+}
+
+static void* oaf_rfcomm_accept_mux_thread(void* arg) {
+    gw_rfcomm_accept_mux_t* mux = (gw_rfcomm_accept_mux_t*)arg;
+    if (!mux) {
+        return NULL;
+    }
+    ensure_dm_bridge_started();
+
+    for (;;) {
+        struct pollfd pfds[3];
+        nfds_t nfds = 0u;
+
+        pfds[nfds].fd = mux->mux_fd;
+        pfds[nfds].events = POLLIN;
+        pfds[nfds].revents = 0;
+        nfds++;
+
+        pfds[nfds].fd = mux->orig_aa_fd;
+        pfds[nfds].events = POLLIN;
+        pfds[nfds].revents = 0;
+        nfds++;
+
+        int bb_idx = -1;
+        if (mux->shadow_bb_fd >= 0) {
+            bb_idx = (int)nfds;
+            pfds[nfds].fd = mux->shadow_bb_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+
+        int prc = poll(pfds, nfds, -1);
+        if (prc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+
+        /* Java closed BluetoothServerSocket -> close both Fluoride server fds to clean up SDP. */
+        if ((pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+            break;
+        }
+        if ((pfds[0].revents & POLLIN) != 0) {
+            uint8_t tmp[16];
+            ssize_t r = recv(mux->mux_fd, tmp, sizeof(tmp), MSG_DONTWAIT);
+            if (r == 0) {
+                break;
+            }
+        }
+
+        if ((pfds[1].revents & POLLIN) != 0) {
+            if (handle_rfcomm_listen_ready(mux->orig_aa_fd, mux->mux_fd, 0) != 0) {
+                break;
+            }
+        } else if ((pfds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+            break;
+        }
+
+        if (bb_idx >= 0) {
+            if ((pfds[bb_idx].revents & POLLIN) != 0) {
+                if (handle_rfcomm_listen_ready(mux->shadow_bb_fd, mux->mux_fd, 1) != 0) {
+                    close(mux->shadow_bb_fd);
+                    mux->shadow_bb_fd = -1;
+                }
+            } else if ((pfds[bb_idx].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                close(mux->shadow_bb_fd);
+                mux->shadow_bb_fd = -1;
+            }
+        }
+    }
+
+    if (mux->shadow_bb_fd >= 0) {
+        close(mux->shadow_bb_fd);
+    }
+    if (mux->orig_aa_fd >= 0) {
+        close(mux->orig_aa_fd);
+    }
+    if (mux->mux_fd >= 0) {
+        close(mux->mux_fd);
+    }
+    ALOGI("OAF RFCOMM accept mux exited");
+    free(mux);
+    return NULL;
+}
+
+static int shim_btsock_listen(int type, const char* service_name,
+                              const uint8_t* service_uuid, int channel,
+                              int* sock_fd, int flags, int calling_uid) {
+    btsock_listen_fn orig_fn = NULL;
+    pthread_mutex_lock(&g_shim_lock);
+    orig_fn = g_orig_btsock_listen;
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (!orig_fn) {
+        return 1;
+    }
+
+    int is_le = 0;
+    const int is_aa15 = (type == GW_BTSOCK_RFCOMM && sock_fd != NULL &&
+                         is_oaf_rfcomm_aa15_uuid(service_uuid, &is_le));
+    const int is_bb15 = (!is_aa15 && type == GW_BTSOCK_RFCOMM && sock_fd != NULL &&
+                         is_oaf_rfcomm_bb15_uuid(service_uuid));
+    if (!is_aa15 && !is_bb15) {
+        return orig_fn(type, service_name, service_uuid, channel, sock_fd, flags, calling_uid);
+    }
+
+    int orig_fd = -1;
+    int rc = orig_fn(type, service_name, service_uuid, channel, &orig_fd, flags, calling_uid);
+    if (rc != 0 || orig_fd < 0) {
+        return rc;
+    }
+
+    uint8_t aa_chan_bytes[4];
+    if (rfcomm_read_exact(orig_fd, aa_chan_bytes, 4u, 5000) != 0) {
+        ALOGE("shim_btsock_listen: failed to read initial 4B RFCOMM channel (fd=%d)", orig_fd);
+        close(orig_fd);
+        return 1;
+    }
+
+    int shadow_bb_fd = -1;
+    if (is_aa15) {
+        uint8_t bb_uuid[16];
+        memcpy(bb_uuid, service_uuid, 16u);
+        bb_uuid[is_le ? 13u : 2u] = 0xbbu;
+        int tmp_bb_fd = -1;
+        int bb_rc = orig_fn(type, "OAF_MCU", bb_uuid, 0, &tmp_bb_fd, flags, calling_uid);
+        if (bb_rc == 0 && tmp_bb_fd >= 0) {
+            uint8_t bb_chan_bytes[4];
+            if (rfcomm_read_exact(tmp_bb_fd, bb_chan_bytes, 4u, 3000) == 0) {
+                shadow_bb_fd = tmp_bb_fd;
+                int32_t bb_ch = (int32_t)((uint32_t)bb_chan_bytes[0] |
+                                          ((uint32_t)bb_chan_bytes[1] << 8) |
+                                          ((uint32_t)bb_chan_bytes[2] << 16) |
+                                          ((uint32_t)bb_chan_bytes[3] << 24));
+                ALOGI("Spawned shadow OAF RFCOMM listener a49ebb15 (fd=%d, scn=%d)",
+                      shadow_bb_fd, (int)bb_ch);
+            } else {
+                close(tmp_bb_fd);
+            }
+        }
+    }
+
+    int so_type = SOCK_STREAM;
+    socklen_t slen = (socklen_t)sizeof(so_type);
+    if (getsockopt(orig_fd, SOL_SOCKET, SO_TYPE, &so_type, &slen) != 0) {
+        so_type = SOCK_STREAM;
+    }
+
+    int mux_pair[2] = { -1, -1 };
+    gw_rfcomm_accept_mux_t* mux = (gw_rfcomm_accept_mux_t*)calloc(1u, sizeof(*mux));
+    if (!mux || socketpair(AF_UNIX, so_type | SOCK_CLOEXEC, 0, mux_pair) != 0 ||
+        rfcomm_write_all(mux_pair[0], aa_chan_bytes, 4u) != 0) {
+        free(mux);
+        if (mux_pair[0] >= 0) close(mux_pair[0]);
+        if (mux_pair[1] >= 0) close(mux_pair[1]);
+        if (shadow_bb_fd >= 0) close(shadow_bb_fd);
+        close(orig_fd);
+        return orig_fn(type, service_name, service_uuid, channel, sock_fd, flags, calling_uid);
+    }
+
+    mux->mux_fd = mux_pair[0];
+    mux->orig_aa_fd = orig_fd;
+    mux->shadow_bb_fd = shadow_bb_fd;
+
+    pthread_t tid;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int prc = pthread_create(&tid, &attr, oaf_rfcomm_accept_mux_thread, mux);
+    pthread_attr_destroy(&attr);
+    if (prc != 0) {
+        ALOGE("shim_btsock_listen: mux pthread_create failed rc=%d", prc);
+        free(mux);
+        close(mux_pair[0]);
+        close(mux_pair[1]);
+        if (shadow_bb_fd >= 0) close(shadow_bb_fd);
+        close(orig_fd);
+        return 1;
+    }
+
+    *sock_fd = mux_pair[1];
+    ALOGI("Wrapped OAF RFCOMM listener '%s' (aa_fd=%d, shadow_bb_fd=%d -> app_fd=%d)",
+          service_name ? service_name : "?", orig_fd, shadow_bb_fd, *sock_fd);
+    return 0;
+}
+
+static int shim_btsock_connect(const uint8_t* bd_addr, int type,
+                               const uint8_t* uuid, int channel,
+                               int* sock_fd, int flags, int calling_uid) {
+    btsock_connect_fn orig_fn = NULL;
+    pthread_mutex_lock(&g_shim_lock);
+    orig_fn = g_orig_btsock_connect;
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (!orig_fn) {
+        return 1;
+    }
+
+    const int is_aa15 = (type == GW_BTSOCK_RFCOMM && sock_fd != NULL &&
+                         is_oaf_rfcomm_aa15_uuid(uuid, NULL));
+    const int is_bb15 = (!is_aa15 && type == GW_BTSOCK_RFCOMM && sock_fd != NULL &&
+                         is_oaf_rfcomm_bb15_uuid(uuid));
+    if (!is_aa15 && !is_bb15) {
+        return orig_fn(bd_addr, type, uuid, channel, sock_fd, flags, calling_uid);
+    }
+
+    int orig_fd = -1;
+    int rc = orig_fn(bd_addr, type, uuid, channel, &orig_fd, flags, calling_uid);
+    if (rc != 0 || orig_fd < 0) {
+        return rc;
+    }
+
+    int sp[2] = { -1, -1 };
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) != 0) {
+        *sock_fd = orig_fd;
+        return 0;
+    }
+
+    if (spawn_oaf_rfcomm_stream_proxy(orig_fd, sp[0], is_bb15, 1, bd_addr) != 0) {
+        close(sp[0]);
+        close(sp[1]);
+        *sock_fd = orig_fd;
+        return 0;
+    }
+
+    *sock_fd = sp[1];
+    ALOGI("Wrapped outbound OAF RFCOMM connect (bb15=%d, bt_fd=%d -> app_fd=%d)",
+          is_bb15, orig_fd, *sock_fd);
+    return 0;
+}
+
 static int shim_init(void* callbacks, uintptr_t a1, uintptr_t a2,
                      uintptr_t a3, uintptr_t a4, uintptr_t a5);
 static const void* shim_get_profile_interface(const char* profile_id);
@@ -4445,6 +5652,7 @@ static int shim_init(void* callbacks, uintptr_t a1, uintptr_t a2,
     g_commit_in_progress = 0;
     g_pending_mcu_ping_reply = 0;
     g_mcu_ping_seq = 0;
+    g_rfcomm_ancs_active = 0;
     reset_bb15_shadow_locked();
     pthread_mutex_unlock(&g_shim_lock);
 
@@ -4476,6 +5684,31 @@ static const void* shim_get_profile_interface(const char* profile_id) {
             }
             pthread_mutex_unlock(&g_shim_lock);
             return g_hf_client_iface;
+        }
+    } else if (strcmp(profile_id, "socket") == 0) {
+        const uint32_t* orig_sock = (const uint32_t*)res;
+        uint32_t sz = orig_sock[0];
+        if (sz >= 3u * sizeof(uint32_t) &&
+            sz <= GW_MAX_BTSOCK_IFACE_WORDS * sizeof(uint32_t) &&
+            (sz % sizeof(uint32_t)) == 0u &&
+            orig_sock[GW_BTSOCK_SLOT_LISTEN] != 0u &&
+            orig_sock[GW_BTSOCK_SLOT_CONNECT] != 0u) {
+            pthread_mutex_lock(&g_shim_lock);
+            if (!g_btsock_ready) {
+                memset(g_btsock_iface, 0, sizeof(g_btsock_iface));
+                memcpy(g_btsock_iface, orig_sock, sz);
+                g_orig_btsock_listen =
+                    (btsock_listen_fn)(uintptr_t)orig_sock[GW_BTSOCK_SLOT_LISTEN];
+                g_orig_btsock_connect =
+                    (btsock_connect_fn)(uintptr_t)orig_sock[GW_BTSOCK_SLOT_CONNECT];
+                g_btsock_iface[GW_BTSOCK_SLOT_LISTEN] =
+                    (uint32_t)(uintptr_t)&shim_btsock_listen;
+                g_btsock_iface[GW_BTSOCK_SLOT_CONNECT] =
+                    (uint32_t)(uintptr_t)&shim_btsock_connect;
+                g_btsock_ready = 1;
+            }
+            pthread_mutex_unlock(&g_shim_lock);
+            return g_btsock_iface;
         }
     } else if (strcmp(profile_id, "gatt") == 0) {
         const uint32_t* orig_gatt = (const uint32_t*)res;

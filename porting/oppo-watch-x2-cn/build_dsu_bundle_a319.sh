@@ -610,30 +610,43 @@ if os.path.isfile(patched_psc) and "system/etc/selinux/plat_service_contexts" no
     })
     existing_files.add("system/etc/selinux/plat_service_contexts")
 
-# Optional clean AOSP 11 ARM32 NFC JNI (replaces BES2700-eRPC libnfc_nci_jni.so so
-# com.android.nfc talks cleanly to oww_nfc_bridge -> SM-L705F NXP SNxxx AIDL INfc).
-nfc_mode = "disabled (pass --aosp-nfc-jni <libnfc_nci_jni.so> to enable)"
+# Clean source-built ARM32 NFC JNI is enabled by default via preadapt_config_a319.json
+# (@BUILD_BRIDGES_DIR@/lib/libnfc_nci_jni.so); --aosp-nfc-jni / --aosp-nfc-apk remain optional overrides.
+nfc_mode = "ENABLED (source-built libnfc_nci_jni.so)"
 if aosp_nfc_jni and os.path.isfile(aosp_nfc_jni):
     sys_part["delete_paths"] = [p for p in sys_part.get("delete_paths", []) if p != "system/app/NfcNci"]
-    sys_part.setdefault("add_files", []).append({
-        "path": "system/lib/libnfc_nci_jni.so",
-        "source": os.path.abspath(aosp_nfc_jni),
-        "mode": "0644",
-        "uid": 0,
-        "gid": 0,
-        "selinux": "u:object_r:system_lib_file:s0",
-    })
-    if aosp_nfc_apk and os.path.isfile(aosp_nfc_apk):
+    replaced_jni = False
+    for entry in sys_part.get("add_files", []):
+        if entry.get("path") == "system/lib/libnfc_nci_jni.so":
+            entry["source"] = os.path.abspath(aosp_nfc_jni)
+            replaced_jni = True
+            break
+    if not replaced_jni:
         sys_part.setdefault("add_files", []).append({
-            "path": "system/app/NfcNci/NfcNci.apk",
-            "source": os.path.abspath(aosp_nfc_apk),
+            "path": "system/lib/libnfc_nci_jni.so",
+            "source": os.path.abspath(aosp_nfc_jni),
             "mode": "0644",
             "uid": 0,
             "gid": 0,
-            "selinux": "u:object_r:system_file:s0",
+            "selinux": "u:object_r:system_lib_file:s0",
         })
-    marker = os.path.join(os.path.abspath(bridges_dir), ".gw_nfc_clean_jni")
-    open(marker, "w", encoding="utf-8").write("clean_aosp11_nfc_jni=1\n")
+        existing_files.add("system/lib/libnfc_nci_jni.so")
+    nfc_mode = f"ENABLED (override: {os.path.basename(aosp_nfc_jni)})"
+
+if aosp_nfc_apk and os.path.isfile(aosp_nfc_apk) and "system/app/NfcNci/NfcNci.apk" not in existing_files:
+    sys_part.setdefault("add_files", []).append({
+        "path": "system/app/NfcNci/NfcNci.apk",
+        "source": os.path.abspath(aosp_nfc_apk),
+        "mode": "0644",
+        "uid": 0,
+        "gid": 0,
+        "selinux": "u:object_r:system_file:s0",
+    })
+    existing_files.add("system/app/NfcNci/NfcNci.apk")
+
+marker = os.path.join(os.path.abspath(bridges_dir), ".gw_nfc_clean_jni")
+open(marker, "w", encoding="utf-8").write("clean_aosp11_nfc_jni=1\n")
+if "system/etc/.gw_nfc_clean_jni" not in existing_files:
     sys_part.setdefault("add_files", []).append({
         "path": "system/etc/.gw_nfc_clean_jni",
         "source": marker,
@@ -642,7 +655,7 @@ if aosp_nfc_jni and os.path.isfile(aosp_nfc_jni):
         "gid": 0,
         "selinux": "u:object_r:system_file:s0",
     })
-    nfc_mode = f"ENABLED ({os.path.basename(aosp_nfc_jni)})"
+    existing_files.add("system/etc/.gw_nfc_clean_jni")
 
 # Dynamically inject ALL pre-extracted /system/reserve/<App>/lib/arm/*.so (HeySports 超燃脂,
 # HeyWallet, HeyCalendar, HeyWeather, etc.) discovered in Step 1 so zero reserve apps miss JNI libs.
@@ -751,9 +764,9 @@ fi
     cat > MANIFEST.env <<EOF
 DONOR=oppo-watch-x2-cn-oww251-11-a.319
 TARGET=sm-l705f-l705fxxs3bzf4
-VERSION=oww251-a319-stage2-v0.4.0
-MILESTONE=STAGE2_COLOROS17_A319_TRUESCREENOFF_S2R_LMVIBRATOR_BEZELHAPTIC_TOUCH_HR_ECG2S_PPG_ANDROIDBT_NFC_LOGRECORDER_ENGMENU
-STATUS=STAGE2_A319_V040_VERIFIED
+VERSION=oww251-a319-stage2-v0.4.1
+MILESTONE=STAGE2_COLOROS17_A319_HR_SPO2_SAMSUNG_ECG_NFC_OOB_TOUCH_WATCHFACE_DOZE_RFCOMM_SYNC_POWER_SIOP
+STATUS=STAGE2_A319_V041_VERIFIED
 FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-fec2-rsa4096
 SYSTEM_BYTES=$(stat -c%s system.img)
 SYSTEM_EXT_BYTES=$(stat -c%s system_ext.img)

@@ -25,8 +25,7 @@
         "system/etc/init/hw/init.monaco.at.rc",
         "system/etc/init/hw/init.wlan.monaco.rc",
         "system/etc/bluetooth/bt_vendor.conf",
-        "system/bin/modprobe",
-        "system/app/NfcNci"
+        "system/bin/modprobe"
       ],
       "add_dirs": [
         {
@@ -480,6 +479,22 @@
           "selinux": "u:object_r:system_file:s0"
         },
         {
+          "path": "system/lib/libnfc_nci_jni.so",
+          "source": "@BUILD_BRIDGES_DIR@/lib/libnfc_nci_jni.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/etc/permissions/android.hardware.nfc.xml",
+          "source": "overlay_files/android.hardware.nfc.xml",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
           "path": "system/bin/gw_oww251_diag.sh",
           "source": "overlay_files/gw_oww251_diag.sh",
           "mode": "0755",
@@ -802,12 +817,18 @@
       ],
       "prop_patches": {
         "system/etc/prop.default": {
-          "remove_keys": [],
+          "remove_keys": [
+            "ro.vendor.extension_library"
+          ],
           "remove_prefixes": [],
           "set_keys": {
             "ro.vndk.version": "30",
             "ro.apex.updatable": "false",
             "sys.use_memfd": "true",
+            "ro.lmk.use_psi": "true",
+            "ro.lmk.use_minfree_levels": "false",
+            "ro.vendor.qti.sys.fw.bservice_enable": "false",
+            "vendor.perf.gestureflingboost.enable": "false",
             "ro.crypto.dm_default_key.options_format.version": "2",
             "ro.crypto.set_dun": "true",
             "ro.adb.secure": "0",
@@ -864,7 +885,7 @@
             "ro.gw_port.donor": "oppo-watch-x2-cn-oww251-11-a.319",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
             "ro.gw_port.version": "oww251-a319-stage2-v0.3.1",
-            "ro.gw_port.patch": "v0.4.0",
+            "ro.gw_port.patch": "v0.4.1",
             "sys.build.display.full_id": "OWW251_11_A.319_261021",
             "ro.build.fingerprint": "OPPO/OWW251/OWW251:11/RKQ1.220916.001.11_A.319.261021233712/01:user/release-keys",
             "ro.bootimage.build.fingerprint": "OPPO/OWW251/OWW251:11/RKQ1.220916.001.11_A.319.261021233712/01:user/release-keys",
@@ -895,6 +916,7 @@
             "persist.debug.coresight.config",
             "ro.product.qti.qcom_watch",
             "ro.vendor.qti.va_aosp.support",
+            "ro.vendor.extension_library",
             "tunnel.audio.encode",
             "audio.offload.buffer.size.kb",
             "audio.offload.gapless.enabled",
@@ -949,6 +971,10 @@
             "ro.surface_flinger.has_wide_color_display": "false",
             "ro.surface_flinger.has_HDR_display": "false",
             "sys.use_memfd": "true",
+            "ro.lmk.use_psi": "true",
+            "ro.lmk.use_minfree_levels": "false",
+            "ro.vendor.qti.sys.fw.bservice_enable": "false",
+            "vendor.perf.gestureflingboost.enable": "false",
             "media.settings.xml": "/vendor/etc/media_profiles_V1_0.xml",
             "persist.debug.wfd.enable": "0",
             "persist.bluetooth.a2dp_offload.disabled": "true",
@@ -972,7 +998,7 @@
             "ro.gw_port.donor": "oppo-watch-x2-cn-oww251-11-a.319",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
             "ro.gw_port.version": "oww251-a319-stage2-v0.3.1",
-            "ro.gw_port.patch": "v0.4.0",
+            "ro.gw_port.patch": "v0.4.1",
             "sys.build.display.full_id": "OWW251_11_A.319_261021",
             "ro.build.fingerprint": "OPPO/OWW251/OWW251:11/RKQ1.220916.001.11_A.319.261021233712/01:user/release-keys",
             "ro.bootimage.build.fingerprint": "OPPO/OWW251/OWW251:11/RKQ1.220916.001.11_A.319.261021233712/01:user/release-keys",
@@ -1011,7 +1037,9 @@
       ],
       "prop_patches": {
         "build.prop": {
-          "remove_keys": [],
+          "remove_keys": [
+            "ro.vendor.extension_library"
+          ],
           "remove_prefixes": [],
           "set_keys": {
             "ro.product.system_ext.device": "projectx2ul",

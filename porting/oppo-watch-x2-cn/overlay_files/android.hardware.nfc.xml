@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  NFC hardware feature declarations for China OPPO Watch X2 (OWW251_11_A.319)
+  running on Samsung Galaxy Watch Ultra (SM-L705F / SM-L705U, NXP SNxxx NFC).
+
+  On stock OWW251, android.hardware.nfc*.xml lived on /vendor/etc/permissions/,
+  while on stock SM-L705F Samsung placed them on /system/etc/permissions/.
+  Installing them in /system/etc/permissions/ ensures PackageManager advertises
+  FEATURE_NFC and HCE/HCEF so NfcService, Settings, and HeyWallet work out of the box.
+-->
+<permissions>
+    <feature name="android.hardware.nfc" />
+    <feature name="android.hardware.nfc.any" />
+    <feature name="android.hardware.nfc.hce" />
+    <feature name="android.hardware.nfc.hcef" />
+    <feature name="android.hardware.nfc.ese" />
+    <feature name="com.nxp.mifare" />
+</permissions>

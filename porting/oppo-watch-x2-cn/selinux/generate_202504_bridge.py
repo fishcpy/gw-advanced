@@ -380,6 +380,11 @@ def generate_bridge(
         lines.append("(allow gw_oww251_bridge sensorservice_service (service_manager (find)))")
     if "power_service" in all_known_types:
         lines.append("(allow gw_oww251_bridge power_service (service_manager (find)))")
+    for svc_t in ("window_service", "activity_service", "hal_nfc_service", "hal_power_service"):
+        if svc_t in all_known_types:
+            lines.append(f"(allow gw_oww251_bridge {svc_t} (service_manager (find)))")
+    if "hal_nfc_hwservice" in all_known_types and "nfc" in all_known_types:
+        lines.append("(allow nfc hal_nfc_hwservice (hwservice_manager (find)))")
     if "hal_semsensor_service" in all_known_types:
         lines.append("(allow gw_oww251_bridge hal_semsensor_service (service_manager (find)))")
     if "hal_vibrator_service" in all_known_types:
@@ -416,7 +421,7 @@ def generate_bridge(
     lines.append("(allow gw_oww251_bridge self (netlink_kobject_uevent_socket (create bind getattr setopt read)))")
     for sysfs_t in ("sysfs_battery", "sysfs_batteryinfo", "sysfs_power", "sysfs_sec_tsp",
                     "sysfs_sensors", "sysfs_sensor_writable", "sysfs_ski_display_writable",
-                    "sysfs_vibrator", "sysfs_vib", "sysfs_leds"):
+                    "sysfs_vibrator", "sysfs_vib", "sysfs_leds", "sysfs_nfc_writable"):
         if sysfs_t in all_known_types:
             lines.append(f"(allow gw_oww251_bridge {sysfs_t} (dir (search read open getattr)))")
             lines.append(f"(allow gw_oww251_bridge {sysfs_t} (file (read write open getattr)))")
@@ -494,6 +499,7 @@ def generate_bridge(
         "hal_gatekeeper_default",
         "hal_nfc_default",
         "hal_vibrator_default",
+        "hal_power_default",
     ]
     for peer in stage2_bridge_peers:
         if peer in all_known_types:
@@ -508,11 +514,14 @@ def generate_bridge(
         lines.append("(allow bluetooth gw_oww251_bridge (unix_dgram_socket (sendto)))")
         lines.append("(allow gw_oww251_bridge bluetooth (unix_dgram_socket (sendto)))")
 
-    # Direct Stage-2 HAL IPC (bluetooth@1.0, gnss@2.1, vibrator AIDL, audio FMQ FD sharing)
+    # Direct Stage-2 HAL IPC (bluetooth@1.0, gnss@2.1, vibrator AIDL, power AIDL, audio FMQ FD sharing)
+    if "system_server" in all_known_types and "hal_power_service" in all_known_types:
+        lines.append("(allow system_server hal_power_service (service_manager (find)))")
     direct_ipc_pairs = [
         ("bluetooth", "hal_bluetooth_default"),
         ("system_server", "hal_gnss_default"),
         ("system_server", "hal_vibrator_default"),
+        ("system_server", "hal_power_default"),
         ("audioserver", "hal_audio_default"),
     ]
     for src_dom, dst_dom in direct_ipc_pairs:

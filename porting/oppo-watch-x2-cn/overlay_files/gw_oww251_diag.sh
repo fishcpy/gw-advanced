@@ -166,6 +166,7 @@ snapshot() {
             init.svc.vendor.bluetooth-1-0 init.svc.vendor.gnss-2-1 \
             init.svc.sec-vibrator-aidl init.svc.vendor.light-samsung \
             init.svc.vendor.gatekeeper-default init.svc.vendor.nfc_hal_service \
+            init.svc.vendor.samsung.power-default \
             init.svc.oww_keymaster_soft init.svc.oww_allocator_bridge \
             init.svc.oww_composer_bridge init.svc.oww_health_bridge init.svc.oww_dcc_stub \
             init.svc.oww_sensors_bridge init.svc.oww_audio_bridge \
@@ -182,9 +183,9 @@ snapshot() {
         echo "ancs_connect=$(/system/bin/cmd settings get global ancs_connect 2>/dev/null | tr -d '\r\n' || true)"
         [ -f /cache/oww251_reserve_seed.log ] && tail -n 10 /cache/oww251_reserve_seed.log 2>&1 || true
 
-        echo "--- DRM / Backlight / APEX / Input / WiFi & BT ---"
+        echo "--- DRM / Backlight / Power / NFC / APEX / Input / WiFi & BT ---"
         ls -la /dev/dri /sys/class/drm /sys/class/backlight/panel /apex /system/lib/modules 2>&1 || true
-        echo "backlight_brightness=$(cat /sys/class/backlight/panel/brightness 2>&1 || true)"
+        echo "backlight_brightness=$(cat /sys/class/backlight/panel/brightness 2>&1 || true) battery_lcd=$(cat /sys/class/power_supply/battery/lcd 2>&1 || true) siop_level=$(cat /sys/class/power_supply/battery/siop_level 2>&1 || true) policy4_max=$(cat /sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq 2>&1 || true) nfc_pvdd=$(cat /sys/class/nfc_sec/pvdd 2>&1 || true)"
         lsmod 2>&1 | grep -iE "rfkill|cfg80211|scsc" || true
         grep -E "^(Name|Address) = " /data/misc/bluedroid/bt_config.conf 2>/dev/null || true
 
@@ -282,10 +283,15 @@ ensure_wifi_modules() {
 silence_nfc_erpc_crash() {
     [ -f "$NFC_DONE_FLAG" ] && return 0
     if [ -f /system/etc/.gw_nfc_clean_jni ]; then
-        # Clean AOSP 11 libnfc_nci_jni.so staged: ensure com.android.nfc is enabled even on zero-wipe upgrades.
+        # Clean ARM32 libnfc_nci_jni.so staged: ensure com.android.nfc is enabled and running
+        # even on zero-wipe upgrades from earlier images that had disabled com.android.nfc.
         if /system/bin/cmd package enable --user 0 com.android.nfc >/dev/null 2>&1; then
+            if /system/bin/service check nfc 2>/dev/null | grep -qi "not found"; then
+                /system/bin/am broadcast -p com.android.nfc -a android.intent.action.LOCKED_BOOT_COMPLETED >/dev/null 2>&1 || true
+            fi
+            /system/bin/svc nfc enable >/dev/null 2>&1 || true
             touch "$NFC_DONE_FLAG" 2>/dev/null || true
-            echo "--- [NFC] Enabled com.android.nfc (clean AOSP 11 JNI -> SM-L705F NXP SNxxx AIDL bridge) ---" >> "$LOG"
+            echo "--- [NFC] Enabled com.android.nfc + svc nfc enable (clean ARM32 JNI -> SM-L705F NXP SNxxx AIDL bridge) ---" >> "$LOG"
             return 0
         fi
         return 1

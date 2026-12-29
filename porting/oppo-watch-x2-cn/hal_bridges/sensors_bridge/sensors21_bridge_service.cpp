@@ -677,10 +677,20 @@ static void convertAidlEventToHidl(const AidlSensorEvent& src, V2_1::Event* dst)
 //   values[7] = monotonic frame counter
 // Verified against SM-L705F sensors.default.so ECGSensor::parse & EcgDiagnosis:
 //   - Each 128-byte sensorhub packet is delivered as 2 consecutive 64-byte
-//     sensors_event_t payloads with identical timestamp (bytes[0..2] = 24-bit tick,
-//     bytes[3] = flags, bytes[4..127] = 31 little-endian 32-bit raw ADC words).
-//   - /sys/class/sensors/ecg_sensor/leadoff reports 5 ints; int[1] == 5 indicates
-//     electrode lead-off (EcgDiagnosis::getElectrodeResult() / checkElectrode()).
+//     sensors_event_t payloads with identical timestamp totaling 128 bytes.
+//   - Verified byte-for-byte from SM-L705F semsensorservice.jar ECGHandler.parseECGEventVersion1
+//     (accounting for SemSensor's 2-byte [mode, version] prefix -> raw128 offset = buf_offset - 2):
+//       pkt[0..3]:    uint32 CHUB timestamp (us, +20000 us per 20 ms packet)
+//       pkt[16..55]:  10 x int32_t LE raw ECG ADC samples
+//       pkt[58]:      uint8_t lead_off (0 = electrode lead-ON / finger contact; !=0 = lead-OFF)
+//       pkt[60]:      uint8_t pattern
+//       pkt[61]:      uint8_t count_flag (0 -> 5 samples @ 250 Hz; 1 -> 10 samples @ 500 Hz)
+//       pkt[64..87]:  PPG IR/Green channels (not ECG)
+//       pkt[108]:     uint8_t accuracy
+//       pkt[116..119]:int32_t LE adc_offset
+//       Physical mV:  ecg_mV[i] = (rawSample[i] - adc_offset) * 0.000266142
+//   - IMPORTANT: Never poll /sys/class/sensors/ecg_sensor/leadoff during live ECG streaming,
+//     because reading that sysfs node triggers ssp_send_read_factory_cmd on CHUB and resets AFE4510S.
 // ============================================================================
 
 constexpr int32_t kSamsungEcgSensorType = 69669;    // 0x11025 com.samsung.sensor.ecg
@@ -692,7 +702,16 @@ constexpr int32_t kVirtualOppoEcgHandle = 0x4f570001;
 constexpr int32_t kVirtualOppoPpgG0Handle = 0x4f570002;
 constexpr int32_t kVirtualOppoPpgIr0Handle = 0x4f570003;
 constexpr int32_t kVirtualOppoPpgR0Handle = 0x4f570004;
-constexpr const char* kEcgLeadOffSysfsPath = "/sys/class/sensors/ecg_sensor/leadoff";
+
+// Samsung AFE4510S -> mV scale (semsensorservice.jar ECGHandler @ 0x083058: 2.66142e-4 mV/LSB)
+// OPPO OWW251 (devicesHwVersion=5) HeyEcg gain = 65 counts/uV = 65,000 counts/mV
+// (verified in HeyEcg p.N() @ 0x2522a4 & online_ecg_process/offline_QRSDet_process + /1000.0f mV plot).
+constexpr double kSamsungEcgMvPerLsb = 0.000266142;
+constexpr double kOppoEcgCountsPerMv = 65000.0;
+
+constexpr const char* kDccEventsSocketName = "gw_oww251_dcc_events";
+constexpr uint8_t kDccEventMagic[4] = {'G', 'W', 'E', 'V'};
+constexpr uint8_t kDccEventTypeEcgLead = 2u;
 
 static inline bool isVirtualOppoPpgHandle(int32_t handle) {
     return handle == kVirtualOppoPpgG0Handle ||
@@ -704,40 +723,30 @@ static inline void writeRawU32AsFloat(float* dst, uint32_t val) {
     std::memcpy(dst, &val, sizeof(uint32_t));
 }
 
-static bool parseEcgLeadOffSysfsLine(const char* text, int* outElectrodeCode) {
-    if (!text) return false;
-    int vals[5] = {0, 0, 0, 0, 0};
-    int n = std::sscanf(text, "%d %d %d %d %d", &vals[0], &vals[1], &vals[2], &vals[3], &vals[4]);
-    if (n < 2) {
-        // Also handle "ecg leadoff: %d %d ..." prefix if emitted by kernel driver.
-        const char* colon = std::strchr(text, ':');
-        if (colon) {
-            n = std::sscanf(colon + 1, "%d %d %d %d %d", &vals[0], &vals[1], &vals[2], &vals[3], &vals[4]);
-        }
-    }
-    if (n < 2) return false;
-    if (outElectrodeCode) *outElectrodeCode = vals[1];
-    return true;
+static inline int32_t readLeInt32(const uint8_t* p) {
+    uint32_t u = static_cast<uint32_t>(p[0]) |
+                 (static_cast<uint32_t>(p[1]) << 8) |
+                 (static_cast<uint32_t>(p[2]) << 16) |
+                 (static_cast<uint32_t>(p[3]) << 24);
+    return static_cast<int32_t>(u);
 }
 
-static bool readSamsungEcgLeadOn(bool* outReadOk = nullptr, int* outCode = nullptr, std::string* outRaw = nullptr) {
-    if (outReadOk) *outReadOk = false;
-    if (outCode) *outCode = 0;
-    FILE* fp = std::fopen(kEcgLeadOffSysfsPath, "r");
-    if (!fp) return true;  // Fail-open when sysfs node is absent; waveform check still applies.
-    char buf[128] = {0};
-    size_t nr = std::fread(buf, 1, sizeof(buf) - 1, fp);
-    std::fclose(fp);
-    if (nr == 0) return true;
-    while (nr > 0 && (buf[nr - 1] == '\n' || buf[nr - 1] == '\r' || buf[nr - 1] == ' ')) {
-        buf[--nr] = '\0';
-    }
-    if (outRaw) *outRaw = buf;
-    int code = 0;
-    if (!parseEcgLeadOffSysfsLine(buf, &code)) return true;
-    if (outReadOk) *outReadOk = true;
-    if (outCode) *outCode = code;
-    return (code != 5);  // EcgDiagnosis::checkElectrode(): 5 = electrode fail / lead-off
+static void notifyDccEcgLeadState(bool leadOn) {
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return;
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    addr.sun_path[0] = '\0';
+    const size_t nameLen = std::strlen(kDccEventsSocketName);
+    std::memcpy(addr.sun_path + 1, kDccEventsSocketName, nameLen);
+    const socklen_t addrLen = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + nameLen);
+    const uint8_t pkt[6] = {
+        kDccEventMagic[0], kDccEventMagic[1], kDccEventMagic[2], kDccEventMagic[3],
+        kDccEventTypeEcgLead, static_cast<uint8_t>(leadOn ? 1u : 0u),
+    };
+    (void)sendto(fd, pkt, sizeof(pkt), MSG_DONTWAIT,
+                 reinterpret_cast<const sockaddr*>(&addr), addrLen);
+    close(fd);
 }
 
 static V2_1::SensorInfo makeVirtualOppoEcgSensorInfo() {
@@ -783,14 +792,78 @@ static V2_1::SensorInfo makeVirtualOppoPpgSensorInfo(int32_t handle,
     return info;
 }
 
+struct SamsungEcgStreamState {
+    bool leadOnEstablished = false;
+    bool carryValid = false;
+    float carrySample = 0.0f;
+    int64_t carryTsNs = 0;
+    uint32_t frameSeq = 0;
+    int lastNotifiedLeadOn = -1;
+
+    void reset() {
+        leadOnEstablished = false;
+        carryValid = false;
+        carrySample = 0.0f;
+        carryTsNs = 0;
+        lastNotifiedLeadOn = -1;
+    }
+};
+
+struct ParsedSamsungEcgPacket {
+    bool leadOn = false;
+    uint8_t rawLeadOffByte = 0xFFu;
+    uint8_t countFlag = 0u;
+    uint8_t accuracy = 0u;
+    int32_t adcOffset = 0;
+    size_t sample250Count = 0u;
+    float oppoSamples250[5] = {};
+};
+
+static ParsedSamsungEcgPacket decodeSamsungEcgPacketV1(const uint8_t pkt[128]) {
+    ParsedSamsungEcgPacket res{};
+    if (!pkt) return res;
+    res.rawLeadOffByte = pkt[58];
+    res.leadOn = (res.rawLeadOffByte == 0u);
+    res.countFlag = pkt[61];
+    res.accuracy = pkt[108];
+    res.adcOffset = readLeInt32(pkt + 116);
+
+    double rawMv[10] = {};
+    const size_t rawCount = (res.countFlag != 0u) ? 10u : 5u;
+    for (size_t i = 0; i < rawCount; ++i) {
+        const int32_t rawSample = readLeInt32(pkt + 16u + i * 4u);
+        const int64_t centered = static_cast<int64_t>(rawSample) - static_cast<int64_t>(res.adcOffset);
+        rawMv[i] = static_cast<double>(centered) * kSamsungEcgMvPerLsb;
+    }
+
+    res.sample250Count = 5u;
+    for (size_t j = 0; j < 5u; ++j) {
+        const double mv250 = (res.countFlag != 0u)
+            ? (0.5 * (rawMv[2u * j] + rawMv[2u * j + 1u]))
+            : rawMv[j];
+        double scaled = std::round(mv250 * kOppoEcgCountsPerMv);
+        if (!std::isfinite(scaled)) scaled = 0.0;
+        if (scaled > 8388607.0) scaled = 8388607.0;
+        if (scaled < -8388608.0) scaled = -8388608.0;
+        res.oppoSamples250[j] = static_cast<float>(static_cast<int32_t>(scaled));
+    }
+    return res;
+}
+
 static void translateSamsungEcgPacketToOppo(const uint8_t pkt[128],
                                             int64_t tsNs,
-                                            bool leadOn,
-                                            uint32_t* frameSeq,
-                                            std::vector<V2_1::Event>* out) {
-    if (!pkt || !frameSeq || !out) return;
+                                            SamsungEcgStreamState* state,
+                                            std::vector<V2_1::Event>* out,
+                                            ParsedSamsungEcgPacket* outParsed = nullptr) {
+    if (!pkt || !state || !out) return;
+    const ParsedSamsungEcgPacket parsed = decodeSamsungEcgPacketV1(pkt);
+    if (outParsed) *outParsed = parsed;
 
-    if (!leadOn) {
+    if (!parsed.leadOn) {
+        // HeyEcg EcgMeasureManager.k() resets mIsLeadOnReady (C=false) on every state=2 lead-off event,
+        // so clear leadOnEstablished + carryValid to emit a fresh size=0 handshake when finger returns.
+        state->leadOnEstablished = false;
+        state->carryValid = false;
         V2_1::Event ev{};
         ev.timestamp = tsNs;
         ev.sensorHandle = kVirtualOppoEcgHandle;
@@ -798,51 +871,66 @@ static void translateSamsungEcgPacketToOppo(const uint8_t pkt[128],
         ev.u.data[0] = 2.0f;  // state = 2 (lead-off)
         ev.u.data[1] = 0.0f;  // leadOn = 0
         ev.u.data[2] = 0.0f;  // size = 0
-        // HeyEcg & PwvSensorReader read values[7] via ByteBuffer.getInt() (raw int32 bits, not IEEE float).
-        writeRawU32AsFloat(&ev.u.data[7], (*frameSeq)++);
+        writeRawU32AsFloat(&ev.u.data[7], state->frameSeq++);
         out->push_back(ev);
         return;
     }
 
-    // Bytes [0..2]: 24-bit CHUB tick, Byte [3]: packet flags, Bytes [4..127]: 31 x int32 LE samples.
-    // Sign-extend 24-bit TI AFE4510S ADC words if upper byte is zero/tag while preserving full signed range.
-    constexpr size_t kNumSamples = 31;
-    float samples[kNumSamples];
-    for (size_t i = 0; i < kNumSamples; ++i) {
-        const size_t off = 4u + i * 4u;
-        uint32_t raw = static_cast<uint32_t>(pkt[off]) |
-                       (static_cast<uint32_t>(pkt[off + 1]) << 8) |
-                       (static_cast<uint32_t>(pkt[off + 2]) << 16) |
-                       (static_cast<uint32_t>(pkt[off + 3]) << 24);
-        int32_t sval = static_cast<int32_t>(raw);
-        // If upper byte is 0x00 and bit 23 is set (unsigned 24-bit two's-complement ADC word), sign-extend.
-        if ((raw & 0xFF800000u) == 0x00800000u) {
-            sval = static_cast<int32_t>(raw | 0xFF000000u);
-        }
-        // Clamp to safe finite range for float->Math.round() inside HeyEcg NativeLib.ECGAlgoProcess.
-        if (sval > 8388607) sval = 8388607;
-        if (sval < -8388608) sval = -8388608;
-        samples[i] = static_cast<float>(sval);
+    // CRITICAL HeyEcg EcgMeasureManager.onSensorChanged (0x17ed8a..0x17f02a) requirement:
+    //   Before EcgMeasureManager.r (int[] mReceiveData) is allocated, any event with size > 0 crashes
+    //   with UninitializedPropertyAccessException("mReceiveData")! Allocation of new int[2] and
+    //   sendEmptyMessage(2600) ("finger detected, start 30s countdown") ONLY happen on an initial
+    //   {state=1.0f, leadOn=1.0f, size=0.0f} event whenever C == false.
+    if (!state->leadOnEstablished) {
+        V2_1::Event hs{};
+        hs.timestamp = (tsNs > 4000000LL) ? (tsNs - 4000000LL) : tsNs;
+        hs.sensorHandle = kVirtualOppoEcgHandle;
+        hs.sensorType = static_cast<V2_1::SensorType>(kOppoEcgSensorType);
+        hs.u.data[0] = 1.0f;  // state = 1 (lead-on ready)
+        hs.u.data[1] = 1.0f;  // leadOn = 1
+        hs.u.data[2] = 0.0f;  // size = 0 (allocates mReceiveData[2] & triggers msg 2600)
+        writeRawU32AsFloat(&hs.u.data[7], state->frameSeq++);
+        out->push_back(hs);
+        state->leadOnEstablished = true;
+        state->carryValid = false;
     }
 
-    // Pack into 2-sample batches matching OPPO A.319 OWW251 (y=5) HeyEcg EcgMeasureManager.r = new int[2]
-    // (sending >2 samples throws ArrayIndexOutOfBoundsException: length=2; index=2).
-    // Encode values[7] as raw int32 bits so HeyEcg & PwvSensorReader ByteBuffer.getInt() see 0,1,2...
-    // instead of float 1.0f == 0x3f800000 (>= 800,000,000 -> LeadState.FRAME_ERROR).
-    for (size_t pos = 0; pos < kNumSamples; pos += 2u) {
-        const size_t count = (kNumSamples - pos < 2u) ? (kNumSamples - pos) : 2u;
+    // Assemble 250 Hz stream (5 samples per 20 ms = 4 ms sample interval) into uniform 2-sample
+    // batches (size == 2 -> 8 ms interval = exact 250.0 Hz) using 1-sample carry across packets.
+    float streamSamples[6];
+    int64_t streamTs[6];
+    size_t total = 0u;
+    if (state->carryValid) {
+        streamSamples[total] = state->carrySample;
+        streamTs[total] = state->carryTsNs;
+        ++total;
+        state->carryValid = false;
+    }
+    for (size_t j = 0; j < parsed.sample250Count; ++j) {
+        streamSamples[total] = parsed.oppoSamples250[j];
+        streamTs[total] = tsNs + static_cast<int64_t>(j) * 4000000LL;
+        ++total;
+    }
+
+    size_t pos = 0u;
+    while (pos + 2u <= total) {
         V2_1::Event ev{};
-        ev.timestamp = tsNs + static_cast<int64_t>(pos) * 4000000LL;  // 4 ms spacing @ 250 Hz
+        ev.timestamp = streamTs[pos];
         ev.sensorHandle = kVirtualOppoEcgHandle;
         ev.sensorType = static_cast<V2_1::SensorType>(kOppoEcgSensorType);
         ev.u.data[0] = 1.0f;  // state = 1 (measuring / lead-on)
         ev.u.data[1] = 1.0f;  // leadOn = 1
-        ev.u.data[2] = static_cast<float>(count);
-        for (size_t k = 0; k < count; ++k) {
-            ev.u.data[3 + k] = samples[pos + k];
-        }
-        writeRawU32AsFloat(&ev.u.data[7], (*frameSeq)++);
+        ev.u.data[2] = 2.0f;  // uniform 2-sample batch for OWW251 (devicesHwVersion=5)
+        ev.u.data[3] = streamSamples[pos];
+        ev.u.data[4] = streamSamples[pos + 1u];
+        writeRawU32AsFloat(&ev.u.data[7], state->frameSeq++);
         out->push_back(ev);
+        pos += 2u;
+    }
+    if (pos < total) {
+        state->carryValid = true;
+        state->carrySample = streamSamples[pos];
+        state->carryTsNs = streamTs[pos];
     }
 }
 
@@ -1175,9 +1263,11 @@ public:
             } else if (sensorHandle == kVirtualOppoEcgHandle) {
                 if (mVendorEcgHandle < 0) return V1_0::Result::BAD_VALUE;
                 mVirtualEcgActive.store(enabled, std::memory_order_release);
+                mEcgHalfValid = false;
+                mEcgStreamState.reset();
                 if (!enabled) {
-                    mEcgHalfValid = false;
                     mEcgLoggedPackets = 0;
+                    notifyDccEcgLeadState(false);
                 }
                 const bool wantVendor = mVirtualEcgActive.load(std::memory_order_acquire) ||
                                         mVendorEcgDirectActive.load(std::memory_order_acquire);
@@ -1610,11 +1700,9 @@ private:
         uint8_t fullPkt[128];
         int64_t pktTs = aev.timestamp;
         uint32_t logIdx = 0;
-        uint32_t frameSeq = 0;
-        bool leadOn = true;
-        std::string leadRaw;
-        int leadCode = 0;
-        bool leadReadOk = false;
+        bool shouldNotifyLead = false;
+        bool notifyLeadVal = false;
+        ParsedSamsungEcgPacket parsed{};
         {
             std::lock_guard<std::mutex> lk(mEcgLock);
             if (!mEcgHalfValid || mEcgHalfTs != aev.timestamp) {
@@ -1627,34 +1715,30 @@ private:
             std::memcpy(fullPkt + 64, half, 64);
             mEcgHalfValid = false;
             ready = true;
-            if (mLastLeadReadNs == 0 || (pktTs - mLastLeadReadNs) >= 150000000LL || pktTs < mLastLeadReadNs) {
-                mCachedLeadOn = readSamsungEcgLeadOn(&leadReadOk, &leadCode, &leadRaw);
-                mLastLeadReadNs = pktTs;
-            }
-            leadOn = mCachedLeadOn;
             logIdx = mEcgLoggedPackets;
-            if (mEcgLoggedPackets < 4u) {
+            if (mEcgLoggedPackets < 6u) {
                 ++mEcgLoggedPackets;
             }
-            frameSeq = mEcgFrameSeq;
+            translateSamsungEcgPacketToOppo(fullPkt, pktTs, &mEcgStreamState, out, &parsed);
+            const int curLeadInt = parsed.leadOn ? 1 : 0;
+            if (curLeadInt != mEcgStreamState.lastNotifiedLeadOn) {
+                mEcgStreamState.lastNotifiedLeadOn = curLeadInt;
+                shouldNotifyLead = true;
+                notifyLeadVal = parsed.leadOn;
+            }
         }
         if (!ready) return;
 
-        if (logIdx < 4u) {
-            char hex[128];
-            size_t pos = 0;
-            for (size_t i = 0; i < 32u && pos + 3 < sizeof(hex); ++i) {
-                pos += static_cast<size_t>(std::snprintf(hex + pos, sizeof(hex) - pos, "%02X ", fullPkt[i]));
-            }
-            ALOGI("AFE4510S ECG raw pkt#%u ts=%lld leadOn=%d(ok=%d code=%d raw='%s') first32=[%s]",
-                  logIdx, static_cast<long long>(pktTs), leadOn ? 1 : 0,
-                  leadReadOk ? 1 : 0, leadCode, leadRaw.c_str(), hex);
+        if (shouldNotifyLead) {
+            ALOGI("AFE4510S ECG electrode transition -> leadOn=%d (pkt[58]=0x%02x cntFlag=%u adcOff=%d)",
+                  notifyLeadVal ? 1 : 0, parsed.rawLeadOffByte, parsed.countFlag, parsed.adcOffset);
+            notifyDccEcgLeadState(notifyLeadVal);
         }
-
-        translateSamsungEcgPacketToOppo(fullPkt, pktTs, leadOn, &frameSeq, out);
-        {
-            std::lock_guard<std::mutex> lk(mEcgLock);
-            mEcgFrameSeq = frameSeq;
+        if (logIdx < 6u) {
+            ALOGI("AFE4510S ECG v1 pkt#%u ts=%lld leadOn=%d(b58=0x%02x) cntFlag=%u acc=%u adcOff=%d s250[0]=%.0f s250[1]=%.0f",
+                  logIdx, static_cast<long long>(pktTs), parsed.leadOn ? 1 : 0,
+                  parsed.rawLeadOffByte, parsed.countFlag, parsed.accuracy, parsed.adcOffset,
+                  parsed.oppoSamples250[0], parsed.oppoSamples250[1]);
         }
     }
 
@@ -1848,10 +1932,8 @@ private:
     bool mEcgHalfValid = false;
     int64_t mEcgHalfTs = 0;
     uint8_t mEcgHalfBytes[64] = {};
-    uint32_t mEcgFrameSeq = 0;
+    SamsungEcgStreamState mEcgStreamState{};
     uint32_t mEcgLoggedPackets = 0;
-    int64_t mLastLeadReadNs = 0;
-    bool mCachedLeadOn = true;
 };
 
 static bool runSelfTest() {
@@ -2009,8 +2091,10 @@ static bool runSelfTest() {
         return false;
     }
 
-    // 8. Verify virtual OPPO ECG (0x110b4) + PPG raw (0x110a9/ab/ae), leadoff parser,
-    //    2-sample AFE4510S packet batching (EcgMeasureManager.r = new int[2]), and raw int32 frameSeq
+    // 8. Verify virtual OPPO ECG (0x110b4) + PPG raw (0x110a9/ab/ae), Samsung ECGHandler Version 1
+    //    128B packet decoding (pkt[58] lead_off, pkt[61] 500->250Hz decimation, pkt[116] adc_offset,
+    //    mV * 65000 OPPO gain), mandatory size=0 lead-on handshake for HeyEcg EcgMeasureManager.r,
+    //    uniform 2-sample batching across 1-sample carry, and raw int32 frameSeq.
     {
         const V2_1::SensorInfo ecgInfo = makeVirtualOppoEcgSensorInfo();
         const V2_1::SensorInfo ppgG0 = makeVirtualOppoPpgSensorInfo(
@@ -2028,45 +2112,61 @@ static bool runSelfTest() {
             fprintf(stderr, "[FAIL] virtual OPPO ECG/PPG SensorInfo mismatch\n");
             return false;
         }
-        int codeOk = -1, codeFail = -1;
-        if (!parseEcgLeadOffSysfsLine("0 0 1 0 0", &codeOk) || codeOk != 0 ||
-            !parseEcgLeadOffSysfsLine("ecg leadoff: 0 5 0 0 0", &codeFail) || codeFail != 5) {
-            fprintf(stderr, "[FAIL] parseEcgLeadOffSysfsLine mismatch\n");
-            return false;
-        }
         uint8_t pkt[128] = {0};
-        // Sample 0 = +1234, Sample 1 = -500 (24-bit unsigned 0x00FFFE0C sign-extended)
-        int32_t s0 = 1234;
-        uint32_t s1 = 0x00FFFE0Cu;
-        std::memcpy(pkt + 4, &s0, 4);
-        std::memcpy(pkt + 8, &s1, 4);
-        std::vector<V2_1::Event> outOn;
-        uint32_t seq = 0;
-        translateSamsungEcgPacketToOppo(pkt, 1000000000LL, true, &seq, &outOn);
-        uint32_t seq0Bits = 999u, seq15Bits = 999u;
-        if (outOn.size() == 16u) {
-            std::memcpy(&seq0Bits, &outOn[0].u.data[7], sizeof(uint32_t));
-            std::memcpy(&seq15Bits, &outOn[15].u.data[7], sizeof(uint32_t));
+        // Configure Samsung ECGHandler v1 packet: lead_off=0 (lead-on), count_flag=1 (10 samples @ 500 Hz),
+        // adc_offset=1000, pair 0=(4757, 4757) -> +1.000 mV -> +65000 OPPO counts,
+        // pair 1=(-2757, -2757) -> -1.000 mV -> -65000 OPPO counts, pairs 2..4 = 1000 -> 0 counts.
+        pkt[58] = 0u;
+        pkt[61] = 1u;
+        const int32_t adcOff = 1000;
+        std::memcpy(pkt + 116, &adcOff, 4);
+        const int32_t raw10[10] = {4757, 4757, -2757, -2757, 1000, 1000, 1000, 1000, 2879, 2879};
+        for (size_t i = 0; i < 10u; ++i) {
+            std::memcpy(pkt + 16u + i * 4u, &raw10[i], 4);
         }
-        if (outOn.size() != 16u || seq != 16u ||
-            outOn[0].sensorHandle != kVirtualOppoEcgHandle ||
-            static_cast<int32_t>(outOn[0].sensorType) != kOppoEcgSensorType ||
-            outOn[0].u.data[0] != 1.0f || outOn[0].u.data[1] != 1.0f ||
-            outOn[0].u.data[2] != 2.0f || outOn[0].u.data[3] != 1234.0f ||
-            outOn[0].u.data[4] != -500.0f || outOn[15].u.data[2] != 1.0f ||
-            seq0Bits != 0u || seq15Bits != 15u) {
-            fprintf(stderr, "[FAIL] translateSamsungEcgPacketToOppo lead-on mismatch (n=%zu s0=%.1f s1=%.1f seq0=%u seq15=%u)\n",
-                    outOn.size(), outOn.empty() ? 0.0f : outOn[0].u.data[3],
-                    outOn.empty() ? 0.0f : outOn[0].u.data[4], seq0Bits, seq15Bits);
+
+        SamsungEcgStreamState st{};
+        std::vector<V2_1::Event> outPkt1;
+        translateSamsungEcgPacketToOppo(pkt, 1000000000LL, &st, &outPkt1);
+        // Packet 1 (rising lead-on): 1 handshake (size=0) + 2 sample batches (size=2) = 3 events, 1 sample carried
+        uint32_t seq0 = 999u, seq2 = 999u;
+        if (outPkt1.size() == 3u) {
+            std::memcpy(&seq0, &outPkt1[0].u.data[7], sizeof(uint32_t));
+            std::memcpy(&seq2, &outPkt1[2].u.data[7], sizeof(uint32_t));
+        }
+        if (outPkt1.size() != 3u || !st.leadOnEstablished || !st.carryValid ||
+            outPkt1[0].u.data[0] != 1.0f || outPkt1[0].u.data[1] != 1.0f || outPkt1[0].u.data[2] != 0.0f ||
+            outPkt1[1].u.data[2] != 2.0f ||
+            std::fabs(outPkt1[1].u.data[3] - 65000.0f) > 30.0f ||
+            std::fabs(outPkt1[1].u.data[4] - (-65000.0f)) > 30.0f ||
+            outPkt1[2].u.data[2] != 2.0f || outPkt1[2].u.data[3] != 0.0f || outPkt1[2].u.data[4] != 0.0f ||
+            seq0 != 0u || seq2 != 2u) {
+            fprintf(stderr, "[FAIL] translateSamsungEcgPacketToOppo pkt1 handshake/scaling mismatch (n=%zu)\n",
+                    outPkt1.size());
             return false;
         }
+
+        // Packet 2 (steady lead-on): carried sample + 5 new = 6 samples -> 3 uniform size=2 events, carry=false
+        std::vector<V2_1::Event> outPkt2;
+        translateSamsungEcgPacketToOppo(pkt, 1020000000LL, &st, &outPkt2);
+        if (outPkt2.size() != 3u || st.carryValid ||
+            outPkt2[0].u.data[2] != 2.0f || outPkt2[1].u.data[2] != 2.0f || outPkt2[2].u.data[2] != 2.0f ||
+            std::fabs(outPkt2[0].u.data[3] - 32505.0f) > 30.0f) {
+            fprintf(stderr, "[FAIL] translateSamsungEcgPacketToOppo pkt2 carry/250Hz mismatch (n=%zu)\n",
+                    outPkt2.size());
+            return false;
+        }
+
+        // Lead-off (pkt[58] = 16 = 0x10 open electrode) -> state=2, leadOn=0, size=0, resets leadOnEstablished
+        pkt[58] = 16u;
         std::vector<V2_1::Event> outOff;
-        translateSamsungEcgPacketToOppo(pkt, 2000000000LL, false, &seq, &outOff);
-        uint32_t offSeqBits = 0u;
-        if (!outOff.empty()) std::memcpy(&offSeqBits, &outOff[0].u.data[7], sizeof(uint32_t));
-        if (outOff.size() != 1u || outOff[0].u.data[0] != 2.0f || outOff[0].u.data[1] != 0.0f ||
-            offSeqBits != 16u) {
-            fprintf(stderr, "[FAIL] translateSamsungEcgPacketToOppo lead-off mismatch\n");
+        translateSamsungEcgPacketToOppo(pkt, 1040000000LL, &st, &outOff);
+        uint32_t offSeq = 0u;
+        if (!outOff.empty()) std::memcpy(&offSeq, &outOff[0].u.data[7], sizeof(uint32_t));
+        if (outOff.size() != 1u || st.leadOnEstablished || st.carryValid ||
+            outOff[0].u.data[0] != 2.0f || outOff[0].u.data[1] != 0.0f || outOff[0].u.data[2] != 0.0f ||
+            offSeq != 6u) {
+            fprintf(stderr, "[FAIL] translateSamsungEcgPacketToOppo lead-off reset mismatch\n");
             return false;
         }
     }
@@ -2074,7 +2174,7 @@ static bool runSelfTest() {
     sp<Sensors21Bridge> svc = new Sensors21Bridge();
     sp<Sensors21Bridge> svc2 = new Sensors21Bridge();
     svc2.clear();
-    printf("[PASS] oww251 sensors@2.1 -> AIDL ISensors V3 bridge instantiated (%p) + sizeof(Event)=96B + memfd FMQ + class/status(-12) + SSENSOR remap + virtual ECG(2-sample/raw-seq) & PPG(0x110a9/ab/ae) OK\n",
+    printf("[PASS] oww251 sensors@2.1 -> AIDL ISensors V3 bridge instantiated (%p) + sizeof(Event)=96B + memfd FMQ + class/status(-12) + SSENSOR remap + Samsung ECG v1(size=0 handshake/250Hz/65k-gain) & PPG(0x110a9/ab/ae) OK\n",
            svc.get());
     return true;
 }

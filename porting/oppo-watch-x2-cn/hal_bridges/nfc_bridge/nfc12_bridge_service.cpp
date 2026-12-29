@@ -341,33 +341,47 @@ private:
             mCbCtx->cb10 = cb10;
             mCbCtx->cb11 = cb11;
         }
-        AIBinder* binder = getAidlNfc();
-        if (!binder) return NfcStatus::FAILED;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            AIBinder* binder = getAidlNfc();
+            if (!binder) return NfcStatus::FAILED;
 
-        AIBinder* cb_binder = getOrCreateCallbackBinder();
-        if (!cb_binder) {
-            AIBinder_decStrong(binder);
-            return NfcStatus::FAILED;
-        }
-
-        AParcel* in = nullptr;
-        AParcel* out = nullptr;
-        NfcStatus res = NfcStatus::FAILED;
-        if (AIBinder_prepareTransaction(binder, &in) == STATUS_OK && in &&
-            AParcel_writeStrongBinder(in, cb_binder) == STATUS_OK &&
-            AIBinder_transact(binder, kTxOpen, &in, &out, 0) == STATUS_OK && out) {
-            AStatus* status = nullptr;
-            if (AParcel_readStatusHeader(out, &status) == STATUS_OK && status && AStatus_isOk(status)) {
-                res = NfcStatus::OK;
+            AIBinder* cb_binder = getOrCreateCallbackBinder();
+            if (!cb_binder) {
+                AIBinder_decStrong(binder);
+                return NfcStatus::FAILED;
             }
-            if (status) AStatus_delete(status);
-        } else if (in) {
-            AParcel_delete(in);
+
+            AParcel* in = nullptr;
+            AParcel* out = nullptr;
+            NfcStatus res = NfcStatus::FAILED;
+            if (AIBinder_prepareTransaction(binder, &in) == STATUS_OK && in &&
+                AParcel_writeStrongBinder(in, cb_binder) == STATUS_OK &&
+                AIBinder_transact(binder, kTxOpen, &in, &out, 0) == STATUS_OK && out) {
+                AStatus* status = nullptr;
+                if (AParcel_readStatusHeader(out, &status) == STATUS_OK && status && AStatus_isOk(status)) {
+                    res = NfcStatus::OK;
+                }
+                if (status) AStatus_delete(status);
+            } else if (in) {
+                AParcel_delete(in);
+            }
+            if (out) AParcel_delete(out);
+            AIBinder_decStrong(cb_binder);
+            AIBinder_decStrong(binder);
+            if (res == NfcStatus::OK) {
+                return NfcStatus::OK;
+            }
+            /* oneshot vendor.nfc_hal_service may have exited after prior close(); drop & restart. */
+            {
+                std::lock_guard<std::mutex> lock(mLock);
+                if (mAidlBinder) {
+                    AIBinder_decStrong(mAidlBinder);
+                    mAidlBinder = nullptr;
+                }
+            }
+            usleep(150000);
         }
-        if (out) AParcel_delete(out);
-        AIBinder_decStrong(cb_binder);
-        AIBinder_decStrong(binder);
-        return res;
+        return NfcStatus::FAILED;
     }
 
     NfcStatus closeCommon(int32_t close_type) {
@@ -454,14 +468,12 @@ private:
     }
 
     static void ensureNfcPvddReady() {
-        static bool pvddInitDone = false;
-        if (pvddInitDone) return;
-        pvddInitDone = true;
         FILE* fp = std::fopen("/sys/class/nfc_sec/pvdd", "w");
-        if (!fp) return;
-        // Mirror SM-L705F /vendor/etc/init/init.nfc.samsung.rc PVDD enable stage ("3").
-        (void)std::fputs("3", fp);
-        std::fclose(fp);
+        if (fp) {
+            // Mirror SM-L705F /vendor/etc/init/init.nfc.samsung.rc PVDD enable stage ("3").
+            (void)std::fputs("3", fp);
+            std::fclose(fp);
+        }
     }
 
     AIBinder* getAidlNfc() {

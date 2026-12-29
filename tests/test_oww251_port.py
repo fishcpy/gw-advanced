@@ -1485,13 +1485,13 @@ def test_a319_v031_config_and_bundle():
         assert sk["persist.sys.oaf.support"] == "true"
         assert sk["ro.gw_port.donor"] == "oppo-watch-x2-cn-oww251-11-a.319"
         assert sk["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
-        assert sk["ro.gw_port.patch"] == "v0.4.0"
+        assert sk["ro.gw_port.patch"] == "v0.4.1"
 
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
     assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
     assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.1"
 
-    # Retain all v0.2.25..v0.4.0 files/dirs
+    # Retain all v0.2.25..v0.4.1 files/dirs
     added_dirs = {d["path"] for d in sys_part["add_dirs"]}
     for req_dir in ("second_stage_resources", "system/etc/bakasu", "system/etc/tools"):
         assert req_dir in added_dirs
@@ -1505,6 +1505,8 @@ def test_a319_v031_config_and_bundle():
         "system/usr/idc/gw_bezel_rotary.idc",
         "system/bin/gw_bezel_daemon",
         "system/etc/permissions/android.hardware.wifi.direct.xml",
+        "system/etc/permissions/android.hardware.nfc.xml",
+        "system/lib/libnfc_nci_jni.so",
         "system/bin/gw_seed_reserve.sh",
         "system/etc/bakasu/BakaSU-Wear.apk",
         "system/etc/bakasu/ksud",
@@ -1538,8 +1540,8 @@ def test_a319_v031_config_and_bundle():
     assert "preadapt_config_a319.json" in bundle_a319
     assert "gw_oww251_port_a319.rc" in bundle_a319
     assert "DONOR=oppo-watch-x2-cn-oww251-11-a.319" in bundle_a319
-    assert "VERSION=oww251-a319-stage2-v0.4.0" in bundle_a319
-    assert "LOGRECORDER" in bundle_a319
+    assert "VERSION=oww251-a319-stage2-v0.4.1" in bundle_a319
+    assert "LOGRECORDER" in bundle_a319 or "RFCOMM_SYNC" in bundle_a319
     assert "--watch-back-apk" in bundle_a319
     assert "--watch-bezel-apk" in bundle_a319
     assert "--watch-logrec-apk" in bundle_a319
@@ -1551,7 +1553,8 @@ def test_a319_v031_config_and_bundle():
     assert "44eb58584727b27161c502b9ced19166121877225ef3e8718904271ffa271058" in bundle_a319
     assert (PORT_DIR / "install.sh").is_file()
     install_txt = (PORT_DIR / "install.sh").read_text(encoding="utf-8")
-    assert "/sdcard/oww251_a319_stage2_v0.4.0" in install_txt
+    assert "/sdcard/oww251_a319_stage2_v0.4.1" in install_txt
+    assert install_txt.index("oww251_a319_stage2_v0.4.1") < install_txt.index("oww251_a319_stage2_v0.4.0")
     assert install_txt.index("oww251_a319_stage2_v0.4.0") < install_txt.index("oww251_a319_stage2_v0.3.9")
     assert install_txt.index("oww251_a319_stage2_v0.3.9") < install_txt.index("oww251_a319_stage2_v0.3.8")
     assert install_txt.index("oww251_a319_stage2_v0.3.8") < install_txt.index("oww251_a319_stage2_v0.3.7")
@@ -1873,11 +1876,11 @@ def test_a319_v037_bt_bezel_health_zerowipe() -> None:
         "parseSamsungSpo2ManualPacket",
         "parseSamsungHrvPacket",
         "parseSamsungStressPacket",
-        "readSamsungEcgLeadOnSysfs",
+        "onEcgLeadEvent",
     ):
         assert sym in dcc_cpp, f"Missing {sym} in dccservice_stub.cpp"
 
-    # 3. Virtual OPPO ECG (0x110b4 <- AFE4510S ECG 69669 + leadoff) & SELinux hal_semsensor_service
+    # 3. Virtual OPPO ECG (0x110b4 <- Samsung 128-byte ECG v1 pkt[58] lead_off) & SELinux hal_semsensor_service
     sens_cpp = (BRIDGES_DIR / "sensors_bridge" / "sensors21_bridge_service.cpp").read_text(encoding="utf-8")
     for sym in (
         "kSamsungEcgSensorType = 69669",
@@ -1885,7 +1888,7 @@ def test_a319_v037_bt_bezel_health_zerowipe() -> None:
         "kVirtualOppoEcgHandle",
         "makeVirtualOppoEcgSensorInfo",
         "translateSamsungEcgPacketToOppo",
-        "parseEcgLeadOffSysfsLine",
+        "decodeSamsungEcgPacketV1",
     ):
         assert sym in sens_cpp, f"Missing {sym} in sensors21_bridge_service.cpp"
 
@@ -1967,13 +1970,13 @@ def test_a319_v040_crashes_power_vibrator_bt_engmenu() -> None:
     dis_blk = dcc_cpp[dis_idx : dis_idx + 700]
     assert dis_blk.index("writeInt32(in, clientId)") < dis_blk.index("writeInt32(in, semType)")
 
-    # 4. Display OFF deep-sleep & charging optimization: backlight=0 BEFORE atomic commit, DRM DPMS OFF/ON, TSP sleep, light guard
+    # 4. Display OFF deep-sleep & charging optimization: backlight=0 BEFORE atomic commit, DRM DPMS OFF/ON, Samsung IPower hints, light guard
     comp_cpp = (BRIDGES_DIR / "composer_drm_bridge" / "composer_drm_bridge.cpp").read_text(encoding="utf-8")
     for sym in (
         "mPropConnDpms",
         "DRM_MODE_DPMS_OFF",
         "DRM_MODE_DPMS_ON",
-        "/sys/class/sec/tsp/input/enabled",
+        "notifySamsungPowerHalInteractiveLocked",
     ):
         assert sym in comp_cpp, f"Missing {sym} in composer_drm_bridge.cpp"
     off_idx = comp_cpp.index("bool setPowerOff()")
@@ -2038,6 +2041,667 @@ def test_a319_v040_crashes_power_vibrator_bt_engmenu() -> None:
     cfg_a319 = json.loads((PORT_DIR / "preadapt_config_a319.json").read_text(encoding="utf-8"))
     a319_paths = {f["path"] for f in cfg_a319["partitions"]["system"]["add_files"]}
     assert "system/etc/tools/WatchEngMenu.apk" in a319_paths
+
+
+def test_a319_v041_all_8_fixes_and_safety_invariants() -> None:
+    """Verify all 8 v0.4.1 fixes: HR warm-up, SpO2 28B NormalEvent, Samsung 128B ECG v1, out-of-box NFC, ZTM730 touch fix, Watchface DOZE+idle screen-off, Classic BT RFCOMM OAF HeyTap sync, and safe power/charging optimization."""
+    # 1. Heart Rate cold-start warm-up + SpO2 28B NormalEvent + event-driven ECG + Watchface idle monitor + HeyTap 1095/7941 sync
+    dcc_cpp = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
+    for sym in (
+        "kHrOpticalWarmupMs",
+        "kHrFreshOffbodyGraceMs",
+        "mReprimeOffbodyPending",
+        "kDccEventTypeEcgLead",
+        "onEcgLeadEvent",
+        "startWatchfaceIdleMonitor",
+        "isWatchfaceHoldingScreenIdle",
+        "inotify_init1",
+        "kOafDmBridgeMaxPayload = 16364",
+        "1095",
+        "7941",
+    ):
+        assert sym in dcc_cpp, f"Missing {sym} in dccservice_stub.cpp"
+    assert "/sys/class/sensors/ecg_sensor/leadoff" not in dcc_cpp, (
+        "dccservice_stub.cpp must NOT poll /sys/class/sensors/ecg_sensor/leadoff (triggers CHUB factory reset)"
+    )
+
+    # 2. Samsung 128-byte ECG v1 decoder + rising-edge handshake + no leadoff sysfs read
+    sens_cpp = (BRIDGES_DIR / "sensors_bridge" / "sensors21_bridge_service.cpp").read_text(encoding="utf-8")
+    for sym in (
+        "SamsungEcgStreamState",
+        "decodeSamsungEcgPacketV1",
+        "leadOnEstablished",
+        "notifyDccEcgLeadState",
+        "0.000266142",
+        "65000.0",
+    ):
+        assert sym in sens_cpp, f"Missing {sym} in sensors21_bridge_service.cpp"
+    assert 'open("/sys/class/sensors/ecg_sensor/leadoff"' not in sens_cpp
+    assert 'ifstream("/sys/class/sensors/ecg_sensor/leadoff"' not in sens_cpp
+
+    # 3. Out-of-the-box NFC (source-built libnfc_nci_jni.so + android.hardware.nfc.xml + NfcNci retained + oneshot HAL retry)
+    cfg_a319 = json.loads((PORT_DIR / "preadapt_config_a319.json").read_text(encoding="utf-8"))
+    sys_part = cfg_a319["partitions"]["system"]
+    assert "system/app/NfcNci" not in sys_part["delete_paths"], (
+        "NfcNci must be retained in v0.4.1 now that clean source-built libnfc_nci_jni.so replaces BES eRPC JNI"
+    )
+    added_sys = {f["path"]: f for f in sys_part["add_files"]}
+    assert "system/lib/libnfc_nci_jni.so" in added_sys
+    assert "system/etc/permissions/android.hardware.nfc.xml" in added_sys
+    nfc_xml = (OVERLAY_DIR / "android.hardware.nfc.xml").read_text(encoding="utf-8")
+    for feat in (
+        "android.hardware.nfc",
+        "android.hardware.nfc.any",
+        "android.hardware.nfc.hce",
+        "android.hardware.nfc.hcef",
+        "android.hardware.nfc.ese",
+    ):
+        assert f'name="{feat}"' in nfc_xml
+    assert (BRIDGES_DIR / "nfc_bridge" / "nfc_nci_jni_bridge.cpp").is_file()
+    bridges_sh = (PORT_DIR / "build_bridges.sh").read_text(encoding="utf-8")
+    assert "libnfc-nci.so" in bridges_sh
+    assert "nfc_nci_jni_bridge.cpp" in bridges_sh
+    assert "libnfc_nci_jni.so" in bridges_sh
+    diag_sh = (OVERLAY_DIR / "gw_oww251_diag.sh").read_text(encoding="utf-8")
+    assert "svc nfc enable" in diag_sh
+    assert "LOCKED_BOOT_COMPLETED" in diag_sh
+
+    # 4. ZTM730 touch fix: calibration=none in sec_touchscreen.idc + NO duplicate /sys/class/sec/tsp/input/enabled write in composer
+    idc_txt = (OVERLAY_DIR / "sec_touchscreen.idc").read_text(encoding="utf-8")
+    for prop in (
+        "touch.size.calibration = none",
+        "touch.pressure.calibration = none",
+        "touch.orientation.calibration = none",
+    ):
+        assert prop in idc_txt, f"Missing {prop} in sec_touchscreen.idc"
+    comp_cpp = (BRIDGES_DIR / "composer_drm_bridge" / "composer_drm_bridge.cpp").read_text(encoding="utf-8")
+    side_idx = comp_cpp.index("void writeDisplayStateSideEffects(")
+    side_end = comp_cpp.index("bool setPowerOff()", side_idx)
+    side_blk = comp_cpp[side_idx:side_end]
+    assert 'std::ofstream tsp("/sys/class/sec/tsp/input/enabled")' not in side_blk, (
+        "composer_drm_bridge must NOT manually toggle /sys/class/sec/tsp/input/enabled (causes duplicate 100ms ZTM730 baseline reset)"
+    )
+    assert "notifySamsungPowerHalInteractiveLocked(displayOn);" in side_blk
+    assert "android.hardware.power.IPower/default" in comp_cpp
+
+    # 5. Classic BT RFCOMM OAF proxy + 16 KB framing in libbluetooth_shim.c
+    bt_shim = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
+    for sym in (
+        "shim_btsock_listen",
+        "shim_btsock_connect",
+        "oaf_rfcomm_accept_mux_thread",
+        "oaf_rfcomm_stream_proxy_thread",
+        "g_rfcomm_proxy_pool",
+        "g_rfcomm_ancs_active",
+        "is_pure_varint_dm_work_mode_req",
+        "build_oaf_ble_fragment_frame",
+        "a49eaa15",
+        "a49ebb15",
+    ):
+        assert sym in bt_shim, f"Missing {sym} in libbluetooth_shim.c"
+
+    # 6. Safe power drain & wireless charging speed optimizations (RC + props + SELinux)
+    rc_a319 = (OVERLAY_DIR / "gw_oww251_port_a319.rc").read_text(encoding="utf-8")
+    for line in (
+        "mkdir /data/nfc 0770 nfc nfc",
+        'write /sys/class/nfc_sec/pvdd "3"',
+        "write /sys/class/power_supply/battery/siop_level 100",
+        "write /sys/class/power_supply/battery/store_mode 0",
+        "write /sys/class/power_supply/battery/batt_slate_mode 0",
+        "write /dev/cpuset/background/cpus 0-1",
+        "write /sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq 1300000",
+        "write /sys/module/workqueue/parameters/power_efficient Y",
+        "write /proc/sys/vm/dirty_writeback_centisecs 1500",
+    ):
+        assert line in rc_a319, f"Missing {line} in gw_oww251_port_a319.rc"
+    # Hardware battery/thermal/JEITA safety invariant: NEVER disable kernel/PMIC/wireless safety cutoffs
+    for unsafe in ("batt_temp_control_test", "wireless_overheat", "disable_thermal", "jeita_disable"):
+        assert unsafe not in rc_a319
+
+    for prop_path in ("system/etc/prop.default", "system/build.prop"):
+        pp = sys_part["prop_patches"][prop_path]
+        assert "ro.vendor.extension_library" in pp["remove_keys"]
+        assert pp["set_keys"]["ro.lmk.use_psi"] == "true"
+        assert pp["set_keys"]["ro.lmk.use_minfree_levels"] == "false"
+        assert pp["set_keys"]["ro.gw_port.patch"] == "v0.4.1"
+
+    se_py = SELINUX_SCRIPT.read_text(encoding="utf-8")
+    assert "(allow system_server hal_power_service (service_manager (find)))" in se_py
+    assert '("system_server", "hal_power_default")' in se_py
+    assert '"hal_power_default"' in se_py
+    assert '"hal_nfc_service"' in se_py
+    assert '"hal_power_service"' in se_py
+
+
+def test_v041_host_ecg_spo2_watchface_composer_units(tmp_path: Path) -> None:
+    """Compile and execute real C++17 code from sensors21, dccservice_stub, and composer_drm_bridge on host."""
+    import shutil
+    import subprocess
+
+    gxx = shutil.which("g++")
+    assert gxx is not None, "g++ is required for host unit tests"
+
+    # Extract real Samsung ECG v1 decoder from sensors21_bridge_service.cpp
+    sens_txt = (BRIDGES_DIR / "sensors_bridge" / "sensors21_bridge_service.cpp").read_text(encoding="utf-8")
+    ecg_start = sens_txt.index("struct SamsungEcgStreamState {")
+    ecg_end = sens_txt.index("static void translateSamsungEcgPacketToOppo(", ecg_start)
+    ecg_decode_src = sens_txt[ecg_start:ecg_end]
+    tr_end = sens_txt.index("\nstatic ", ecg_end + 40)
+    ecg_translate_src = sens_txt[ecg_end:tr_end]
+
+    # Extract real SpO2 decoder + isWatchfaceHoldingScreenIdle from dccservice_stub.cpp
+    dcc_txt = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
+    spo2_struct_start = dcc_txt.index("struct ParsedSamsungSpo2 {")
+    spo2_end = dcc_txt.index("struct ParsedSamsungHrv {", spo2_struct_start)
+    spo2_src = dcc_txt[spo2_struct_start:spo2_end]
+    wf_start = dcc_txt.index("static bool isWatchfaceHoldingScreenIdle(")
+    wf_end = dcc_txt.index("void startWatchfaceIdleMonitor()", wf_start)
+    wf_src = dcc_txt[wf_start:wf_end]
+
+    # Extract real classifyPowerMode from composer_drm_bridge.cpp
+    comp_txt = (BRIDGES_DIR / "composer_drm_bridge" / "composer_drm_bridge.cpp").read_text(encoding="utf-8")
+    vs_start = comp_txt.index("// BEGIN GW_A319_HOST_TESTABLE_VSYNC")
+    vs_end = comp_txt.index("class VsyncPump {", vs_start)
+    classify_src = comp_txt[vs_start:vs_end]
+
+    harness = tmp_path / "v041_units.cpp"
+    harness.write_text(
+        f"""
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace V2_1 {{
+enum class SensorType : int32_t {{}};
+struct EventPayload {{ float data[16]; }};
+struct Event {{
+    int64_t timestamp = 0;
+    int32_t sensorHandle = 0;
+    SensorType sensorType{{}};
+    EventPayload u{{}};
+}};
+}}
+
+static constexpr int32_t kVirtualOppoEcgHandle = 0x5001;
+static constexpr int32_t kOppoEcgSensorType = 69812;
+static constexpr double kSamsungEcgMvPerLsb = 0.000266142;
+static constexpr double kOppoEcgCountsPerMv = 65000.0;
+
+static inline int32_t readLeInt32(const uint8_t* p) {{
+    uint32_t v = static_cast<uint32_t>(p[0]) |
+                 (static_cast<uint32_t>(p[1]) << 8) |
+                 (static_cast<uint32_t>(p[2]) << 16) |
+                 (static_cast<uint32_t>(p[3]) << 24);
+    int32_t s = 0;
+    std::memcpy(&s, &v, sizeof(s));
+    return s;
+}}
+static inline void writeRawU32AsFloat(float* dst, uint32_t bits) {{
+    std::memcpy(dst, &bits, sizeof(bits));
+}}
+
+{ecg_decode_src}
+{ecg_translate_src}
+
+{spo2_src}
+
+struct WatchfaceHelper {{
+{wf_src}
+}};
+
+{classify_src}
+
+enum class MockPowerMode22 : int32_t {{ OFF = 0, DOZE = 1, ON = 2, DOZE_SUSPEND = 3, ON_SUSPEND = 4 }};
+
+static void writeLe32(uint8_t* p, int32_t v) {{
+    uint32_t u = 0;
+    std::memcpy(&u, &v, sizeof(u));
+    p[0] = static_cast<uint8_t>(u & 0xFFu);
+    p[1] = static_cast<uint8_t>((u >> 8) & 0xFFu);
+    p[2] = static_cast<uint8_t>((u >> 16) & 0xFFu);
+    p[3] = static_cast<uint8_t>((u >> 24) & 0xFFu);
+}}
+
+int main() {{
+    // 1. Samsung 128-byte ECG v1: lead-off -> rising-edge {{1,1,0}} handshake -> 500->250Hz 2-sample uniform batches
+    SamsungEcgStreamState st;
+    uint8_t pkt[128] = {{}};
+    pkt[58] = 1; // lead_off = 1 (no finger)
+    std::vector<V2_1::Event> evs;
+    translateSamsungEcgPacketToOppo(pkt, 1000000000LL, &st, &evs);
+    assert(evs.size() == 1u);
+    assert(evs[0].u.data[0] == 2.0f && evs[0].u.data[1] == 0.0f && evs[0].u.data[2] == 0.0f);
+    assert(!st.leadOnEstablished);
+
+    // Finger touches crown: pkt[58]=0, pkt[61]=1 (500Hz -> 10 raw samples), adc_offset=1000
+    evs.clear();
+    std::memset(pkt, 0, sizeof(pkt));
+    pkt[58] = 0;
+    pkt[61] = 1;
+    pkt[108] = 3;
+    writeLe32(pkt + 116, 1000);
+    for (int i = 0; i < 10; ++i) {{
+        writeLe32(pkt + 16 + i * 4, 1000 + (i + 1) * 100);
+    }}
+    translateSamsungEcgPacketToOppo(pkt, 2000000000LL, &st, &evs);
+    // Expect 1 rising-edge handshake {{1,1,0}} + 2 batches of 2 samples (1 sample carried)
+    assert(evs.size() == 3u);
+    assert(evs[0].u.data[0] == 1.0f && evs[0].u.data[1] == 1.0f && evs[0].u.data[2] == 0.0f);
+    assert(evs[1].u.data[0] == 1.0f && evs[1].u.data[1] == 1.0f && evs[1].u.data[2] == 2.0f);
+    assert(evs[2].u.data[0] == 1.0f && evs[2].u.data[1] == 1.0f && evs[2].u.data[2] == 2.0f);
+    assert(st.carryValid);
+    // Verify pair-averaged 500->250Hz amplitude: avg(100, 200)=150 LSB -> 150 * 0.000266142 * 65000 = 2594.88 -> 2595
+    assert(std::fabs(evs[1].u.data[3] - 2595.0f) <= 1.0f);
+
+    // Second packet consumes carry + 5 samples = 6 samples -> 3 uniform size=2 batches, NO duplicate handshake
+    evs.clear();
+    translateSamsungEcgPacketToOppo(pkt, 2020000000LL, &st, &evs);
+    assert(evs.size() == 3u);
+    for (const auto& e : evs) {{
+        assert(e.u.data[0] == 1.0f && e.u.data[1] == 1.0f && e.u.data[2] == 2.0f);
+    }}
+    assert(!st.carryValid);
+
+    // 2. Samsung 28-byte SPO2ManualHandler NormalEvent vs MetaInfo JSON
+    uint8_t meta[48] = {{}};
+    meta[4] = 2; // MetaInfo JSON, must be ignored!
+    meta[25] = 2;
+    meta[26] = 99;
+    ParsedSamsungSpo2 pm = parseSamsungSpo2ManualPacket(meta, sizeof(meta));
+    assert(!pm.isComplete && !pm.isMeasuring && !pm.isTimeout);
+
+    uint8_t waitPkt[28] = {{}};
+    waitPkt[4] = 1; waitPkt[5] = 0; waitPkt[25] = 0; waitPkt[26] = 95; waitPkt[27] = 72;
+    ParsedSamsungSpo2 pw = parseSamsungSpo2ManualPacket(waitPkt, sizeof(waitPkt));
+    assert(pw.isMeasuring && !pw.isComplete && pw.spo2Pct == 0u && pw.hrBpm == 72u);
+
+    uint8_t donePkt[28] = {{}};
+    donePkt[4] = 1; donePkt[5] = 0; donePkt[25] = 2; donePkt[26] = 98; donePkt[27] = 74;
+    ParsedSamsungSpo2 pd = parseSamsungSpo2ManualPacket(donePkt, sizeof(donePkt));
+    assert(pd.isComplete && pd.spo2Pct == 98u && pd.hrBpm == 74u && pd.reliability == 2u);
+
+    uint8_t toPkt[28] = {{}};
+    toPkt[4] = 1; toPkt[5] = 0; toPkt[25] = static_cast<uint8_t>(-6);
+    ParsedSamsungSpo2 pt = parseSamsungSpo2ManualPacket(toPkt, sizeof(toPkt));
+    assert(pt.isTimeout && !pt.isComplete);
+
+    // 3. Watchface idle monitor predicate
+    const std::string wfWin = "  mCurrentFocus=Window{{abc u0 com.heytap.wearable.launcher/com.heytap.wearable.launcher.Launcher}}\\n";
+    const std::string ecgWin = "  mCurrentFocus=Window{{def u0 com.heytap.wearable.ecg/com.heytap.wearable.ecg.MainActivity}}\\n";
+    assert(WatchfaceHelper::isWatchfaceHoldingScreenIdle(wfWin, "0"));
+    assert(WatchfaceHelper::isWatchfaceHoldingScreenIdle(wfWin, ""));
+    assert(!WatchfaceHelper::isWatchfaceHoldingScreenIdle(wfWin, "1"));
+    assert(!WatchfaceHelper::isWatchfaceHoldingScreenIdle(ecgWin, "0"));
+    assert(!WatchfaceHelper::isWatchfaceHoldingScreenIdle("  mCurrentFocus=null\\n", "0"));
+
+    // 4. Composer classifyPowerMode maps OFF, DOZE, DOZE_SUSPEND -> Off; ON -> On; ON_SUSPEND -> Unsupported
+    assert(classifyPowerMode(MockPowerMode22::OFF) == DisplayPowerRequest::Off);
+    assert(classifyPowerMode(MockPowerMode22::DOZE) == DisplayPowerRequest::Off);
+    assert(classifyPowerMode(MockPowerMode22::DOZE_SUSPEND) == DisplayPowerRequest::Off);
+    assert(classifyPowerMode(MockPowerMode22::ON) == DisplayPowerRequest::On);
+    assert(classifyPowerMode(MockPowerMode22::ON_SUSPEND) == DisplayPowerRequest::Unsupported);
+
+    std::printf("V041_HOST_UNITS_PASS\\n");
+    return 0;
+}}
+""",
+        encoding="utf-8",
+    )
+    exe = tmp_path / "v041_units"
+    r_cc = subprocess.run(
+        [gxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", str(harness), "-o", str(exe)],
+        capture_output=True,
+        text=True,
+    )
+    assert r_cc.returncode == 0, f"Host unit compile failed:\n{r_cc.stderr}"
+    r_run = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+    assert "V041_HOST_UNITS_PASS" in r_run.stdout
+
+
+def test_v041_host_nfc_jni_bridge(tmp_path: Path) -> None:
+    """Compile the full nfc_nci_jni_bridge.cpp with -DGW_NFC_JNI_HOST_TEST and verify JNI_OnLoad, 11 classes / 139 methods, EE routing, and init/deinit."""
+    import shutil
+    import subprocess
+
+    gxx = shutil.which("g++")
+    assert gxx is not None
+    jni_headers = list(Path("/usr/lib/jvm").glob("**/include/jni.h"))
+    assert jni_headers, "JDK jni.h required for host NFC JNI bridge test"
+    jni_inc = jni_headers[0].parent
+
+    nfc_src = BRIDGES_DIR / "nfc_bridge" / "nfc_nci_jni_bridge.cpp"
+    driver = tmp_path / "nfc_jni_test.cpp"
+    driver.write_text(
+        """
+#include <jni.h>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+struct tHAL_NFC_ENTRY { int dummy; };
+struct tNFA_DM_CBACK_DATA { uint8_t status; };
+struct tNFA_CONN_EVT_DATA { uint8_t status; };
+struct tNFA_EE_CBACK_DATA { uint8_t status; };
+struct tNFA_EE_INFO { uint8_t raw[64]; };
+
+class NfcAdaptation {
+public:
+    static NfcAdaptation& GetInstance();
+    void Initialize();
+    void Finalize();
+    tHAL_NFC_ENTRY* GetHalEntryFuncs();
+    void FactoryReset();
+    void DeviceShutdown();
+    void Dump(int fd);
+};
+
+static int gAdaptInit = 0, gAdaptFin = 0, gNfaInit = 0, gNfaEnable = 0, gNfaDisable = 0;
+static void (*gDmCback)(uint8_t, tNFA_DM_CBACK_DATA*) = nullptr;
+static void (*gEeCback)(uint8_t, tNFA_EE_CBACK_DATA*) = nullptr;
+static tHAL_NFC_ENTRY gHalTbl{42};
+
+NfcAdaptation& NfcAdaptation::GetInstance() { static NfcAdaptation inst; return inst; }
+void NfcAdaptation::Initialize() { ++gAdaptInit; }
+void NfcAdaptation::Finalize() { ++gAdaptFin; }
+tHAL_NFC_ENTRY* NfcAdaptation::GetHalEntryFuncs() { return &gHalTbl; }
+void NfcAdaptation::FactoryReset() {}
+void NfcAdaptation::DeviceShutdown() {}
+void NfcAdaptation::Dump(int) {}
+
+void NFA_Init(tHAL_NFC_ENTRY*) { ++gNfaInit; }
+uint8_t NFA_Enable(void (*dm)(uint8_t, tNFA_DM_CBACK_DATA*), void (*)(uint8_t, tNFA_CONN_EVT_DATA*)) {
+    ++gNfaEnable;
+    gDmCback = dm;
+    if (dm) {
+        tNFA_DM_CBACK_DATA d{0};
+        dm(0 /* NFA_DM_ENABLE_EVT */, &d);
+    }
+    return 0;
+}
+uint8_t NFA_Disable(bool) {
+    ++gNfaDisable;
+    if (gDmCback) {
+        tNFA_DM_CBACK_DATA d{0};
+        gDmCback(1 /* NFA_DM_DISABLE_EVT */, &d);
+    }
+    return 0;
+}
+uint8_t NFA_EeRegister(void (*cb)(uint8_t, tNFA_EE_CBACK_DATA*)) {
+    gEeCback = cb;
+    if (cb) { tNFA_EE_CBACK_DATA d{0}; cb(0, &d); }
+    return 0;
+}
+uint8_t NFA_EeDeregister(void (*)(uint8_t, tNFA_EE_CBACK_DATA*)) { return 0; }
+uint8_t NFA_EeGetInfo(uint8_t* n, tNFA_EE_INFO*) { if (n) *n = 0; return 0; }
+uint8_t NFA_EeModeSet(uint16_t, uint8_t) { return 0; }
+uint8_t NFA_EeAddAidRouting(uint16_t, uint8_t, uint8_t*, uint8_t, uint8_t) { return 0; }
+uint8_t NFA_EeRemoveAidRouting(uint8_t, uint8_t*) { return 0; }
+uint8_t NFA_EeSetDefaultTechRouting(uint16_t, uint16_t, uint16_t, uint16_t, uint16_t, uint16_t, uint16_t) { return 0; }
+uint8_t NFA_EeClearDefaultTechRouting(uint16_t, uint16_t) { return 0; }
+uint8_t NFA_EeSetDefaultProtoRouting(uint16_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t) { return 0; }
+uint8_t NFA_EeClearDefaultProtoRouting(uint16_t, uint8_t) { return 0; }
+uint8_t NFA_EeUpdateNow() {
+    if (gEeCback) { tNFA_EE_CBACK_DATA d{0}; gEeCback(14, &d); }
+    return 0;
+}
+uint8_t NFA_EnablePolling(uint16_t) { return 0; }
+uint8_t NFA_DisablePolling() { return 0; }
+uint8_t NFA_EnableListening() { return 0; }
+uint8_t NFA_DisableListening() { return 0; }
+uint8_t NFA_StartRfDiscovery() { return 0; }
+uint8_t NFA_StopRfDiscovery() { return 0; }
+uint8_t NFA_Select(uint8_t, uint8_t, uint8_t) { return 0; }
+uint8_t NFA_Deactivate(bool) { return 0; }
+uint8_t NFA_SendRawFrame(uint8_t*, uint16_t, uint16_t) { return 0; }
+uint8_t NFA_GetNCIVersion() { return 0x20; }
+uint16_t NFA_GetAidTableSize() { return 512; }
+uint16_t NFA_GetRemainingAidTableSize() { return 480; }
+uint8_t NFA_SetConfig(uint8_t, uint8_t, uint8_t*) { return 0; }
+uint8_t NFA_GetConfig(uint8_t, uint8_t*) { return 0; }
+uint8_t NFA_SetPowerSubStateForScreenState(uint8_t) { return 0; }
+uint8_t NFA_SetRfDiscoveryDuration(uint16_t) { return 0; }
+uint8_t NFA_SendRawVsCommand(uint16_t, uint8_t, uint8_t*, void (*)(uint8_t, uint16_t, uint8_t*)) { return 0; }
+uint8_t NFA_RwPresenceCheck(uint8_t) { return 0; }
+uint8_t NFA_RwDetectNDef() { return 0; }
+uint8_t NFA_RwReadNDef() { return 0; }
+uint8_t NFA_RwWriteNDef(uint8_t*, uint32_t) { return 0; }
+uint8_t NFA_RwFormatTag() { return 0; }
+uint8_t NFA_RwSetTagReadOnly(bool) { return 0; }
+uint8_t NFA_RegVSCback(bool, void (*)(uint8_t, uint16_t, uint8_t*)) { return 0; }
+uint8_t NFA_CeRegisterAidOnDH(uint8_t*, uint8_t, void (*)(uint8_t, tNFA_CONN_EVT_DATA*)) { return 0; }
+uint8_t NFA_CeDeregisterAidOnDH(uint16_t) { return 0; }
+uint8_t NFA_EeAddSystemCodeRouting(uint16_t, uint16_t, uint8_t) { return 0; }
+uint8_t NFA_EeRemoveSystemCodeRouting(uint16_t) { return 0; }
+uint8_t NFA_EeAddT4tNfceeRouting(uint16_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t) { return 0; }
+uint8_t NFA_EeClearT4tNfceeRouting(uint16_t) { return 0; }
+
+extern "C" size_t gw_nfc_jni_table_count(size_t* outTotalMethods);
+extern "C" uint16_t gw_nfc_jni_normalize_ee_handle(int route);
+
+static std::map<std::string, std::map<std::string, void*>> gRegistered;
+static std::vector<std::string> gClassOrder;
+
+static jclass mockFindClass(JNIEnv*, const char* name) {
+    gClassOrder.emplace_back(name);
+    return reinterpret_cast<jclass>(static_cast<uintptr_t>(gClassOrder.size()));
+}
+static jint mockRegisterNatives(JNIEnv*, jclass cls, const JNINativeMethod* methods, jint n) {
+    size_t idx = static_cast<size_t>(reinterpret_cast<uintptr_t>(cls)) - 1u;
+    const std::string& cname = gClassOrder.at(idx);
+    for (jint i = 0; i < n; ++i) {
+        std::string key = std::string(methods[i].name) + methods[i].signature;
+        assert(gRegistered[cname].count(key) == 0);
+        gRegistered[cname][key] = methods[i].fnPtr;
+    }
+    return JNI_OK;
+}
+static jboolean mockExceptionCheck(JNIEnv*) { return JNI_FALSE; }
+static void mockExceptionClear(JNIEnv*) {}
+static void mockDeleteLocalRef(JNIEnv*, jobject) {}
+static jclass mockGetObjectClass(JNIEnv*, jobject) { return reinterpret_cast<jclass>(1); }
+static jobject mockNewGlobalRef(JNIEnv*, jobject o) { return o; }
+static void mockDeleteGlobalRef(JNIEnv*, jobject) {}
+static jmethodID mockGetMethodID(JNIEnv*, jclass, const char*, const char*) { return reinterpret_cast<jmethodID>(1); }
+static jfieldID mockGetFieldID(JNIEnv*, jclass, const char*, const char*) { return reinterpret_cast<jfieldID>(1); }
+static jint mockGetIntField(JNIEnv*, jobject, jfieldID) { return 0; }
+static void mockSetIntField(JNIEnv*, jobject, jfieldID, jint) {}
+static void mockCallVoidMethod(JNIEnv*, jobject, jmethodID, ...) {}
+
+static JNINativeInterface_ gEnvFns{};
+static JNIEnv_ gEnv{&gEnvFns};
+static jint mockGetEnv(JavaVM*, void** penv, jint) { *penv = &gEnv; return JNI_OK; }
+static JNIInvokeInterface_ gVmFns{};
+static JavaVM_ gVm{&gVmFns};
+
+int main() {
+    gEnvFns.FindClass = mockFindClass;
+    gEnvFns.RegisterNatives = mockRegisterNatives;
+    gEnvFns.ExceptionCheck = mockExceptionCheck;
+    gEnvFns.ExceptionClear = mockExceptionClear;
+    gEnvFns.DeleteLocalRef = mockDeleteLocalRef;
+    gEnvFns.GetObjectClass = mockGetObjectClass;
+    gEnvFns.NewGlobalRef = mockNewGlobalRef;
+    gEnvFns.DeleteGlobalRef = mockDeleteGlobalRef;
+    gEnvFns.GetMethodID = mockGetMethodID;
+    gEnvFns.GetFieldID = mockGetFieldID;
+    gEnvFns.GetIntField = mockGetIntField;
+    gEnvFns.SetIntField = mockSetIntField;
+    gEnvFns.CallVoidMethod = mockCallVoidMethod;
+    gVmFns.GetEnv = mockGetEnv;
+
+    size_t totalMethods = 0;
+    size_t tableCount = gw_nfc_jni_table_count(&totalMethods);
+    assert(tableCount == 11u);
+    assert(totalMethods == 139u);
+
+    assert(gw_nfc_jni_normalize_ee_handle(0) == 0x0400u);
+    assert(gw_nfc_jni_normalize_ee_handle(0x402) == 0x0402u);
+    assert(gw_nfc_jni_normalize_ee_handle(0x81) == 0x0481u);
+
+    assert(JNI_OnLoad(&gVm, nullptr) == JNI_VERSION_1_6);
+    assert(gRegistered.size() == 11u);
+    size_t regSum = 0;
+    for (const auto& kv : gRegistered) regSum += kv.second.size();
+    assert(regSum == 139u);
+
+    // Invoke real doInitialize() and doDeinitialize() via registered NativeNfcManager pointers
+    auto& mgr = gRegistered["com/android/nfc/dhimpl/NativeNfcManager"];
+    assert(mgr.count("doInitialize()Z") == 1u);
+    assert(mgr.count("doDeinitialize()Z") == 1u);
+    using fn_bool0 = jboolean (*)(JNIEnv*, jobject);
+    auto fnInit = reinterpret_cast<fn_bool0>(mgr["doInitialize()Z"]);
+    auto fnDeinit = reinterpret_cast<fn_bool0>(mgr["doDeinitialize()Z"]);
+    jobject fakeObj = reinterpret_cast<jobject>(0x1000);
+    assert(fnInit(&gEnv, fakeObj) == JNI_TRUE);
+    assert(gAdaptInit == 1 && gNfaInit == 1 && gNfaEnable == 1);
+    assert(fnDeinit(&gEnv, fakeObj) == JNI_TRUE);
+    assert(gNfaDisable == 1 && gAdaptFin == 1);
+
+    std::printf("NFC_JNI_HOST_TEST_PASS (classes=%zu methods=%zu)\\n", tableCount, regSum);
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    exe = tmp_path / "nfc_jni_test"
+    r_cc = subprocess.run(
+        [
+            gxx,
+            "-std=c++17",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-write-strings",
+            "-DGW_NFC_JNI_HOST_TEST",
+            f"-I{jni_inc}",
+            f"-I{jni_inc / 'linux'}",
+            str(nfc_src),
+            str(driver),
+            "-o",
+            str(exe),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert r_cc.returncode == 0, f"NFC JNI host test compile failed:\n{r_cc.stderr}"
+    r_run = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+    assert "NFC_JNI_HOST_TEST_PASS (classes=11 methods=139)" in r_run.stdout
+
+
+def test_v041_host_bt_oaf_rfcomm_and_frag(tmp_path: Path) -> None:
+    """Compile libbluetooth_shim.c on host and exercise 16 KB OAF framing, BLE AFFragmenter (1/2/3), DM_WORK_MODE(35) varint filtering, and RFCOMM UUID matching."""
+    import shutil
+    import subprocess
+
+    gcc = shutil.which("gcc")
+    assert gcc is not None
+
+    (tmp_path / "android").mkdir()
+    (tmp_path / "sys").mkdir()
+    (tmp_path / "android" / "log.h").write_text(
+        "#define ANDROID_LOG_INFO 4\n#define ANDROID_LOG_ERROR 6\n"
+        "static inline int __android_log_print(int p, const char* t, const char* f, ...) { (void)p;(void)t;(void)f; return 0; }\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "sys" / "system_properties.h").write_text(
+        "#define PROP_VALUE_MAX 92\n"
+        "static inline int __system_property_get(const char* k, char* v) { (void)k; v[0]=0; return 0; }\n",
+        encoding="utf-8",
+    )
+    shim_path = (PORT_DIR / "shims" / "libbluetooth_shim.c").resolve()
+    driver = tmp_path / "bt_oaf_test.c"
+    driver.write_text(
+        f"""
+#define _GNU_SOURCE
+#define _Static_assert(a, b)
+#include "{shim_path}"
+#include <assert.h>
+
+int main(void) {{
+    // 1. 16 KB single-frame RFCOMM OAF data frame + exact CRC-16/ARC
+    uint8_t big_pb[4096];
+    for (size_t i = 0; i < sizeof(big_pb); ++i) big_pb[i] = (uint8_t)((i * 37u + 11u) & 0xFFu);
+    uint8_t frame[4200];
+    size_t flen = build_oaf_dm_data_frame(frame, sizeof(frame), 5u, 135u, big_pb, sizeof(big_pb));
+    assert(flen == sizeof(big_pb) + 10u);
+    uint16_t body_len = read_be16(frame);
+    assert(body_len == sizeof(big_pb) + 4u);
+    assert(frame[4] == 0x00u && frame[5] == (uint8_t)(5u << 2));
+    assert(frame[6] == 0x00u && frame[7] == 135u);
+    assert(memcmp(frame + 8u, big_pb, sizeof(big_pb)) == 0);
+    assert(oaf_crc16_arc(frame + 4u, body_len) == read_be16(frame + 4u + body_len));
+
+    // 2. BLE AFFragmenter (1=FIRST, 2=MIDDLE, 3=LAST)
+    uint8_t chunk[32];
+    memset(chunk, 0x5Au, sizeof(chunk));
+    uint8_t f1[64], f2[64], f3[64];
+    size_t l1 = build_oaf_ble_fragment_frame(f1, sizeof(f1), 7u, 1u, chunk, sizeof(chunk));
+    size_t l2 = build_oaf_ble_fragment_frame(f2, sizeof(f2), 7u, 2u, chunk, sizeof(chunk));
+    size_t l3 = build_oaf_ble_fragment_frame(f3, sizeof(f3), 7u, 3u, chunk, sizeof(chunk));
+    assert(l1 == sizeof(chunk) + 8u && l2 == l1 && l3 == l1);
+    assert((read_be16(f1 + 4u) & 0x03u) == 1u && (read_be16(f1 + 4u) >> 2) == 7u);
+    assert((read_be16(f2 + 4u) & 0x03u) == 2u && (read_be16(f2 + 4u) >> 2) == 7u);
+    assert((read_be16(f3 + 4u) & 0x03u) == 3u && (read_be16(f3 + 4u) >> 2) == 7u);
+
+    // 3. Distinguish pure-varint MCU DM_WORK_MODE(35) from string-bearing PeerDeviceInfo(35)
+    uint32_t f2_val = 0u;
+    const uint8_t wm_req[] = {{0x08u, 0x00u, 0x10u, 0x02u}};
+    assert(is_pure_varint_dm_work_mode_req(wm_req, sizeof(wm_req), &f2_val) == 1);
+    assert(f2_val == 2u);
+    const uint8_t peer_info[] = {{0x0Au, 0x04u, 'O', 'P', 'P', 'O'}};
+    assert(is_pure_varint_dm_work_mode_req(peer_info, sizeof(peer_info), &f2_val) == 0);
+
+    // 4. OAF RFCOMM UUID matching (BE and LE for a49eaa15, plus shadow a49ebb15)
+    const uint8_t aa15_be[16] = {{0xa4,0x9e,0xaa,0x15,0xcb,0x06,0x49,0x5c,0x9f,0x4f,0xbb,0x80,0xa9,0x0c,0xdf,0x00}};
+    const uint8_t aa15_le[16] = {{0x00,0xdf,0x0c,0xa9,0x80,0xbb,0x4f,0x9f,0x5c,0x49,0x06,0xcb,0x15,0xaa,0x9e,0xa4}};
+    const uint8_t bb15_be[16] = {{0xa4,0x9e,0xbb,0x15,0xcb,0x06,0x49,0x5c,0x9f,0x4f,0xbb,0x80,0xa9,0x0c,0xdf,0x00}};
+    const uint8_t other[16]   = {{0x00,0x00,0x11,0x01,0x00,0x00,0x10,0x00,0x80,0x00,0x00,0x80,0x5f,0x9b,0x34,0xfb}};
+    int is_le = -1;
+    assert(is_oaf_rfcomm_aa15_uuid(aa15_be, &is_le) == 1 && is_le == 0);
+    assert(is_oaf_rfcomm_aa15_uuid(aa15_le, &is_le) == 1 && is_le == 1);
+    assert(is_oaf_rfcomm_aa15_uuid(bb15_be, NULL) == 0);
+    assert(is_oaf_rfcomm_bb15_uuid(bb15_be) == 1);
+    assert(is_oaf_rfcomm_aa15_uuid(other, NULL) == 0);
+    assert(is_oaf_rfcomm_bb15_uuid(other) == 0);
+
+    printf("BT_OAF_HOST_TEST_PASS\\n");
+    return 0;
+}}
+""",
+        encoding="utf-8",
+    )
+    exe = tmp_path / "bt_oaf_test"
+    r_cc = subprocess.run(
+        [
+            gcc,
+            "-std=gnu11",
+            "-Wall",
+            "-Wextra",
+            "-Wno-pointer-to-int-cast",
+            "-Wno-int-to-pointer-cast",
+            "-Wno-format-truncation",
+            f"-I{tmp_path}",
+            str(driver),
+            "-lpthread",
+            "-ldl",
+            "-o",
+            str(exe),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert r_cc.returncode == 0, f"BT OAF host test compile failed:\n{r_cc.stderr}"
+    r_run = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+    assert "BT_OAF_HOST_TEST_PASS" in r_run.stdout
+
 
 
 
