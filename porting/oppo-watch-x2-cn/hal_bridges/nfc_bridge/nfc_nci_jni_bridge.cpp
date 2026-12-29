@@ -1626,6 +1626,7 @@ const JNINativeMethod kNativeNfcMposManagerMethods[] = {
     {"doConfigureSecureReaderMode", "(ZLjava/lang/String;)I", FN_PTR(stub_ret0BoolStr)},
     {"doStopPoll", "(I)V", FN_PTR(stub_voidInt)},
     {"doStartPoll", "()V", FN_PTR(stub_void)},
+    {"doNotifyEEReaderEvent", "(I)V", FN_PTR(stub_voidInt)},
 };
 
 const JNINativeMethod kNativeT4tNfceeMethods[] = {
@@ -1668,9 +1669,9 @@ constexpr JniClassTable kAllJniTables[] = {
      kNativeNfcSecureElementMethods, sizeof(kNativeNfcSecureElementMethods) / sizeof(JNINativeMethod), false},
     {"com/android/nfc/dhimpl/NativeNfcMposManager",
      kNativeNfcMposManagerMethods, sizeof(kNativeNfcMposManagerMethods) / sizeof(JNINativeMethod), false},
-    {"com/android/nfc/dhimpl/NativeT4tNfcee",
+    {"com/android/nfc/dhimpl/NativeT4tNfceeManager",
      kNativeT4tNfceeMethods, sizeof(kNativeT4tNfceeMethods) / sizeof(JNINativeMethod), false},
-    {"com/android/nfc/dhimpl/NativeExtFieldDetect",
+    {"com/android/nfc/dhimpl/NativeExtFieldDetectManager",
      kNativeExtFieldDetectMethods, sizeof(kNativeExtFieldDetectMethods) / sizeof(JNINativeMethod), false},
 };
 
@@ -1697,16 +1698,31 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* /*reserved*/) {
             continue;
         }
         jint rc = e->RegisterNatives(cls, tbl.methods, static_cast<jint>(tbl.count));
-        e->DeleteLocalRef(cls);
         if (rc < 0) {
             if (e->ExceptionCheck()) e->ExceptionClear();
             if (tbl.mandatory) {
+                e->DeleteLocalRef(cls);
                 ALOGE("JNI_OnLoad: RegisterNatives failed for %s (rc=%d)", tbl.className, rc);
                 return JNI_ERR;
             }
-            ALOGW("JNI_OnLoad: optional RegisterNatives skipped for %s (rc=%d)", tbl.className, rc);
+            // Optional class method list may differ across donor revisions (e.g., X2 139 vs X3 140
+            // methods: NativeNfcMposManager.doNotifyEEReaderEvent). Register individually so every
+            // method declared in the active NfcNci.apk binds cleanly.
+            size_t okCount = 0;
+            for (size_t i = 0; i < tbl.count; ++i) {
+                if (e->RegisterNatives(cls, &tbl.methods[i], 1) == JNI_OK) {
+                    ++okCount;
+                } else if (e->ExceptionCheck()) {
+                    e->ExceptionClear();
+                }
+            }
+            e->DeleteLocalRef(cls);
+            totalRegistered += okCount;
+            ALOGI("JNI_OnLoad: optional class %s registered %zu/%zu methods via per-method fallback",
+                  tbl.className, okCount, tbl.count);
             continue;
         }
+        e->DeleteLocalRef(cls);
         totalRegistered += tbl.count;
     }
 

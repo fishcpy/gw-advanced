@@ -633,7 +633,9 @@ def test_v029_pairing_identity_and_reboot_script() -> None:
     bt_shim = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
     assert "pthread_mutex_t g_shim_lock" in bt_shim
     assert "shim_adapter_properties_cb" in bt_shim
-    assert 'OPPO Watch X2 %02X%02X' in bt_shim
+    assert "get_watch_market_name" in bt_shim
+    assert '"OPPO Watch X2"' in bt_shim
+    assert '"%s %02X%02X"' in bt_shim
     assert 'prop_str_equals(val, len, "hello")' in bt_shim
     assert "BT_IFACE_SLOT_SET_ADAPTER_PROPERTY  7u" in bt_shim
 
@@ -2495,6 +2497,8 @@ extern "C" uint16_t gw_nfc_jni_normalize_ee_handle(int route);
 
 static std::map<std::string, std::map<std::string, void*>> gRegistered;
 static std::vector<std::string> gClassOrder;
+static bool gSimulateX2MissingMposMethod = false;
+static bool gPendingException = false;
 
 static jclass mockFindClass(JNIEnv*, const char* name) {
     gClassOrder.emplace_back(name);
@@ -2503,6 +2507,14 @@ static jclass mockFindClass(JNIEnv*, const char* name) {
 static jint mockRegisterNatives(JNIEnv*, jclass cls, const JNINativeMethod* methods, jint n) {
     size_t idx = static_cast<size_t>(reinterpret_cast<uintptr_t>(cls)) - 1u;
     const std::string& cname = gClassOrder.at(idx);
+    if (gSimulateX2MissingMposMethod && cname == "com/android/nfc/dhimpl/NativeNfcMposManager") {
+        for (jint i = 0; i < n; ++i) {
+            if (std::string(methods[i].name) == "doNotifyEEReaderEvent") {
+                gPendingException = true;
+                return JNI_ERR;
+            }
+        }
+    }
     for (jint i = 0; i < n; ++i) {
         std::string key = std::string(methods[i].name) + methods[i].signature;
         assert(gRegistered[cname].count(key) == 0);
@@ -2510,8 +2522,8 @@ static jint mockRegisterNatives(JNIEnv*, jclass cls, const JNINativeMethod* meth
     }
     return JNI_OK;
 }
-static jboolean mockExceptionCheck(JNIEnv*) { return JNI_FALSE; }
-static void mockExceptionClear(JNIEnv*) {}
+static jboolean mockExceptionCheck(JNIEnv*) { return gPendingException ? JNI_TRUE : JNI_FALSE; }
+static void mockExceptionClear(JNIEnv*) { gPendingException = false; }
 static void mockDeleteLocalRef(JNIEnv*, jobject) {}
 static jclass mockGetObjectClass(JNIEnv*, jobject) { return reinterpret_cast<jclass>(1); }
 static jobject mockNewGlobalRef(JNIEnv*, jobject o) { return o; }
@@ -2547,17 +2559,21 @@ int main() {
     size_t totalMethods = 0;
     size_t tableCount = gw_nfc_jni_table_count(&totalMethods);
     assert(tableCount == 11u);
-    assert(totalMethods == 139u);
+    assert(totalMethods == 140u);
 
     assert(gw_nfc_jni_normalize_ee_handle(0) == 0x0400u);
     assert(gw_nfc_jni_normalize_ee_handle(0x402) == 0x0402u);
     assert(gw_nfc_jni_normalize_ee_handle(0x81) == 0x0481u);
 
+    // Full X3 NfcNci.apk registration (140 methods across 11 classes)
     assert(JNI_OnLoad(&gVm, nullptr) == JNI_VERSION_1_6);
     assert(gRegistered.size() == 11u);
+    assert(gRegistered.count("com/android/nfc/dhimpl/NativeT4tNfceeManager") == 1u);
+    assert(gRegistered.count("com/android/nfc/dhimpl/NativeExtFieldDetectManager") == 1u);
+    assert(gRegistered["com/android/nfc/dhimpl/NativeNfcMposManager"].count("doNotifyEEReaderEvent(I)V") == 1u);
     size_t regSum = 0;
     for (const auto& kv : gRegistered) regSum += kv.second.size();
-    assert(regSum == 139u);
+    assert(regSum == 140u);
 
     // Invoke real doInitialize() and doDeinitialize() via registered NativeNfcManager pointers
     auto& mgr = gRegistered["com/android/nfc/dhimpl/NativeNfcManager"];
@@ -2572,7 +2588,19 @@ int main() {
     assert(fnDeinit(&gEnv, fakeObj) == JNI_TRUE);
     assert(gNfaDisable == 1 && gAdaptFin == 1);
 
-    std::printf("NFC_JNI_HOST_TEST_PASS (classes=%zu methods=%zu)\\n", tableCount, regSum);
+    // X2 NfcNci.apk compatibility: missing doNotifyEEReaderEvent falls back per-method cleanly (139/140)
+    gRegistered.clear();
+    gClassOrder.clear();
+    gSimulateX2MissingMposMethod = true;
+    assert(JNI_OnLoad(&gVm, nullptr) == JNI_VERSION_1_6);
+    assert(!gPendingException);
+    size_t fallbackSum = 0;
+    for (const auto& kv : gRegistered) fallbackSum += kv.second.size();
+    assert(fallbackSum == 139u);
+    assert(gRegistered["com/android/nfc/dhimpl/NativeNfcMposManager"].size() == 5u);
+
+    std::printf("NFC_JNI_HOST_TEST_PASS (classes=%zu methods=%zu fallback=%zu)\\n",
+                tableCount, regSum, fallbackSum);
     return 0;
 }
 """,
@@ -2600,7 +2628,7 @@ int main() {
     )
     assert r_cc.returncode == 0, f"NFC JNI host test compile failed:\n{r_cc.stderr}"
     r_run = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
-    assert "NFC_JNI_HOST_TEST_PASS (classes=11 methods=139)" in r_run.stdout
+    assert "NFC_JNI_HOST_TEST_PASS (classes=11 methods=140 fallback=139)" in r_run.stdout
 
 
 def test_v041_host_bt_oaf_rfcomm_and_frag(tmp_path: Path) -> None:
@@ -3022,7 +3050,217 @@ int main() {{
     assert "TouchTapStabilizer" in r_brun.stdout
 
 
+def test_x3_oww261_a318_port_invariants_and_host_bt_units(tmp_path: Path) -> None:
+    """Verify OPPO Watch X3 (OWW261_11_A.318) full port config, scripts, no-binary invariant, and host C BT dynamic model naming."""
+    import os
+    import shutil
+    import subprocess
 
+    x3_dir = PORT_DIR.parent / "oppo-watch-x3-cn"
+    assert x3_dir.is_dir(), f"Missing X3 port dir: {x3_dir}"
 
+    # 1. Zero binary blobs committed in porting/oppo-watch-x3-cn/
+    banned_suffixes = {".so", ".apk", ".img", ".zip", ".bin", ".o", ".a", ".pem"}
+    for p in x3_dir.rglob("*"):
+        if p.is_file():
+            assert p.suffix.lower() not in banned_suffixes, f"Binary file committed in X3 port: {p}"
 
+    # 2. Declarative preadapt_config_a318.json identity, SKU, audio, and file staging invariants
+    cfg_path = x3_dir / "preadapt_config_a318.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert "OWW261_11_A.318" in cfg["donor"]["build_id"]
+    assert "OPPO Watch X3" in cfg["donor"]["name"]
 
+    sys_part = cfg["partitions"]["system"]
+    sext_part = cfg["partitions"]["system_ext"]
+    prod_part = cfg["partitions"]["product"]
+
+    for prop_file in ("system/etc/prop.default", "system/build.prop"):
+        sk = sys_part["prop_patches"][prop_file]["set_keys"]
+        assert sk["ro.product.model"] == "OWW261"
+        assert sk["ro.product.system.model"] == "OWW261"
+        assert sk["ro.product.name"] == "OWW261"
+        assert sk["ro.build.product"] == "OWW261"
+        assert sk["ro.product.hardware"] == "XL901"
+        assert sk["ro.separate.soft"] == "25901"
+        assert sk["ro.boot.prjname"] == "25901"
+        assert sk["ro.hw.phone.color"] == "00202511"
+        assert sk["ro.oppo.market.name"] == "OPPO Watch X3"
+        assert sk["ro.product.marketname"] == "OPPO Watch X3"
+        assert sk["ro.vendor.oplus.market.name"] == "OPPO Watch X3"
+        assert sk["net.bt.name"] == "OPPO Watch X3"
+        assert sk["ro.vendor.build.policy"] == "25901,6,17.0.0"
+        assert sk["ro.build.version.opporom"] == "V17.0.0"
+        assert sk["ro.build.version.ota"] == "OWW261_11.A.318_3180_202610191219"
+        assert sk["ro.build.display.id"] == "OWW261_11_A.318"
+        assert sk["ro.build.display.full_id"] == "OWW261_11_A.318_261019"
+        assert sk["sys.build.display.id"] == "OWW261_11_A.318"
+        assert sk["sys.build.display.full_id"] == "OWW261_11_A.318_261019"
+        assert sk["ro.build.id"] == "RKQ1.220916.001.11_A.318.261019124757"
+        assert sk["ro.bootloader"] == "OWW261-OWW261_11_A.318_261019"
+        assert sk["ro.build.fingerprint"] == "OPPO/OWW261/OWW261:11/RKQ1.220916.001.11_A.318.261019124757/01:user/release-keys"
+        assert sk["ro.config.notification_sound"] == "Simple.ogg"
+        assert sk["ro.vendor.oplus.support.deep_discharge"] == "true"
+        assert sk["ro.oplus.boot1.ota"] == "true"
+        assert sk["ro.oppo.salemode.state"] == "3"
+        assert sk["ro.adb.secure"] == "0"
+        assert sk["ro.gw_port.donor"] == "oppo-watch-x3-cn-oww261-11-a.318"
+        assert sk["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.2"
+        assert sk["ro.gw_port.patch"] == "v0.4.2"
+
+    assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
+    assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.2"
+    assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.2"
+
+    # No leaked X2 identity strings in donor metadata or prop_patches
+    for part in cfg["partitions"].values():
+        for patch in part.get("prop_patches", {}).values():
+            for k, v in patch.get("set_keys", {}).items():
+                for bad in ("OWW251", "oww251", "24908", "A.319", "a.319", "A.125", "Watch X2", "00000011", "OnTheHunt"):
+                    assert bad not in str(v), f"Leaked X2 value {bad!r} in {k}={v!r}"
+
+    # Every static add_files entry resolves to an existing file on disk
+    added_files = {f["path"]: f for f in sys_part["add_files"]}
+    for part in cfg["partitions"].values():
+        for f in part.get("add_files", []):
+            src = f["source"]
+            if "@BUILD_BRIDGES_DIR@" in src or "@BUILD_SELINUX_DIR@" in src:
+                continue
+            resolved = Path(src.replace("@X2_SHARED_DIR@", str(PORT_DIR.resolve())))
+            if not resolved.is_absolute():
+                resolved = x3_dir / resolved
+            assert resolved.is_file(), f"Missing static overlay source for {f['path']}: {resolved}"
+
+    assert added_files["system/etc/init/gw_oww251_port.rc"]["source"] == "overlay_files/gw_oww261_port_a318.rc"
+    for req_file in (
+        "system/bin/gw_bezel_daemon",
+        "system/etc/permissions/android.hardware.nfc.xml",
+        "system/lib/libnfc_nci_jni.so",
+        "system/apex/com.android.media.swcodec/lib/libcodec2_soft_avcdec.so",
+        "system/lib/libstagefright.so",
+        "system/lib/libsensorservice.so",
+        "system/lib/libbluetooth.so",
+        "system/lib/libbluetoot0.so",
+        "system/lib/libbacktrac0.so",
+        "system/bin/init",
+        "system/etc/tools/WatchBackKey.apk",
+        "system/etc/tools/WatchBezelTune.apk",
+        "system/etc/tools/WatchLogRecorder.apk",
+        "system/etc/tools/WatchEngMenu.apk",
+        "system/reserve/HeyEcg/lib/arm/libecglib.so",
+    ):
+        assert req_file in added_files, f"Missing {req_file} in preadapt_config_a318.json"
+
+    # 3. X3 init RC + build/install script invariants (and zero battery/thermal safety bypass)
+    rc_txt = (x3_dir / "overlay_files" / "gw_oww261_port_a318.rc").read_text(encoding="utf-8")
+    assert "OWW251_11_A.319" not in rc_txt and "OWW251_11_A.125" not in rc_txt
+    assert rc_txt.count("setprop sys.build.display.id OWW261_11_A.318") == 2
+    assert "service gw_bezel_daemon /system/bin/gw_bezel_daemon" in rc_txt
+    assert "exec u:r:gw_oww251_bridge:s0 root root -- /system/bin/gw_seed_reserve.sh" in rc_txt
+    for unsafe_node in ("batt_temp", "chg_temp", "wpc_temp", "charge_control_limit"):
+        assert f"write /sys/class/power_supply/battery/{unsafe_node}" not in rc_txt
+
+    build_sh_path = x3_dir / "build_dsu_bundle_a318.sh"
+    install_sh_path = x3_dir / "install.sh"
+    assert os.access(build_sh_path, os.X_OK), "build_dsu_bundle_a318.sh must be executable"
+    assert os.access(install_sh_path, os.X_OK), "install.sh must be executable"
+    build_sh = build_sh_path.read_text(encoding="utf-8")
+    assert "--oww-zip" in build_sh and "--oww-parts" in build_sh
+    assert "preadapt_config_a318.json" in build_sh
+    assert "gw_oww261_port_a318.rc" in build_sh
+    assert "DONOR=oppo-watch-x3-cn-oww261-11-a.318" in build_sh
+    assert "VERSION=oww261-a318-stage2-v0.4.2" in build_sh
+    assert "reserve_libs" in build_sh
+    install_sh = install_sh_path.read_text(encoding="utf-8")
+    assert "/sdcard/oww261_a318_stage2_v0.4.2" in install_sh
+    assert "dsu_install_on_watch.sh" in install_sh
+
+    # 4. Host C execution test of libbluetooth_shim.c dynamic X3 vs X2 naming via mocked __system_property_get
+    gcc = shutil.which("gcc")
+    assert gcc is not None
+    (tmp_path / "android").mkdir(exist_ok=True)
+    (tmp_path / "sys").mkdir(exist_ok=True)
+    (tmp_path / "android" / "log.h").write_text(
+        "#define ANDROID_LOG_INFO 4\n#define ANDROID_LOG_ERROR 6\n"
+        "static inline int __android_log_print(int p, const char* t, const char* f, ...) { (void)p;(void)t;(void)f; return 0; }\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "sys" / "system_properties.h").write_text(
+        "#define PROP_VALUE_MAX 92\nint __system_property_get(const char* k, char* v);\n",
+        encoding="utf-8",
+    )
+    shim_path = (PORT_DIR / "shims" / "libbluetooth_shim.c").resolve()
+    for model_id, expected_base in (("OWW261", "OPPO Watch X3"), ("OWW251", "OPPO Watch X2")):
+        other_base = "OPPO Watch X2" if expected_base == "OPPO Watch X3" else "OPPO Watch X3"
+        drv = tmp_path / f"bt_name_{model_id}.c"
+        drv.write_text(
+            f"""
+#define _GNU_SOURCE
+#define _Static_assert(a, b)
+#include <string.h>
+#include <stdio.h>
+#include <assert.h>
+
+int __system_property_get(const char* k, char* v) {{
+    if (strcmp(k, "ro.product.model") == 0) {{
+        strcpy(v, "{model_id}");
+        return (int)strlen(v);
+    }}
+    v[0] = '\\0';
+    return 0;
+}}
+
+#include "{shim_path}"
+
+int main(void) {{
+    const uint8_t mac[6] = {{0x10, 0x20, 0x30, 0x40, 0xA1, 0xB2}};
+    assert(strcmp(get_watch_market_name(), "{expected_base}") == 0);
+
+    char name_mac[64], name_nomac[64];
+    format_watch_bt_name(name_mac, sizeof(name_mac), 1, mac);
+    format_watch_bt_name(name_nomac, sizeof(name_nomac), 0, mac);
+    assert(strcmp(name_mac, "{expected_base} A1B2") == 0);
+    assert(strcmp(name_nomac, "{expected_base}") == 0);
+
+    assert(is_default_watch_mac_name("{expected_base} A1B2", (int)strlen("{expected_base} A1B2")) == 1);
+    assert(is_default_watch_mac_name("{other_base} A1B2", (int)strlen("{other_base} A1B2")) == 0);
+
+    uint8_t scan[31] = {{0}};
+    size_t slen = build_a319_bb15_scan_resp(scan, mac);
+    const size_t exp_nlen = strlen("{expected_base} A1B2");
+    assert(slen == exp_nlen + 5u);
+    assert(scan[0] == (uint8_t)(exp_nlen + 1u));
+    assert(scan[1] == 0x09u);
+    assert(memcmp(scan + 2u, "{expected_base} A1B2", exp_nlen) == 0);
+    assert(scan[exp_nlen + 2u] == 2u && scan[exp_nlen + 3u] == 0x0Au);
+
+    printf("BT_DYNAMIC_NAME_PASS %s -> %s (scan=%zu)\\n", "{model_id}", name_mac, slen);
+    return 0;
+}}
+""",
+            encoding="utf-8",
+        )
+        exe = tmp_path / f"bt_name_{model_id}"
+        r_cc = subprocess.run(
+            [
+                gcc,
+                "-std=gnu11",
+                "-Wall",
+                "-Wextra",
+                "-Wno-pointer-to-int-cast",
+                "-Wno-int-to-pointer-cast",
+                "-Wno-format-truncation",
+                "-rdynamic",
+                f"-I{tmp_path}",
+                str(drv),
+                "-lpthread",
+                "-ldl",
+                "-o",
+                str(exe),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert r_cc.returncode == 0, f"BT dynamic name host compile failed for {model_id}:\n{r_cc.stderr}"
+        r_run = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+        assert f"BT_DYNAMIC_NAME_PASS {model_id} -> {expected_base} A1B2" in r_run.stdout

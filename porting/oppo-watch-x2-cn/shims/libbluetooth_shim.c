@@ -570,18 +570,48 @@ static int is_placeholder_bt_name(const char* val, int len) {
            prop_str_equals(val, len, "SM-L705F");
 }
 
+static const char* get_watch_market_name(void) {
+    static char s_cached[48] = {0};
+    if (s_cached[0] != '\0') {
+        return s_cached;
+    }
+    typedef int (*sys_prop_get_fn)(const char*, char*);
+    sys_prop_get_fn prop_get = (sys_prop_get_fn)dlsym(RTLD_DEFAULT, "__system_property_get");
+    const char* chosen = "OPPO Watch X2";
+    char model[92] = {0};
+    char market[92] = {0};
+    if (prop_get) {
+        if (prop_get("ro.product.model", model) > 0) {
+            if (strcmp(model, "OWW261") == 0) {
+                chosen = "OPPO Watch X3";
+            } else if (strcmp(model, "OWW263") == 0) {
+                chosen = "OPPO Watch X3 Mini";
+            }
+        }
+        if (strcmp(chosen, "OPPO Watch X2") == 0 &&
+            prop_get("ro.product.marketname", market) > 0 &&
+            strncmp(market, "OPPO Watch ", 11) == 0 &&
+            strlen(market) < 32) {
+            chosen = market;
+        }
+    }
+    snprintf(s_cached, sizeof(s_cached), "%s", chosen);
+    return s_cached;
+}
+
 static void format_watch_bt_name(char* out, size_t out_sz, int has_mac, const uint8_t mac[6]) {
+    const char* base = get_watch_market_name();
     memset(out, 0, out_sz);
     if (has_mac) {
-        snprintf(out, out_sz, "OPPO Watch X2 %02X%02X",
-                 (unsigned)mac[4], (unsigned)mac[5]);
+        snprintf(out, out_sz, "%s %02X%02X",
+                 base, (unsigned)mac[4], (unsigned)mac[5]);
     } else {
-        snprintf(out, out_sz, "OPPO Watch X2");
+        snprintf(out, out_sz, "%s", base);
     }
 }
 
 /*
- * Commit "OPPO Watch X2 [XXXX]" to Fluoride (HCI_Write_Local_Name + BLE GAP
+ * Commit "<OPPO Watch X2|X3> [XXXX]" to Fluoride (HCI_Write_Local_Name + BLE GAP
  * Device Name + bt_config.conf). Only marks committed when set_adapter_property
  * returns 0 (BT_STATUS_SUCCESS) AFTER BT_STATE_ON, so early BLE_ON calls that
  * return BT_STATUS_NOT_READY (2) automatically retry on BT_STATE_ON and on the
@@ -688,13 +718,13 @@ static int is_default_watch_mac_name(const char* val, int len) {
     while (len > 0 && val[len - 1] == '\0') {
         --len;
     }
-    /* Exact pattern: "OPPO Watch X2 XXXX" (18 chars, 4 uppercase hex digits). */
-    const char prefix[] = "OPPO Watch X2 ";
-    const size_t plen = sizeof(prefix) - 1;
-    if ((size_t)len != plen + 4 || memcmp(val, prefix, plen) != 0) {
+    /* Exact pattern: "<market_name> XXXX" (4 uppercase hex digits). */
+    const char* base = get_watch_market_name();
+    const size_t blen = strlen(base);
+    if ((size_t)len != blen + 5 || memcmp(val, base, blen) != 0 || val[blen] != ' ') {
         return 0;
     }
-    for (size_t i = plen; i < plen + 4; ++i) {
+    for (size_t i = blen + 1; i < blen + 5; ++i) {
         char c = val[i];
         int is_hex = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F');
         if (!is_hex) {
@@ -764,6 +794,7 @@ static void shim_adapter_properties_cb(int status, int num_properties,
 
     int bdname_idx = -1;
     int need_override = 0;
+    const char* base_market_name = get_watch_market_name();
     for (int i = 0; i < num_properties; ++i) {
         if (properties[i].type == BT_PROPERTY_BDNAME) {
             bdname_idx = i;
@@ -771,14 +802,14 @@ static void shim_adapter_properties_cb(int status, int num_properties,
             int cur_len = properties[i].len;
             if (is_placeholder_bt_name(cur, cur_len)) {
                 need_override = 1;
-            } else if (has_mac && prop_str_equals(cur, cur_len, "OPPO Watch X2")) {
+            } else if (has_mac && prop_str_equals(cur, cur_len, base_market_name)) {
                 pthread_mutex_lock(&g_shim_lock);
                 if (!g_bdname_committed_with_mac && !g_user_custom_name) {
                     need_override = 1;
                 }
                 pthread_mutex_unlock(&g_shim_lock);
             } else if (is_default_watch_mac_name(cur, cur_len)) {
-                /* Persisted default watch name ("OPPO Watch X2 XXXX"). */
+                /* Persisted default watch name ("OPPO Watch X2/X3 XXXX"). */
                 pthread_mutex_lock(&g_shim_lock);
                 if (g_bt_state_on) {
                     g_bdname_committed_on = 1;

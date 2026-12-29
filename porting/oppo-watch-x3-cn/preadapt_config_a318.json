@@ -1,0 +1,1094 @@
+{
+  "schema_version": 1,
+  "donor": {
+    "name": "OPPO Watch X3 China Domestic (OWW261 / ColorOS 17.0.0 Watch 8.0)",
+    "build_id": "OWW261_11_A.318 (RKQ1.220916.001.11_A.318.261019124757)",
+    "android_release": "11",
+    "sdk": 30,
+    "abi": "armeabi-v7a"
+  },
+  "target": {
+    "model": "SM-L705F",
+    "hardware_origin": "SM-L705U",
+    "firmware": "L705FXXS3BZF4",
+    "soc": "Exynos W1000 (s5e5535)",
+    "gpu": "ARM Mali-G68 MP2",
+    "board_api_level": "202504",
+    "display": "480x480 @ 340dpi circular (Exynos DRM/KMS)",
+    "erofs_compress": "lz4hc,9"
+  },
+  "partitions": {
+    "system": {
+      "label": "system",
+      "delete_paths": [
+        "system/etc/init/dccservice.rc",
+        "system/etc/init/hw/init.monaco.at.rc",
+        "system/etc/init/hw/init.wlan.monaco.rc",
+        "system/etc/bluetooth/bt_vendor.conf",
+        "system/bin/modprobe"
+      ],
+      "add_dirs": [
+        {
+          "path": "system_dlkm",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0",
+          "rationale": "SM-L705F fstab.s5e5535 first_stage_mount target /system_dlkm"
+        },
+        {
+          "path": "vendor_dlkm",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:vendor_file:s0",
+          "rationale": "SM-L705F fstab.s5e5535 first_stage_mount target /vendor_dlkm (exynos-drm, scsc_wlan, etc.)"
+        },
+        {
+          "path": "efs",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:efs_file:s0",
+          "rationale": "SM-L705F fstab.s5e5535 mounts /dev/block/by-name/sec_efs on /efs"
+        },
+        {
+          "path": "prism",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0",
+          "rationale": "SM-L705F fstab.s5e5535 first_stage_mount target /prism"
+        },
+        {
+          "path": "optics",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:vendor_file:s0",
+          "rationale": "SM-L705F fstab.s5e5535 first_stage_mount target /optics"
+        },
+        {
+          "path": "omr",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0",
+          "rationale": "SM-L705F root mount stub /omr (labeled system_file since omr_file is absent from API 30 plat_sepolicy)"
+        },
+        {
+          "path": "second_stage_resources",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:tmpfs:s0",
+          "rationale": "MANDATORY: SM-L705F Android 16 first_stage_init SwitchRoot() executes mount(/second_stage_resources, /system/second_stage_resources, MS_MOVE) and PLOG(FATAL)s if absent on RO EROFS /system"
+        },
+        {
+          "path": "postinstall",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:postinstall_mnt_dir:s0",
+          "rationale": "Android 12+ root mountpoint parity with SM-L705F stock rootfs"
+        },
+        {
+          "path": "bootstrap-apex",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:apex_mnt_dir:s0",
+          "rationale": "Android 14+ bootstrap APEX mountpoint parity with SM-L705F stock rootfs"
+        },
+        {
+          "path": "odm_dlkm",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:vendor_file:s0",
+          "rationale": "Android 12+ odm_dlkm root mountpoint parity with SM-L705F stock rootfs"
+        },
+        {
+          "path": "system/etc/bakasu",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0",
+          "rationale": "Stages official BakaSU Wear ARM32 APK + ksud for host SM-L705F kernel built-in BakaSU"
+        },
+        {
+          "path": "system/etc/tools",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0",
+          "rationale": "Stages official MT Manager APK (bin.mt.plus) for on-watch offline file management & script execution"
+        },
+        {
+          "path": "system/reserve/HeyEcg/lib",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0",
+          "rationale": "Pre-extracted ARM32 JNI lib dir for HeyEcg (prevents UnsatisfiedLinkError)"
+        },
+        {
+          "path": "system/reserve/HeyEcg/lib/arm",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0",
+          "rationale": "Pre-extracted ARM32 JNI lib dir for HeyEcg (prevents UnsatisfiedLinkError)"
+        },
+        {
+          "path": "system/reserve/HeyHealthAssessment/lib",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0",
+          "rationale": "Pre-extracted ARM32 JNI lib dir for HeyHealthAssessment (prevents UnsatisfiedLinkError)"
+        },
+        {
+          "path": "system/reserve/HeyHealthAssessment/lib/arm",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0",
+          "rationale": "Pre-extracted ARM32 JNI lib dir for HeyHealthAssessment (prevents UnsatisfiedLinkError)"
+        },
+        {
+          "path": "system/reserve/HeyResearch/lib",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0",
+          "rationale": "Pre-extracted ARM32 JNI lib dir for HeyResearch (prevents UnsatisfiedLinkError)"
+        },
+        {
+          "path": "system/reserve/HeyResearch/lib/arm",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0",
+          "rationale": "Pre-extracted ARM32 JNI lib dir for HeyResearch (prevents UnsatisfiedLinkError)"
+        },
+        {
+          "path": "system/reserve/HeyStress/lib",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0",
+          "rationale": "Pre-extracted ARM32 JNI lib dir for HeyStress (prevents UnsatisfiedLinkError)"
+        },
+        {
+          "path": "system/reserve/HeyStress/lib/arm",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0",
+          "rationale": "Pre-extracted ARM32 JNI lib dir for HeyStress (prevents UnsatisfiedLinkError)"
+        }
+      ],
+      "add_symlinks": [
+        {
+          "path": "system/lib/modules",
+          "target": "/system_dlkm/lib/modules",
+          "selinux": "u:object_r:system_file:s0",
+          "rationale": "SM-L705F init.insmod.sh system_dlkm and vendor_dlkm/modules.dep resolve /system/lib/modules/rfkill.ko required by cfg80211.ko and scsc_wlan.ko (Wi-Fi wlan0 + wificond nl80211)"
+        }
+      ],
+      "add_files": [
+        {
+          "path": "system/etc/selinux/plat_sepolicy.cil",
+          "source": "@BUILD_SELINUX_DIR@/plat_sepolicy.cil",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:sepolicy_file:s0"
+        },
+        {
+          "path": "system/etc/selinux/plat_file_contexts",
+          "source": "@BUILD_SELINUX_DIR@/plat_file_contexts",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:file_contexts_file:s0"
+        },
+        {
+          "path": "system/etc/selinux/mapping/202504.cil",
+          "source": "@BUILD_SELINUX_DIR@/202504.cil",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:sepolicy_file:s0"
+        },
+        {
+          "path": "system/lib/libbinder_ndk.so",
+          "source": "@BUILD_BRIDGES_DIR@/lib/libbinder_ndk.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/lib/libbinder_nd0.so",
+          "source": "@BUILD_BRIDGES_DIR@/lib/libbinder_nd0.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/lib/libnativewindow.so",
+          "source": "@BUILD_BRIDGES_DIR@/lib/libnativewindow.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/lib/libnativewindo0.so",
+          "source": "@BUILD_BRIDGES_DIR@/lib/libnativewindo0.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/lib/libapexsupport.so",
+          "source": "@BUILD_BRIDGES_DIR@/lib/libapexsupport.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/apex/com.android.vndk.current/etc/llndk.libraries.30.txt",
+          "source": "@X2_SHARED_DIR@/overlay_files/llndk.libraries.30.txt",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/lib/libvintf_compat.so",
+          "source": "@BUILD_BRIDGES_DIR@/lib/libvintf_compat.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/bin/init",
+          "source": "@BUILD_BRIDGES_DIR@/bin/init",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:init_exec:s0"
+        },
+        {
+          "path": "system/lib/libbacktrac0.so",
+          "source": "@BUILD_BRIDGES_DIR@/lib/libbacktrac0.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/lib/libbluetooth.so",
+          "source": "@BUILD_BRIDGES_DIR@/lib/libbluetooth.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/lib/libbluetoot0.so",
+          "source": "@BUILD_BRIDGES_DIR@/lib/libbluetoot0.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/bin/hw/android.hardware.graphics.allocator@4.0-service.bridge",
+          "source": "@BUILD_BRIDGES_DIR@/bin/android.hardware.graphics.allocator@4.0-service.bridge",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/bin/hw/android.hardware.graphics.composer@2.1-service.bridge",
+          "source": "@BUILD_BRIDGES_DIR@/bin/android.hardware.graphics.composer@2.1-service.bridge",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/bin/hw/android.hardware.keymaster@4.0-service.soft",
+          "source": "@BUILD_BRIDGES_DIR@/bin/android.hardware.keymaster@4.0-service.soft",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/bin/hw/android.hardware.health@2.1-service.bridge",
+          "source": "@BUILD_BRIDGES_DIR@/bin/android.hardware.health@2.1-service.bridge",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/bin/hw/android.hardware.sensors@2.1-service.bridge",
+          "source": "@BUILD_BRIDGES_DIR@/bin/android.hardware.sensors@2.1-service.bridge",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/bin/hw/android.hardware.audio@6.0-service.bridge",
+          "source": "@BUILD_BRIDGES_DIR@/bin/android.hardware.audio@6.0-service.bridge",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/bin/hw/android.hardware.wifi@1.4-service.bridge",
+          "source": "@BUILD_BRIDGES_DIR@/bin/android.hardware.wifi@1.4-service.bridge",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/bin/hw/android.hardware.wifi.supplicant@1.3-service.bridge",
+          "source": "@BUILD_BRIDGES_DIR@/bin/android.hardware.wifi.supplicant@1.3-service.bridge",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/bin/hw/android.hardware.light@2.0-service.bridge",
+          "source": "@BUILD_BRIDGES_DIR@/bin/android.hardware.light@2.0-service.bridge",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/bin/hw/android.hardware.gatekeeper@1.0-service.bridge",
+          "source": "@BUILD_BRIDGES_DIR@/bin/android.hardware.gatekeeper@1.0-service.bridge",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/bin/hw/android.hardware.nfc@1.2-service.bridge",
+          "source": "@BUILD_BRIDGES_DIR@/bin/android.hardware.nfc@1.2-service.bridge",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/bin/hw/android.hardware.thermal@2.0-service.bridge",
+          "source": "@BUILD_BRIDGES_DIR@/bin/android.hardware.thermal@2.0-service.bridge",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/bin/dccservice_stub",
+          "source": "@BUILD_BRIDGES_DIR@/bin/dccservice_stub",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/bin/gw_bezel_daemon",
+          "source": "@BUILD_BRIDGES_DIR@/bin/gw_bezel_daemon",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/etc/init/hwservicemanager.rc",
+          "source": "@X2_SHARED_DIR@/overlay_files/hwservicemanager.rc",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/init/servicemanager.rc",
+          "source": "@X2_SHARED_DIR@/overlay_files/servicemanager.rc",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/init/gw_oww251_port.rc",
+          "source": "overlay_files/gw_oww261_port_a318.rc",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/init/gw_oww251_diag.rc",
+          "source": "@X2_SHARED_DIR@/overlay_files/gw_oww251_diag.rc",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/init/bpfloader.rc",
+          "source": "@X2_SHARED_DIR@/overlay_files/bpfloader.rc",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "ueventd.s5e5535.rc",
+          "source": "@X2_SHARED_DIR@/overlay_files/ueventd.s5e5535.rc",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:rootfs:s0"
+        },
+        {
+          "path": "system/etc/libnfc-nci.conf",
+          "source": "@X2_SHARED_DIR@/overlay_files/libnfc-nci.conf",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/lib/libnfc_nci_jni.so",
+          "source": "@BUILD_BRIDGES_DIR@/lib/libnfc_nci_jni.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/etc/permissions/android.hardware.nfc.xml",
+          "source": "@X2_SHARED_DIR@/overlay_files/android.hardware.nfc.xml",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/bin/gw_oww251_diag.sh",
+          "source": "@X2_SHARED_DIR@/overlay_files/gw_oww251_diag.sh",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/etc/vintf/manifest/oww251_bridges.xml",
+          "source": "@X2_SHARED_DIR@/overlay_files/oww251_bridges.xml",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/audio_policy_configuration_a2dp_offload_disabled.xml",
+          "source": "@X2_SHARED_DIR@/overlay_files/audio_policy_configuration_a2dp_offload_disabled.xml",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/audio_policy_configuration_bluetooth_legacy_hal.xml",
+          "source": "@X2_SHARED_DIR@/overlay_files/audio_policy_configuration_a2dp_offload_disabled.xml",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/usr/idc/sec_touchscreen.idc",
+          "source": "@X2_SHARED_DIR@/overlay_files/sec_touchscreen.idc",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/usr/idc/detent_bezel.idc",
+          "source": "@X2_SHARED_DIR@/overlay_files/detent_bezel.idc",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/usr/idc/gw_bezel_touch.idc",
+          "source": "@X2_SHARED_DIR@/overlay_files/gw_bezel_touch.idc",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/usr/idc/gw_bezel_rotary.idc",
+          "source": "@X2_SHARED_DIR@/overlay_files/gw_bezel_rotary.idc",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/usr/keylayout/gpio_keys.kl",
+          "source": "@X2_SHARED_DIR@/overlay_files/gpio_keys.kl",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/usr/keylayout/s2mpw05-power-keys.kl",
+          "source": "@X2_SHARED_DIR@/overlay_files/s2mpw05-power-keys.kl",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/bin/modprobe",
+          "source": "@X2_SHARED_DIR@/overlay_files/modprobe",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:toolbox_exec:s0"
+        },
+        {
+          "path": "system/etc/bluetooth/bt_stack.conf",
+          "source": "@X2_SHARED_DIR@/overlay_files/bt_stack.conf",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/permissions/android.hardware.wifi.direct.xml",
+          "source": "@X2_SHARED_DIR@/overlay_files/android.hardware.wifi.direct.xml",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/apex/com.android.media/etc/seccomp_policy/mediaextractor.policy",
+          "source": "@X2_SHARED_DIR@/overlay_files/mediaextractor.policy",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/seccomp_policy/mediaextractor.policy",
+          "source": "@X2_SHARED_DIR@/overlay_files/mediaextractor.policy",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_seccomp_policy_file:s0"
+        },
+        {
+          "path": "system/apex/com.android.media.swcodec/etc/seccomp_policy/mediaswcodec.policy",
+          "source": "@X2_SHARED_DIR@/overlay_files/mediaswcodec.policy",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/lib/libstagefright.so",
+          "source": "@BUILD_BRIDGES_DIR@/lib/libstagefright.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/lib/libsensorservice.so",
+          "source": "@BUILD_BRIDGES_DIR@/lib/libsensorservice.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/lib/libion.so",
+          "source": "@BUILD_BRIDGES_DIR@/lib/libion.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/apex/com.android.media.swcodec/lib/libion.so",
+          "source": "@BUILD_BRIDGES_DIR@/lib/libion.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/apex/com.android.media.swcodec/lib/libcodec2_soft_avcdec.so",
+          "source": "@BUILD_BRIDGES_DIR@/lib/libcodec2_soft_avcdec.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/apex/com.android.vndk.current/lib/libion.so",
+          "source": "@BUILD_BRIDGES_DIR@/lib/libion.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/bin/gw_seed_reserve.sh",
+          "source": "@X2_SHARED_DIR@/overlay_files/gw_seed_reserve.sh",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/etc/bakasu/BakaSU-Wear.apk",
+          "source": "@BUILD_BRIDGES_DIR@/bakasu/BakaSU-Wear.apk",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/bakasu/ksud",
+          "source": "@BUILD_BRIDGES_DIR@/bakasu/ksud",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/tools/MTManager.apk",
+          "source": "@BUILD_BRIDGES_DIR@/tools/MTManager.apk",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/tools/WatchBackKey.apk",
+          "source": "@BUILD_BRIDGES_DIR@/tools/WatchBackKey.apk",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/tools/WatchBezelTune.apk",
+          "source": "@BUILD_BRIDGES_DIR@/tools/WatchBezelTune.apk",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/tools/WatchLogRecorder.apk",
+          "source": "@BUILD_BRIDGES_DIR@/tools/WatchLogRecorder.apk",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/tools/WatchEngMenu.apk",
+          "source": "@BUILD_BRIDGES_DIR@/tools/WatchEngMenu.apk",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/bin/grab_hw_touch_logs.sh",
+          "source": "@X2_SHARED_DIR@/scripts/grab_hw_touch_logs.sh",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/reserve/HeyEcg/lib/arm/libecglib.so",
+          "source": "@BUILD_BRIDGES_DIR@/reserve_libs/HeyEcg/lib/arm/libecglib.so",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/reserve/HeyEcg/lib/arm/libecgprocess.so",
+          "source": "@BUILD_BRIDGES_DIR@/reserve_libs/HeyEcg/lib/arm/libecgprocess.so",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/reserve/HeyHealthAssessment/lib/arm/libopluslog.so",
+          "source": "@BUILD_BRIDGES_DIR@/reserve_libs/HeyHealthAssessment/lib/arm/libopluslog.so",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/reserve/HeyResearch/lib/arm/libbpLib.so",
+          "source": "@BUILD_BRIDGES_DIR@/reserve_libs/HeyResearch/lib/arm/libbpLib.so",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/reserve/HeyResearch/lib/arm/libecglib.so",
+          "source": "@BUILD_BRIDGES_DIR@/reserve_libs/HeyResearch/lib/arm/libecglib.so",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/reserve/HeyResearch/lib/arm/libpwvLib.so",
+          "source": "@BUILD_BRIDGES_DIR@/reserve_libs/HeyResearch/lib/arm/libpwvLib.so",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/reserve/HeyResearch/lib/arm/libpwvOfflineLib.so",
+          "source": "@BUILD_BRIDGES_DIR@/reserve_libs/HeyResearch/lib/arm/libpwvOfflineLib.so",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/reserve/HeyResearch/lib/arm/libsqlcipher.so",
+          "source": "@BUILD_BRIDGES_DIR@/reserve_libs/HeyResearch/lib/arm/libsqlcipher.so",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/reserve/HeyStress/lib/arm/libgdx.so",
+          "source": "@BUILD_BRIDGES_DIR@/reserve_libs/HeyStress/lib/arm/libgdx.so",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/reserve/HeyStress/lib/arm/libgdx-box2d.so",
+          "source": "@BUILD_BRIDGES_DIR@/reserve_libs/HeyStress/lib/arm/libgdx-box2d.so",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        }
+      ],
+      "prop_patches": {
+        "system/etc/prop.default": {
+          "remove_keys": [
+            "ro.vendor.extension_library"
+          ],
+          "remove_prefixes": [],
+          "set_keys": {
+            "ro.vndk.version": "30",
+            "ro.apex.updatable": "false",
+            "sys.use_memfd": "true",
+            "ro.lmk.use_psi": "true",
+            "ro.lmk.use_minfree_levels": "false",
+            "ro.vendor.qti.sys.fw.bservice_enable": "false",
+            "vendor.perf.gestureflingboost.enable": "false",
+            "ro.crypto.dm_default_key.options_format.version": "2",
+            "ro.crypto.set_dun": "true",
+            "ro.adb.secure": "0",
+            "ro.debuggable": "0",
+            "service.adb.tcp.port": "5555",
+            "persist.adb.tcp.port": "5555",
+            "persist.sys.usb.config": "adb",
+            "persist.bluetooth.a2dp_offload.disabled": "true",
+            "persist.bluetooth.bluetooth_audio_hal.disabled": "true",
+            "persist.debug.wfd.enable": "0",
+            "persist.sys.oaf.support": "true",
+            "persist.sys.oaflog.enable": "false",
+            "persist.sys.assert.panic": "false",
+            "persist.sys.assert.enable": "false",
+            "persist.sys.timezone": "Asia/Shanghai",
+            "keyguard.no_require_sim": "true",
+            "ro.com.google.clientidbase": "android-oppo",
+            "ro.product.brand": "OPPO",
+            "ro.product.system.brand": "OPPO",
+            "ro.product.manufacturer": "OPPO",
+            "ro.product.system.manufacturer": "OPPO",
+            "ro.product.model": "OWW261",
+            "ro.product.system.model": "OWW261",
+            "ro.product.name": "OWW261",
+            "ro.hw.phone.color": "00202511",
+            "ro.oppo.market.name": "OPPO Watch X3",
+            "ro.product.marketname": "OPPO Watch X3",
+            "ro.vendor.oplus.market.name": "OPPO Watch X3",
+            "ro.separate.soft": "25901",
+            "ro.boot.prjname": "25901",
+            "ro.oppo.region": "CN",
+            "ro.oppo.country": "CN",
+            "ro.oppo.regionmark": "CN",
+            "ro.oplus.regionmark": "CN",
+            "ro.vendor.oplus.regionmark": "CN",
+            "ro.oplus.mcutype": "bes",
+            "ro.oplus.wear.screen.round": "true",
+            "ro.oplus.wear.screen.round.big": "true",
+            "ro.oplus.wear.oppo.product": "true",
+            "ro.sys.reserve.integrate": "true",
+            "ro.vendor.build.policy": "25901,6,17.0.0",
+            "ro.oppo.salemode.state": "3",
+            "ro.build.version.opporom": "V17.0.0",
+            "ro.build.version.ota": "OWW261_11.A.318_3180_202610191219",
+            "ro.build.display.id": "OWW261_11_A.318",
+            "ro.build.display.full_id": "OWW261_11_A.318_261019",
+            "sys.build.display.id": "OWW261_11_A.318",
+            "net.bt.name": "OPPO Watch X3",
+            "ro.config.ringtone": "Calm.ogg",
+            "ro.config.alarm_alert": "Holiday.ogg",
+            "ro.config.notification_sound": "Simple.ogg",
+            "ro.config.vc_call_vol_default": "4",
+            "ro.config.media_vol_default": "11",
+            "ro.gw_port.donor": "oppo-watch-x3-cn-oww261-11-a.318",
+            "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
+            "ro.gw_port.version": "oww261-a318-stage2-v0.4.2",
+            "ro.gw_port.patch": "v0.4.2",
+            "sys.build.display.full_id": "OWW261_11_A.318_261019",
+            "ro.build.fingerprint": "OPPO/OWW261/OWW261:11/RKQ1.220916.001.11_A.318.261019124757/01:user/release-keys",
+            "ro.bootimage.build.fingerprint": "OPPO/OWW261/OWW261:11/RKQ1.220916.001.11_A.318.261019124757/01:user/release-keys",
+            "ro.vendor.build.fingerprint": "OPPO/OWW261/OWW261:11/RKQ1.220916.001.11_A.318.261019124757/01:user/release-keys",
+            "ro.build.version.base_os": "OPPO/OWW261/OWW261:11/RKQ1.220916.001.11_A.318.261019124757/01:user/release-keys",
+            "ro.build.id": "RKQ1.220916.001.11_A.318.261019124757",
+            "ro.bootloader": "OWW261-OWW261_11_A.318_261019",
+            "bluetooth.ble.random_address_rotation_interval_min": "55",
+            "bluetooth.ble.random_address_rotation_interval_max": "60",
+            "bluetooth.btm.sec.handle_unexpected_encryption_change.enabled": "true",
+            "bluetooth.gatt.load_bonded.enabled": "true",
+            "bluetooth.gatt.delay_close.enabled": "false",
+            "bluetooth.gatt.over_bredr.enabled": "true",
+            "ro.build.product": "OWW261",
+            "ro.product.hardware": "XL901",
+            "ro.vendor.oplus.support.deep_discharge": "true",
+            "ro.oplus.boot1.ota": "true"
+          }
+        },
+        "system/build.prop": {
+          "remove_keys": [
+            "rild.libpath",
+            "qcom.hw.aac.encoder",
+            "vendor.mm.enable.qcom_parser",
+            "vendor.bluetooth.soc",
+            "ro.bluetooth.library_name",
+            "persist.vendor.btstack.enable.splita2dp",
+            "persist.vendor.btstack.a2dp_offload_cap",
+            "ro.bluetooth.emb_wp_mode",
+            "ro.bluetooth.wipower",
+            "ro.vendor.bt.enablelazyhal",
+            "persist.debug.coresight.config",
+            "ro.product.qti.qcom_watch",
+            "ro.vendor.qti.va_aosp.support",
+            "ro.vendor.extension_library",
+            "tunnel.audio.encode",
+            "audio.offload.buffer.size.kb",
+            "audio.offload.gapless.enabled",
+            "persist.debug.wfd.enable",
+            "persist.sys.wfd.virtual"
+          ],
+          "remove_prefixes": [
+            "persist.rild.nitz_",
+            "ro.vendor.qti.sys.fw.",
+            "ro.qc.sdk.audio.",
+            "persist.audio.fluence."
+          ],
+          "set_keys": {
+            "ro.product.system.device": "projectx2ul",
+            "ro.product.brand": "OPPO",
+            "ro.product.system.brand": "OPPO",
+            "ro.product.manufacturer": "OPPO",
+            "ro.product.system.manufacturer": "OPPO",
+            "ro.product.model": "OWW261",
+            "ro.product.system.model": "OWW261",
+            "ro.product.name": "OWW261",
+            "ro.hw.phone.color": "00202511",
+            "ro.oppo.market.name": "OPPO Watch X3",
+            "ro.product.marketname": "OPPO Watch X3",
+            "ro.vendor.oplus.market.name": "OPPO Watch X3",
+            "ro.separate.soft": "25901",
+            "ro.boot.prjname": "25901",
+            "ro.oppo.region": "CN",
+            "ro.oppo.country": "CN",
+            "ro.oppo.regionmark": "CN",
+            "ro.oplus.regionmark": "CN",
+            "ro.vendor.oplus.regionmark": "CN",
+            "ro.oplus.mcutype": "bes",
+            "ro.oplus.wear.screen.round": "true",
+            "ro.oplus.wear.screen.round.big": "true",
+            "ro.oplus.wear.oppo.product": "true",
+            "ro.sys.reserve.integrate": "true",
+            "ro.vendor.build.policy": "25901,6,17.0.0",
+            "ro.oppo.salemode.state": "3",
+            "ro.build.version.opporom": "V17.0.0",
+            "ro.build.version.ota": "OWW261_11.A.318_3180_202610191219",
+            "ro.build.display.id": "OWW261_11_A.318",
+            "ro.build.display.full_id": "OWW261_11_A.318_261019",
+            "sys.build.display.id": "OWW261_11_A.318",
+            "net.bt.name": "OPPO Watch X3",
+            "ro.sf.lcd_density": "340",
+            "ro.hardware.egl": "mali",
+            "ro.hwui.use_vulkan": "false",
+            "debug.sf.enable_hwc_vds": "0",
+            "debug.sf.latch_unsignaled": "1",
+            "ro.surface_flinger.use_color_management": "false",
+            "ro.surface_flinger.has_wide_color_display": "false",
+            "ro.surface_flinger.has_HDR_display": "false",
+            "sys.use_memfd": "true",
+            "ro.lmk.use_psi": "true",
+            "ro.lmk.use_minfree_levels": "false",
+            "ro.vendor.qti.sys.fw.bservice_enable": "false",
+            "vendor.perf.gestureflingboost.enable": "false",
+            "media.settings.xml": "/vendor/etc/media_profiles_V1_0.xml",
+            "persist.debug.wfd.enable": "0",
+            "persist.bluetooth.a2dp_offload.disabled": "true",
+            "persist.bluetooth.bluetooth_audio_hal.disabled": "true",
+            "persist.sys.oaf.support": "true",
+            "persist.sys.oaflog.enable": "false",
+            "persist.sys.assert.panic": "false",
+            "persist.sys.assert.enable": "false",
+            "persist.sys.timezone": "Asia/Shanghai",
+            "keyguard.no_require_sim": "true",
+            "ro.com.google.clientidbase": "android-oppo",
+            "ro.config.ringtone": "Calm.ogg",
+            "ro.config.alarm_alert": "Holiday.ogg",
+            "ro.config.notification_sound": "Simple.ogg",
+            "ro.config.vc_call_vol_default": "4",
+            "ro.config.media_vol_default": "11",
+            "ro.adb.secure": "0",
+            "service.adb.tcp.port": "5555",
+            "persist.adb.tcp.port": "5555",
+            "persist.sys.usb.config": "adb",
+            "ro.gw_port.donor": "oppo-watch-x3-cn-oww261-11-a.318",
+            "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
+            "ro.gw_port.version": "oww261-a318-stage2-v0.4.2",
+            "ro.gw_port.patch": "v0.4.2",
+            "sys.build.display.full_id": "OWW261_11_A.318_261019",
+            "ro.build.fingerprint": "OPPO/OWW261/OWW261:11/RKQ1.220916.001.11_A.318.261019124757/01:user/release-keys",
+            "ro.bootimage.build.fingerprint": "OPPO/OWW261/OWW261:11/RKQ1.220916.001.11_A.318.261019124757/01:user/release-keys",
+            "ro.vendor.build.fingerprint": "OPPO/OWW261/OWW261:11/RKQ1.220916.001.11_A.318.261019124757/01:user/release-keys",
+            "ro.build.version.base_os": "OPPO/OWW261/OWW261:11/RKQ1.220916.001.11_A.318.261019124757/01:user/release-keys",
+            "ro.build.id": "RKQ1.220916.001.11_A.318.261019124757",
+            "ro.bootloader": "OWW261-OWW261_11_A.318_261019",
+            "bluetooth.ble.random_address_rotation_interval_min": "55",
+            "bluetooth.ble.random_address_rotation_interval_max": "60",
+            "bluetooth.btm.sec.handle_unexpected_encryption_change.enabled": "true",
+            "bluetooth.gatt.load_bonded.enabled": "true",
+            "bluetooth.gatt.delay_close.enabled": "false",
+            "bluetooth.gatt.over_bredr.enabled": "true",
+            "ro.build.product": "OWW261",
+            "ro.product.hardware": "XL901",
+            "ro.vendor.oplus.support.deep_discharge": "true",
+            "ro.oplus.boot1.ota": "true"
+          }
+        }
+      }
+    },
+    "system_ext": {
+      "label": "system_ext",
+      "delete_paths": [
+        "etc/init/init.qti.bt.logger.rc",
+        "etc/init/perfservice.rc",
+        "priv-app/qcrilmsgtunnel",
+        "app/QtiTelephonyService"
+      ],
+      "add_dirs": [],
+      "add_files": [
+        {
+          "path": "etc/selinux/system_ext_file_contexts",
+          "source": "@BUILD_SELINUX_DIR@/system_ext_file_contexts",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:file_contexts_file:s0"
+        }
+      ],
+      "prop_patches": {
+        "build.prop": {
+          "remove_keys": [
+            "ro.vendor.extension_library"
+          ],
+          "remove_prefixes": [],
+          "set_keys": {
+            "ro.product.system_ext.device": "projectx2ul",
+            "ro.adb.secure": "0",
+            "ro.gw_port.version": "oww261-a318-stage2-v0.4.2"
+          }
+        }
+      }
+    },
+    "product": {
+      "label": "product",
+      "delete_paths": [
+        "etc/init/init.qti.display.rc",
+        "bin/init.qti.display.sh"
+      ],
+      "add_dirs": [],
+      "add_files": [],
+      "prop_patches": {
+        "build.prop": {
+          "remove_keys": [],
+          "remove_prefixes": [],
+          "set_keys": {
+            "ro.product.product.device": "projectx2ul",
+            "persist.sys.usb.config": "adb",
+            "persist.adb.tcp.port": "5555",
+            "persist.debug.wfd.enable": "0",
+            "persist.bluetooth.a2dp_offload.disabled": "true",
+            "persist.bluetooth.bluetooth_audio_hal.disabled": "true",
+            "sys.use_memfd": "true",
+            "ro.gw_port.version": "oww261-a318-stage2-v0.4.2"
+          }
+        }
+      }
+    }
+  }
+}
